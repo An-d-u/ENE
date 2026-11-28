@@ -40,19 +40,43 @@ function renderMessageThoughtDisclosure(messageDiv, stack, thought) {
     }
 }
 
-function renderVisualSummary(messageDiv, stack) {
-    stack.querySelector('.visual-summary')?.remove();
-    if (!messageDiv.dataset.visualSummary) return;
-    const details = document.createElement('details');
-    details.className = 'visual-summary';
-    const button = document.createElement('summary');
-    button.textContent = currentUiStrings.visualSummary;
-    const body = document.createElement('div');
+function openVisualSummary(messageDiv, summary) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'visual-summary-dialog';
+    dialog.setAttribute('aria-label', currentUiStrings.visualSummary);
+    const heading = document.createElement('strong');
+    heading.textContent = currentUiStrings.visualSummary;
+    const body = document.createElement('p');
     body.className = 'visual-summary-body';
-    body.textContent = messageDiv.dataset.visualSummary;
-    details.appendChild(button);
-    details.appendChild(body);
-    stack.appendChild(details);
+    body.textContent = summary;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = currentUiStrings.thoughts.close;
+    close.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => dialog.remove(), {once: true});
+    dialog.appendChild(heading);
+    dialog.appendChild(body);
+    dialog.appendChild(close);
+    messageDiv.appendChild(dialog);
+    dialog.showModal();
+}
+
+function renderVisualSummary(messageDiv) {
+    messageDiv.querySelector('.visual-summary-dialog')?.remove();
+    const rail = messageDiv.querySelector('.message-meta-rail');
+    if (!rail) return;
+    rail.querySelector('.visual-summary-btn')?.remove();
+    const summary = messageDiv.dataset.visualSummary?.trim();
+    if (!summary || !messageDiv.classList.contains('assistant')) return;
+    const button = document.createElement('button');
+    button.className = 'visual-summary-btn';
+    button.type = 'button';
+    button.title = currentUiStrings.visualSummary;
+    button.setAttribute('aria-label', currentUiStrings.visualSummary);
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.innerHTML = createLucideIcon('image');
+    button.addEventListener('click', () => openVisualSummary(messageDiv, summary));
+    rail.insertBefore(button, rail.querySelector('.message-reroll-btn'));
 }
 
 function renderMessageBubbleSegments(messageDiv, text, { attachments = null, immediate = false, thought = null } = {}) {
@@ -76,6 +100,7 @@ function renderMessageBubbleSegments(messageDiv, text, { attachments = null, imm
     }
 
     stack.classList.remove('is-editing');
+    renderVisualSummary(messageDiv);
     stack.querySelectorAll('.message-bubble span').forEach((textNode) => cancelMessageTyping(textNode));
     stack.innerHTML = '';
 
@@ -102,7 +127,6 @@ function renderMessageBubbleSegments(messageDiv, text, { attachments = null, imm
     chatMessages.scrollTop = chatMessages.scrollHeight;
     return animationQueue.then(() => {
         renderMessageThoughtDisclosure(messageDiv, stack, resolvedThought);
-        renderVisualSummary(messageDiv, stack);
         updateMessageThoughtButtons();
         chatMessages.scrollTop = chatMessages.scrollHeight;
     });
@@ -347,6 +371,7 @@ function replaceLastAssistantMessage(text, timestamp = new Date(), thought = '')
     }
 
     lastAssistantMessageEl.dataset.messageTimestamp = normalizeMessageTimestampValue(timestamp);
+    lastAssistantMessageEl.dataset.visualSummary = '';
     const rail = ensureMessageMetaRail(lastAssistantMessageEl, 'assistant', timestamp);
     if (rail && rail.parentElement !== lastAssistantMessageEl) {
         lastAssistantMessageEl.appendChild(rail);

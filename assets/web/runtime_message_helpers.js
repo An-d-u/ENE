@@ -629,8 +629,8 @@ function updateMessageThoughtButtons() {
         if (!assistantRail) {
             return;
         }
-        const rerollAnchor = assistantRail.querySelector('.message-reroll-btn');
-        assistantRail.insertBefore(thoughtButton, rerollAnchor);
+        const nextAction = assistantRail.querySelector('.visual-summary-btn') || assistantRail.querySelector('.message-reroll-btn');
+        assistantRail.insertBefore(thoughtButton, nextAction);
     });
 }
 

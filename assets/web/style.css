@@ -210,14 +210,38 @@ body.is-chat-resizing {
     width: fit-content;
 }
 
-.visual-summary > summary {
-    width: fit-content;
-    padding: 3px 6px;
-    font-size: 12px;
+.visual-summary-dialog {
+    width: min(340px, calc(100vw - 24px));
+    max-height: calc(100vh - 32px);
+    overflow: auto;
+    margin: auto;
+    padding: 16px;
+    border: 1px solid var(--ene-floating-panel-border);
+    border-radius: 14px;
+    background: var(--ene-life-panel-bg);
+    color: var(--ene-life-text);
+    font: 14px/1.5 system-ui, sans-serif;
+}
+
+.visual-summary-dialog::backdrop { background: rgba(0, 0, 0, 0.25); }
+
+.visual-summary-body {
+    margin: 10px 0 14px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.visual-summary-dialog button {
+    display: block;
+    margin-left: auto;
+    padding: 6px 12px;
+    border: 1px solid var(--ene-floating-panel-border);
+    border-radius: 8px;
+    background: var(--ene-floating-panel-button-bg);
+    color: inherit;
     cursor: pointer;
 }
 
-.visual-summary-body,
 .message-thought-body {
     margin-top: 6px;
     max-width: min(100%, 360px);
@@ -232,6 +256,7 @@ body.is-chat-resizing {
     word-break: break-word;
 }
 
+.visual-summary-btn,
 .message-thought-btn {
     border: none;
     background: rgba(255, 255, 255, 0.08);
@@ -247,6 +272,8 @@ body.is-chat-resizing {
     transition: color 0.2s ease, transform 0.2s ease, background 0.2s ease;
 }
 
+.visual-summary-btn:hover,
+.visual-summary-btn:focus-visible,
 .message-thought-btn:hover:not(:disabled),
 .message-thought-btn:focus-visible,
 .message-thought-btn.is-active {
@@ -255,6 +282,8 @@ body.is-chat-resizing {
     outline: none;
     transform: translateY(-1px);
 }
+
+.visual-summary-btn:focus-visible { outline: 2px solid var(--ene-life-focus); outline-offset: 2px; }
 
 .message-bubble.is-typing::after {
     content: '';

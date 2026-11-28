@@ -3695,8 +3695,6 @@ def test_chat_script_renders_thought_action_in_message_meta_rail():
     assert "btn.className = 'message-thought-btn';" in script
     assert "btn.innerHTML = createLucideIcon('sparkles');" in script
     assert "createLucideIcon('brain')" not in script
-    assert "assistantRail.insertBefore(thoughtButton, rerollAnchor);" in script
-    assert "const rerollAnchor = assistantRail.querySelector('.message-reroll-btn');" in script
 
 
 def test_chat_script_exposes_runtime_thought_feature_config_hook():

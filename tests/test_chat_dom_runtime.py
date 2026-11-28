@@ -37,16 +37,51 @@ const message = {id:'visual-a', role:'assistant', text:'합성 답변', thought:
     visual_summary:'<합성 도형>', displayed_at:'2099-01-01T00:00:00Z'};
 runtime.applySnapshot({...head, conversation_revision:1, event_seq:1, messages:[message]});
 await new Promise(resolve => setTimeout(resolve, 0));
-const details = chatMessages.querySelector('details');
-const label = details.querySelector('summary').textContent;
-const body = details.querySelector('.visual-summary-body').textContent;
+const button = chatMessages.querySelector('.visual-summary-btn');
+if (!button) { result = 'no scene icon'; return; }
+const label = button.title;
+const before = Boolean(chatMessages.querySelector('dialog'));
+button.click();
+const dialog = chatMessages.querySelector('dialog');
+const opened = dialog.open;
+const body = dialog.querySelector('.visual-summary-body').textContent;
 const thought = Boolean(chatMessages.querySelector('.message-thought-btn'));
 runtime.applyEvent({...head, op:'replace', event_seq:2, conversation_revision:2,
     message:{...message, visual_summary:''}});
 await new Promise(resolve => setTimeout(resolve, 0));
-result = [label, body, thought, Boolean(chatMessages.querySelector('details'))];
+result = [label, before, opened, body, thought,
+    Boolean(chatMessages.querySelector('dialog')), Boolean(chatMessages.querySelector('.visual-summary-btn'))];
 """)
-    assert result == ["본 장면", "<합성 도형>", False, False]
+    assert result == ["본 장면", False, True, "<합성 도형>", False, False, False]
+
+
+def test_scene_icon_stays_between_thought_and_reroll_and_belongs_only_to_its_reply():
+    result = run_dom_case("""
+currentUiStrings.visualSummary = '본 장면';
+const add = (role, summary) => addMessage('합성 표본', role, [], new Date(), {thought:'합성 생각', visualSummary:summary});
+const earlier = add('assistant', '먼저 표시한 표본');
+const user = add('user', '사용자 메시지의 합성 값');
+const blank = add('assistant', '   ');
+const latest = add('assistant', '나중에 표시한 표본');
+await new Promise(resolve => setTimeout(resolve, 0));
+const order = () => latest.querySelectorAll('button').map(b => b.className);
+const initial = order();
+window.setThoughtFeatureEnabled(false);
+const noThought = order();
+window.setThoughtFeatureEnabled(true);
+const button = earlier.querySelector('.visual-summary-btn');
+if (!button) { result = 'no earlier icon'; return; }
+button.click();
+const dialog = earlier.querySelector('dialog');
+const own = dialog.querySelector('.visual-summary-body').textContent;
+dialog.querySelector('button').click();
+result = {initial, noThought, restored:order(), own, closed:!earlier.querySelector('dialog'),
+    icons:chatMessages.querySelectorAll('.visual-summary-btn').length,
+    ignored:!user.querySelector('.visual-summary-btn') && !blank.querySelector('.visual-summary-btn')};
+""")
+    both = ["message-thought-btn", "visual-summary-btn", "message-reroll-btn"]
+    assert result == {"initial": both, "noThought": both[1:], "restored": both,
+                      "own": "먼저 표시한 표본", "closed": True, "icons": 2, "ignored": True}
 
 
 def test_response_motion_runs_for_each_reply_and_reroll_and_skips_history():

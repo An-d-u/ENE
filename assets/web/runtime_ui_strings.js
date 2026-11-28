@@ -344,6 +344,16 @@ function applyUiStringsToStaticNodes() {
     if (summaryConfirmBody) summaryConfirmBody.textContent = currentUiStrings.summaryConfirm.body;
     if (summaryConfirmNoButton) summaryConfirmNoButton.textContent = currentUiStrings.summaryConfirm.no;
     if (summaryConfirmYesButton) summaryConfirmYesButton.textContent = currentUiStrings.summaryConfirm.yes;
+    chatMessages?.querySelectorAll('.visual-summary-btn').forEach(button => {
+        button.title = currentUiStrings.visualSummary;
+        button.setAttribute('aria-label', currentUiStrings.visualSummary);
+    });
+    const sceneDialog = chatMessages?.querySelector('.visual-summary-dialog');
+    if (sceneDialog) {
+        sceneDialog.setAttribute('aria-label', currentUiStrings.visualSummary);
+        sceneDialog.querySelector('strong').textContent = currentUiStrings.visualSummary;
+        sceneDialog.querySelector('button').textContent = currentUiStrings.thoughts.close;
+    }
     updateMessageThoughtButtons();
 }
 
