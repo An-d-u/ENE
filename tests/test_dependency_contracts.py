@@ -6,9 +6,11 @@ import base64
 from importlib.metadata import version
 import io
 from pathlib import Path
+import sys
 
 from google.genai import _transformers, types
 from packaging.requirements import Requirement
+from packaging.version import Version
 from PIL import Image
 from pypdf import PdfWriter
 from pypdf.generic import (
@@ -39,6 +41,21 @@ def test_installed_runtime_satisfies_declared_requirement(requirement):
     assert requirement.specifier.contains(installed), (
         f"설치 환경 불일치: {requirement.name} {installed}, 선언 {requirement}"
     )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 고정 DLL 조합을 검증합니다.")
+def test_windows_qt_runtime_includes_webengine_security_fixes():
+    from PyQt6.QtCore import qVersion
+    from PyQt6.QtWebEngineCore import (
+        qWebEngineChromiumSecurityPatchVersion,
+        qWebEngineVersion,
+    )
+
+    assert Version(qVersion()) == Version(version("PyQt6-Qt6"))
+    assert Version(qWebEngineVersion()) == Version(version("PyQt6-WebEngine-Qt6"))
+    assert Version(qWebEngineVersion()) >= Version("6.140.0")
+    # 같은 패키지 버전의 wheel도 재빌드에 따라 보안 패치 수준이 달라질 수 있다.
+    assert Version(qWebEngineChromiumSecurityPatchVersion()) >= Version("153.0.8010.48")
 
 
 def test_gemini_length_retry_config_is_accepted_by_installed_sdk(gemini_harness):
@@ -81,7 +98,8 @@ def test_image_attachment_and_sdk_conversion_use_installed_codecs(image_format):
         assert converted.format == "PNG"
 
 
-def test_pdf_attachment_extracts_text_with_installed_reader():
+@pytest.mark.parametrize("with_cmap", [False, True], ids=["base-font", "unicode-cmap"])
+def test_pdf_attachment_extracts_text_with_installed_reader(with_cmap):
     # 폰트와 텍스트 스트림을 직접 만든 정상 PDF만 사용한다.
     writer = PdfWriter()
     page = writer.add_blank_page(width=200, height=200)
@@ -90,6 +108,17 @@ def test_pdf_attachment_extracts_text_with_installed_reader():
         NameObject("/Subtype"): NameObject("/Type1"),
         NameObject("/BaseFont"): NameObject("/Helvetica"),
     })
+    expected_text = "Synthetic document"
+    if with_cmap:
+        # 작은 합성 CMap으로 첫 글자만 그리스 문자로 바꿔 실제 매핑 경로를 확인한다.
+        cmap = DecodedStreamObject()
+        cmap.set_data(
+            b"begincmap\n"
+            b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+            b"1 beginbfchar\n<53> <03A3>\nendbfchar\nendcmap"
+        )
+        font[NameObject("/ToUnicode")] = cmap
+        expected_text = "\u03a3ynthetic document"
     page[NameObject("/Resources")] = DictionaryObject({
         NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
     })
@@ -107,4 +136,4 @@ def test_pdf_attachment_extracts_text_with_installed_reader():
     }])
 
     assert prepared[0]["status"] == "ready"
-    assert "Synthetic document" in prepared[0]["extractedText"]
+    assert expected_text in prepared[0]["extractedText"]

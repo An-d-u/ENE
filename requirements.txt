@@ -1,8 +1,8 @@
-# Windows에서는 Qt와 WebEngine DLL을 검증된 동일 런타임 버전으로 맞춘다.
-PyQt6==6.11.0; sys_platform == "win32"
-PyQt6-WebEngine==6.11.0; sys_platform == "win32"
-PyQt6-Qt6==6.11.2; sys_platform == "win32"
-PyQt6-WebEngine-Qt6==6.11.2; sys_platform == "win32"
+# Windows에서는 Qt와 독립 버전으로 배포되는 WebEngine의 검증된 DLL 조합을 고정한다.
+PyQt6==6.12.1; sys_platform == "win32"
+PyQt6-WebEngine==6.140.1; sys_platform == "win32"
+PyQt6-Qt6==6.12.1; sys_platform == "win32"
+PyQt6-WebEngine-Qt6==6.140.0; sys_platform == "win32"
 PyQt6>=6.6.0; sys_platform != "win32"
 PyQt6-WebEngine>=6.6.0; sys_platform != "win32"
 google-genai>=2.9.0,<4
@@ -13,7 +13,7 @@ Pillow>=13.0.0
 qrcode==8.2
 zeroconf==0.151.3
 cryptography==50.0.1
-pypdf>=7.1.1
+pypdf>=7.2.0
 python-docx>=1.1.0
 certifi>=2026.10.19
 requests>=2.31.0
