@@ -16,7 +16,6 @@ from src.core.settings import Settings
 
 @pytest.fixture(autouse=True)
 def isolate_prompts(monkeypatch):
-    monkeypatch.setattr("src.ai.prompt_config._should_sync_store_python_prompt_dirs", lambda: False)
     monkeypatch.setattr("src.ai.http_llm_common.build_runtime_system_prompt", lambda **kwargs: "합성 지침")
     monkeypatch.setattr("src.ai.llm_client.build_runtime_system_prompt", lambda **kwargs: "합성 지침")
     clear_http_response_capability_cache()

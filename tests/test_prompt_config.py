@@ -32,6 +32,35 @@ def _write_prompt_markdown_files(directory: Path, payload: dict) -> None:
     _write_text(directory / "emotion_guides.md", "\n".join(lines) + "\n")
 
 
+def _isolate_prompt_files(monkeypatch, runtime, defaults):
+    from src.ai import prompt_config
+
+    for prefix, directory in (("", runtime), ("DEFAULT_", defaults)):
+        monkeypatch.setattr(prompt_config, prefix + "PROMPT_CONFIG_DIR", directory)
+        for key in ("BASE_SYSTEM_PROMPT_PATH", "SUB_PROMPT_BODY_PATH", "EMOTION_GUIDES_PATH", "LIFE_WORLD_PROMPT_PATH"):
+            name = prefix + key
+            monkeypatch.setattr(prompt_config, name, directory / getattr(prompt_config, name).name)
+
+
+def test_explicit_user_directory_keeps_store_python_prompts_local(tmp_path, monkeypatch):
+    from src.ai import prompt_config
+
+    runtime = tmp_path / "selected" / "prompts"
+    defaults = tmp_path / "defaults"
+    visible = tmp_path / "roaming" / "prompts"
+    _write_text(defaults / "life_world.md", "기본 도형")
+    _write_text(visible / "life_world.md", "바깥 도형")
+    monkeypatch.setenv("ENE_USER_DATA_DIR", str(runtime.parent))
+    _isolate_prompt_files(monkeypatch, runtime, defaults)
+    monkeypatch.setattr(prompt_config, "_is_windows_store_python_runtime", lambda: True)
+    monkeypatch.setattr(prompt_config, "_get_visible_prompt_config_dir", lambda: visible)
+
+    assert prompt_config.load_life_world_prompt() == "기본 도형"
+    prompt_config.save_life_world_prompt("새 도형")
+    assert (runtime / "life_world.md").read_text(encoding="utf-8") == "새 도형"
+    assert (visible / "life_world.md").read_text(encoding="utf-8-sig") == "바깥 도형"
+
+
 def test_load_prompt_config_creates_local_markdown_files_from_default(tmp_path, monkeypatch):
     from src.ai import prompt_config
 
@@ -40,14 +69,7 @@ def test_load_prompt_config_creates_local_markdown_files_from_default(tmp_path, 
     payload = _sample_prompt_payload()
     _write_prompt_markdown_files(default_dir, payload)
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
 
     loaded = prompt_config.load_prompt_config()
 
@@ -129,14 +151,7 @@ def test_load_prompt_config_strips_generated_emotion_sections_in_both_languages(
         ),
     )
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
 
     loaded = prompt_config.load_prompt_config()
 
@@ -154,14 +169,7 @@ def test_prompt_config_no_longer_creates_analysis_appendix_markdown(tmp_path, mo
     _write_text(default_dir / "sub_prompt_body.md", "서브")
     _write_text(default_dir / "emotion_guides.md", "### [감정 사용 가이드]\n- normal: 기본 상태\n")
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
 
     loaded = prompt_config.load_prompt_config()
 
@@ -219,14 +227,7 @@ def test_default_prompt_templates_keep_output_format_in_runtime_contract(tmp_pat
     shutil.copyfile(prompt_config.DEFAULT_SUB_PROMPT_BODY_PATH, default_dir / "sub_prompt_body.md")
     shutil.copyfile(prompt_config.DEFAULT_EMOTION_GUIDES_PATH, default_dir / "emotion_guides.md")
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
     monkeypatch.setattr(prompt_config, "get_runtime_emotions", lambda **kwargs: ["normal", "smile"])
 
     prompt_with_sub = prompt_module.get_system_prompt()
@@ -266,14 +267,7 @@ def test_runtime_prompt_adds_korean_response_contract_from_code_when_enabled(tmp
     payload = _sample_prompt_payload()
     _write_prompt_markdown_files(default_dir, payload)
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
     monkeypatch.setattr(prompt_config, "get_runtime_emotions", lambda **kwargs: ["normal", "smile"])
 
     runtime_prompt = prompt_module.build_runtime_system_prompt(
@@ -315,14 +309,7 @@ def test_runtime_prompt_omits_optional_response_contract_sections_when_settings_
     payload = _sample_prompt_payload()
     _write_prompt_markdown_files(default_dir, payload)
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
     monkeypatch.setattr(prompt_config, "get_runtime_emotions", lambda **kwargs: ["normal", "smile"])
 
     runtime_prompt = prompt_module.build_runtime_system_prompt(
@@ -459,14 +446,7 @@ def test_gemini_runtime_prompt_refreshes_when_image_avatar_emotions_change(tmp_p
     local_dir = tmp_path / "prompts"
     _write_prompt_markdown_files(default_dir, _sample_prompt_payload())
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
 
     first_dir = tmp_path / "avatar_images" / "first"
     second_dir = tmp_path / "avatar_images" / "second"
@@ -512,14 +492,7 @@ def test_runtime_thought_rules_are_localized(tmp_path, monkeypatch):
     payload = _sample_prompt_payload()
     _write_prompt_markdown_files(default_dir, payload)
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
     monkeypatch.setattr(prompt_config, "get_runtime_emotions", lambda **kwargs: ["normal", "smile"])
 
     english_prompt = prompt_module.build_runtime_system_prompt(
@@ -566,14 +539,7 @@ def test_runtime_prompt_omits_tts_block_when_tts_language_matches_response_langu
     payload = _sample_prompt_payload()
     _write_prompt_markdown_files(default_dir, payload)
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
     monkeypatch.setattr(prompt_config, "get_runtime_emotions", lambda **kwargs: ["normal", "smile"])
 
     runtime_prompt = prompt_module.build_runtime_system_prompt(
@@ -605,14 +571,7 @@ def test_get_system_prompt_reads_from_markdown_files(tmp_path, monkeypatch):
     _write_text(default_dir / "analysis_system_appendix.md", "### [분석 부록]\n- 기본 stale 부록")
     _write_text(local_dir / "analysis_system_appendix.md", "### [분석 부록]\n- 사용자 stale 부록")
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
     monkeypatch.setattr(prompt_config, "get_runtime_emotions", lambda **kwargs: ["calm", "focus"])
 
     prompt_with_sub = prompt_module.get_system_prompt()
@@ -704,14 +663,7 @@ def test_runtime_emotions_use_image_avatar_folder_when_image_mode_is_enabled(tmp
     local_dir = tmp_path / "prompts"
     _write_prompt_markdown_files(default_dir, _sample_prompt_payload())
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
 
     avatar_dir = tmp_path / "avatar_images" / "sample"
     avatar_dir.mkdir(parents=True)
@@ -744,14 +696,7 @@ def test_parseable_emotions_include_runtime_image_avatar_emotions(tmp_path, monk
     }
     _write_prompt_markdown_files(default_dir, payload)
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
 
     avatar_dir = tmp_path / "avatar_images" / "sample"
     avatar_dir.mkdir(parents=True)
@@ -811,14 +756,7 @@ def test_gemini_parse_response_preserves_image_avatar_emotion(tmp_path, monkeypa
     payload["emotion_guides"] = {"normal": "기본 상태"}
     _write_prompt_markdown_files(default_dir, payload)
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
 
     avatar_dir = tmp_path / "avatar_images" / "sample"
     avatar_dir.mkdir(parents=True)
@@ -851,14 +789,7 @@ def test_runtime_prompt_uses_model_emotions_instead_of_saved_emotion_list(tmp_pa
     }
     _write_prompt_markdown_files(default_dir, payload)
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
     monkeypatch.setattr(prompt_config, "get_runtime_emotions", lambda **kwargs: ["normal", "joy"])
 
     prompt_with_sub = prompt_module.get_system_prompt()
@@ -945,14 +876,7 @@ def test_save_prompt_config_writes_readable_markdown_files(tmp_path, monkeypatch
     local_dir = tmp_path / "prompts"
     _write_prompt_markdown_files(default_dir, _sample_prompt_payload())
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", local_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", local_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", local_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", local_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, local_dir, default_dir)
 
     prompt_config.save_prompt_config(
         {
@@ -988,14 +912,7 @@ def test_load_prompt_config_prefers_visible_roaming_prompts_under_store_python(t
     _write_prompt_markdown_files(visible_dir, visible_payload)
     _write_text(visible_dir / "life_world.md", "실제 Roaming 생활 환경")
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", runtime_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", runtime_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", runtime_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", runtime_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, runtime_dir, default_dir)
     monkeypatch.setattr(prompt_config, "_is_windows_store_python_runtime", lambda: True, raising=False)
     monkeypatch.setattr(prompt_config, "_should_sync_store_python_prompt_dirs", lambda: True, raising=False)
     monkeypatch.setattr(prompt_config, "_get_visible_prompt_config_dir", lambda: visible_dir, raising=False)
@@ -1019,14 +936,7 @@ def test_save_prompt_config_mirrors_visible_roaming_prompts_under_store_python(t
     _write_prompt_markdown_files(default_dir, _sample_prompt_payload())
     _write_text(runtime_dir / "life_world.md", "런타임 생활 환경")
 
-    monkeypatch.setattr(prompt_config, "PROMPT_CONFIG_DIR", runtime_dir)
-    monkeypatch.setattr(prompt_config, "DEFAULT_PROMPT_CONFIG_DIR", default_dir)
-    monkeypatch.setattr(prompt_config, "BASE_SYSTEM_PROMPT_PATH", runtime_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "SUB_PROMPT_BODY_PATH", runtime_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "EMOTION_GUIDES_PATH", runtime_dir / "emotion_guides.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_BASE_SYSTEM_PROMPT_PATH", default_dir / "base_system_prompt.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_SUB_PROMPT_BODY_PATH", default_dir / "sub_prompt_body.md")
-    monkeypatch.setattr(prompt_config, "DEFAULT_EMOTION_GUIDES_PATH", default_dir / "emotion_guides.md")
+    _isolate_prompt_files(monkeypatch, runtime_dir, default_dir)
     monkeypatch.setattr(prompt_config, "_is_windows_store_python_runtime", lambda: True, raising=False)
     monkeypatch.setattr(prompt_config, "_should_sync_store_python_prompt_dirs", lambda: True, raising=False)
     monkeypatch.setattr(prompt_config, "_get_visible_prompt_config_dir", lambda: visible_dir, raising=False)
