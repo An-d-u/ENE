@@ -205,13 +205,10 @@ class AudioPlayer(QObject):
 
     def finish_stream(self):
         """더 이상 들어올 PCM이 없음을 표시한다."""
+        if self.stream_sink is None:
+            return
         self._stream_finished = True
         self._flush_stream_pcm()
-        if self.stream_device is not None and not self._stream_pending_pcm:
-            try:
-                self.stream_device.close()
-            except Exception:
-                pass
     
     def _delete_old_file(self, file_path: str):
         """이전 임시 파일 삭제 (지연 실행)"""
@@ -300,61 +297,52 @@ class AudioPlayer(QObject):
             self._stream_timer.start(5)
             return
 
-        if self._stream_finished and self.stream_device is not None:
-            try:
-                self.stream_device.close()
-            except Exception:
-                pass
+        if not self._stream_finished:
+            return
+        QAudio, _, _, _ = _load_qt_streaming_audio()
+        if self.stream_sink.state() != QAudio.State.IdleState:
+            return
+        # 유휴 알림 처리 중에도 마지막 PCM을 새로 쓸 수 있다.
+        if self.stream_sink.bytesFree() < self.stream_sink.bufferSize():
+            self._stream_timer.start(5)
+            return
+
+        print("[AudioPlayer] Streaming playback finished")
+        self._stop_stream_playback()
+        self._set_playback_active(False)
+        self.playback_finished.emit()
 
     def _stop_stream_playback(self):
         if self._stream_timer.isActive():
             self._stream_timer.stop()
         self._stream_pending_pcm.clear()
         self._stream_finished = False
-        if self.stream_device is not None:
+        device, self.stream_device = self.stream_device, None
+        sink, self.stream_sink = self.stream_sink, None
+        if device is not None:
             try:
-                self.stream_device.close()
+                device.close()
             except Exception:
                 pass
-            self.stream_device = None
-        if self.stream_sink is not None:
+        if sink is not None:
             try:
-                self.stream_sink.stop()
+                sink.stop()
             except Exception:
                 pass
-            self.stream_sink = None
 
     def _on_stream_state_changed(self, state):
-        try:
-            QAudio, _, _, _ = _load_qt_streaming_audio()
-            error = self.stream_sink.error() if self.stream_sink is not None else QAudio.Error.NoError
-        except Exception:
-            QAudio = None
-            error = None
-
-        if self._stream_pending_pcm:
-            self._flush_stream_pcm()
-
-        if QAudio is not None and state == QAudio.State.ActiveState and self.stream_sink is not None:
-            self._set_playback_active(True)
-
-        if (
-            QAudio is not None
-            and state == QAudio.State.IdleState
-            and self._stream_finished
-            and not self._stream_pending_pcm
-        ):
-            print("[AudioPlayer] Streaming playback finished")
-            self._stop_stream_playback()
-            self._set_playback_active(False)
-            self.playback_finished.emit()
+        sink = self.stream_sink
+        if sink is None or self.sender() is not sink:
             return
-
-        if (
-            QAudio is not None
-            and state == QAudio.State.StoppedState
-            and error not in (None, QAudio.Error.NoError, QAudio.Error.UnderrunError)
-        ):
+        QAudio, _, _, _ = _load_qt_streaming_audio()
+        if state == QAudio.State.ActiveState:
+            self._set_playback_active(True)
+        elif state == QAudio.State.IdleState:
+            self._flush_stream_pcm()
+        elif state == QAudio.State.StoppedState:
+            error = sink.error()
+            if error in (None, QAudio.Error.NoError, QAudio.Error.UnderrunError):
+                return
             error_text = f"Streaming audio error: {error}"
             self._set_playback_active(False)
             print(f"[AudioPlayer] {error_text}")

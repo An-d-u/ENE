@@ -16,8 +16,49 @@ from PyQt6.QtTest import QTest
 from src.core.audio_player import AudioPlayer
 
 
-class _OutputEvents(QObject):
-    state_changed = pyqtSignal(object)
+class _PcmBuffer(QBuffer):
+    def __init__(self, capacity):
+        super().__init__()
+        self.capacity = capacity
+        self.played = b""
+        self.open(QIODevice.OpenModeFlag.WriteOnly)
+
+    def bytes_free(self):
+        return self.capacity - (self.size() - len(self.played))
+
+    def write(self, data):
+        return super().write(data[:self.bytes_free()])
+
+
+class _MemorySink(QObject):
+    stateChanged = pyqtSignal(object)
+
+    def __init__(self, audio, capacity=4096):
+        super().__init__()
+        self.audio = audio
+        self.buffer = _PcmBuffer(capacity)
+        self.error = Mock(return_value=audio.Error.NoError)
+        self.stop = Mock()
+        self.setVolume = Mock()
+
+    def bytesFree(self):
+        return self.buffer.bytes_free()
+
+    def bufferSize(self):
+        return self.buffer.capacity
+
+    def state(self):
+        if self.bytesFree() == self.bufferSize():
+            return self.audio.State.IdleState
+        return self.audio.State.ActiveState
+
+    def start(self):
+        return self.buffer
+
+    def consume(self, *, notify=True):
+        self.buffer.played = bytes(self.buffer.data())
+        if notify:
+            self.stateChanged.emit(self.audio.State.IdleState)
 
 
 @pytest.fixture
@@ -25,19 +66,29 @@ def outputs(monkeypatch, tmp_path):
     """Qt의 형식과 버퍼는 그대로 쓰고 재생 장치만 메모리 출력으로 바꾼다."""
     from PyQt6 import QtMultimedia as qt
 
+    class MediaEvents(QObject):
+        playbackStateChanged = pyqtSignal(qt.QMediaPlayer.PlaybackState)
+        mediaStatusChanged = pyqtSignal(qt.QMediaPlayer.MediaStatus)
+        errorOccurred = pyqtSignal(qt.QMediaPlayer.Error, str)
+
     media = Mock(spec=qt.QMediaPlayer)
-    media_events = _OutputEvents()
-    media.playbackStateChanged = media_events.state_changed
+    media_events = MediaEvents()
+    media.playbackStateChanged = media_events.playbackStateChanged
+    media.mediaStatusChanged = media_events.mediaStatusChanged
+    media.errorOccurred = media_events.errorOccurred
     states = qt.QMediaPlayer.PlaybackState
     media.playbackState.return_value = states.StoppedState
 
     def set_playback_state(state):
         media.playbackState.return_value = state
-        media_events.state_changed.emit(state)
+        media_events.playbackStateChanged.emit(state)
 
     media.play.side_effect = lambda: set_playback_state(states.PlayingState)
     media.stop.side_effect = lambda: set_playback_state(states.StoppedState)
-    media_factory = Mock(return_value=media, PlaybackState=states, MediaStatus=qt.QMediaPlayer.MediaStatus)
+    media_factory = Mock(
+        return_value=media, PlaybackState=states,
+        MediaStatus=qt.QMediaPlayer.MediaStatus, Error=qt.QMediaPlayer.Error,
+    )
     default = Mock(id=lambda: b"\x01", description=lambda: "기본 출력")
     selected = Mock(id=lambda: b"\x02", description=lambda: "선택한 출력")
     devices = Mock()
@@ -45,14 +96,7 @@ def outputs(monkeypatch, tmp_path):
     devices.defaultAudioOutput.return_value = default
     output = Mock(spec=qt.QAudioOutput)
     output.volume.side_effect = lambda: output.setVolume.call_args.args[0]
-    sink = Mock(spec=qt.QAudioSink)
-    sink_events = _OutputEvents()
-    sink.stateChanged = sink_events.state_changed
-    sink.error.return_value = qt.QAudio.Error.NoError
-    sink.bytesFree.return_value = 4096
-    buffer = QBuffer()
-    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-    sink.start.return_value = buffer
+    sink = _MemorySink(qt.QAudio)
     sink_factory = Mock(return_value=sink)
 
     monkeypatch.setattr(qt, "QMediaDevices", devices)
@@ -63,7 +107,7 @@ def outputs(monkeypatch, tmp_path):
     player = AudioPlayer()
     yield SimpleNamespace(
         player=player, media=media, sink=sink, sink_factory=sink_factory,
-        buffer=buffer, default=default, selected=selected,
+        buffer=sink.buffer, default=default, selected=selected,
     )
     player.cleanup()
 
@@ -124,9 +168,9 @@ def test_stream_routes_pcm_to_the_requested_output_and_stops_once(
     assert audio_format.sampleFormat() == QAudioFormat.SampleFormat[format_name]
     outputs.sink.setVolume.assert_called_with(0.65)
 
-    outputs.sink.stateChanged.emit(QAudio.State.ActiveState)
     chunk = b"\x10\x00\x20\x00"
     player.append_stream_pcm(chunk)
+    outputs.sink.stateChanged.emit(QAudio.State.ActiveState)
     assert bytes(outputs.buffer.data()) == chunk
     player.stop()
     player.stop()
@@ -147,27 +191,120 @@ def test_output_start_failures_reach_the_playback_error_signal(outputs):
     assert errors == ["합성 파일 출력 오류", "합성 스트림 출력 오류"]
 
 
-def test_stream_finishes_once_after_the_device_consumes_pending_pcm(outputs):
+def test_file_end_and_async_error_are_reported_by_the_native_media_signals(outputs):
+    from PyQt6.QtMultimedia import QMediaPlayer
+
+    active, finished, errors = [], [], []
+    outputs.player.playback_active_changed.connect(active.append)
+    outputs.player.playback_finished.connect(lambda: finished.append(True))
+    outputs.player.playback_error.connect(errors.append)
+    outputs.player.play(_synthetic_wav(b"\x00\x00"))
+    outputs.media.mediaStatusChanged.emit(QMediaPlayer.MediaStatus.LoadedMedia)
+    assert not finished
+    outputs.media.stop()
+    outputs.media.mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+    assert finished == [True]
+    outputs.player.play(_synthetic_wav(b"\x10\x00"))
+    outputs.media.errorOccurred.emit(QMediaPlayer.Error.ResourceError, "합성 디코더 오류")
+    assert active == [True, False, True, False]
+    assert errors == ["합성 디코더 오류"]
+
+
+@pytest.mark.parametrize("delayed_state", [False, True])
+def test_stream_finishes_once_after_the_device_consumes_the_last_pcm(outputs, monkeypatch, delayed_state):
     from PyQt6.QtMultimedia import QAudio
 
     player = outputs.player
-    finished = []
-    player.playback_finished.connect(lambda: finished.append(True))
+    sink = _MemorySink(QAudio, capacity=2)
+    if delayed_state:
+        monkeypatch.setattr(sink, "state", lambda: QAudio.State.IdleState)
+    outputs.sink_factory.return_value = sink
+    observed = []
+    sink.stop.side_effect = lambda: observed.append(("stop", sink.buffer.played))
+    player.playback_finished.connect(lambda: observed.append(("finished", sink.buffer.played)))
+    first, last = b"\x10\x00", b"\x20\x00"
     player.start_stream(16000)
-    outputs.sink.bytesFree.return_value = 0
+    player.append_stream_pcm(first)
+    player.append_stream_pcm(last)
+    player.finish_stream()
+    assert bytes(sink.buffer.data()) == first
+    assert sink.buffer.played == b""
+    assert observed == []
+
+    sink.consume()
+    assert bytes(sink.buffer.data()) == first + last
+    assert sink.buffer.played == first
+    assert observed == []
+    sink.consume(notify=not delayed_state)
+    if delayed_state:
+        deadline = time.monotonic() + 2
+        while not observed and time.monotonic() < deadline:
+            QTest.qWait(10)
+    assert len(observed) == 2
+    sink.stateChanged.emit(QAudio.State.IdleState)
+    player.finish_stream()
+    assert observed == [("stop", first + last), ("finished", first + last)]
+    assert not sink.buffer.isOpen()
+
+
+def test_empty_stream_can_finish_without_waiting_for_another_idle_event(outputs):
+    finished = []
+    outputs.player.playback_finished.connect(lambda: finished.append(True))
+    outputs.player.start_stream(16000)
+    outputs.player.finish_stream()
+    outputs.player.finish_stream()
+    assert finished == [True]
+
+
+def test_cancelled_stream_events_cannot_interrupt_its_replacement(outputs):
+    from PyQt6.QtMultimedia import QAudio
+
+    player = outputs.player
+    old = outputs.sink
+    newer = _MemorySink(QAudio)
+    finished, errors, active = [], [], []
+    player.playback_finished.connect(lambda: finished.append(True))
+    player.playback_error.connect(errors.append)
+    player.playback_active_changed.connect(active.append)
+    player.start_stream(16000)
     player.append_stream_pcm(b"\x10\x00")
+    old.consume()
+    assert not finished
+    player.stop()
+    outputs.sink_factory.return_value = newer
+    player.start_stream(16000)
+    old.stateChanged.emit(QAudio.State.ActiveState)
+    old.error.return_value = QAudio.Error.IOError
+    old.stateChanged.emit(QAudio.State.StoppedState)
+    assert not active and not errors
+
     player.append_stream_pcm(b"\x20\x00")
     player.finish_stream()
-    assert bytes(outputs.buffer.data()) == b""
-    assert outputs.buffer.isOpen()
+    old.stateChanged.emit(QAudio.State.IdleState)
     assert not finished
-
-    outputs.sink.bytesFree.return_value = 2
-    outputs.sink.stateChanged.emit(QAudio.State.IdleState)
-    outputs.sink.stateChanged.emit(QAudio.State.IdleState)
-    assert bytes(outputs.buffer.data()) == b"\x10\x00\x20\x00"
-    assert not outputs.buffer.isOpen()
+    newer.error.return_value = QAudio.Error.UnderrunError
+    newer.stateChanged.emit(QAudio.State.StoppedState)
+    assert not errors and not finished
+    newer.consume()
     assert finished == [True]
+    assert not errors
+
+
+def test_active_stream_reports_a_device_error_without_finishing(outputs):
+    from PyQt6.QtMultimedia import QAudio
+
+    errors, finished, active = [], [], []
+    outputs.player.playback_error.connect(errors.append)
+    outputs.player.playback_finished.connect(lambda: finished.append(True))
+    outputs.player.playback_active_changed.connect(active.append)
+    outputs.player.start_stream(16000)
+    outputs.player.append_stream_pcm(b"\x30\x00")
+    outputs.sink.stateChanged.emit(QAudio.State.ActiveState)
+    outputs.sink.error.return_value = QAudio.Error.IOError
+    outputs.sink.stateChanged.emit(QAudio.State.StoppedState)
+    assert active == [True, False]
+    assert len(errors) == 1 and "IOError" in errors[0]
+    assert not finished
 
 
 def test_serialize_device_id_handles_bytes_and_empty_values():
