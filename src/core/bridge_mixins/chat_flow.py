@@ -15,7 +15,7 @@ from ...ai.persona_names import role_label_for_prompt
 from ...ai.prompt_language import resolve_prompt_language
 from ...ai.response_cleanup import sanitize_visible_response_text
 from ...ai.response_protocol import (
-    IMAGE_REQUEST_REJECTED_PREFIX,
+    IMAGE_REQUEST_ERROR_PREFIX,
     RESPONSE_ENVELOPE_SCHEMA_VERSION,
     ResponseDeliveryMetadata,
     ResponseMode,
@@ -56,6 +56,18 @@ def _prompt_time_header(timestamp: str, language: str) -> str:
         "ja": "現在時刻",
     }
     return f"[{labels.get(language, labels['ko'])}: {timestamp}]"
+
+
+def _image_http_error_key(status: str) -> str:
+    if status in {"400", "413", "415", "422"}:
+        return "chat.image_request_rejected"
+    if status.startswith("5"):
+        return "chat.api_server_error"
+    return {
+        "401": "chat.api_authentication_failed",
+        "403": "chat.api_access_denied",
+        "429": "chat.api_limit_reached",
+    }.get(status, "chat.api_request_failed")
 
 
 def _prompt_role_label(role: str, language: str, settings_source=None) -> str:
@@ -1836,12 +1848,14 @@ class ChatFlowBridgeMixin:
         def display_error():
             text = "음... 무슨 일이 있었나봐요."
             image_status = None
-            if error_msg.startswith(IMAGE_REQUEST_REJECTED_PREFIX):
-                reason = error_msg.removeprefix(IMAGE_REQUEST_REJECTED_PREFIX)
-                text = tr("chat.image_request_rejected", reason=reason)
-                image_status = reason.removeprefix("HTTP ").partition(" — ")[0]
+            public_text = None
+            if error_msg.startswith(IMAGE_REQUEST_ERROR_PREFIX):
+                status, separator, detail = error_msg.removeprefix(IMAGE_REQUEST_ERROR_PREFIX).partition(" — ")
+                image_status = status.removeprefix("HTTP ")
+                public_text = tr(_image_http_error_key(image_status), reason=status)
+                text = public_text + separator + detail
             display = getattr(self, "_display_companion_error", None)
-            if callable(display) and display(text, request_ref=request_ref, image_status=image_status):
+            if callable(display) and display(text, request_ref=request_ref, image_status=image_status, public_text=public_text):
                 return
             self.message_received.emit(text, "confused", "")
 

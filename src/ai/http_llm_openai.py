@@ -1125,7 +1125,10 @@ class MistralClient(OpenAICompatibleClient):
         if generation_params["max_tokens"] > 0:
             payload["max_tokens"] = generation_params["max_tokens"]
         timeout = request_descriptor.timeout_seconds if request_descriptor is not None else 60
-        response = _post_with_safe_errors(self.provider_name, self.endpoint, requests.post, headers=self._headers(), json=payload, timeout=timeout)
+        response = _post_with_safe_errors(
+            self.provider_name, self.endpoint, requests.post, request_descriptor=request_descriptor,
+            headers=self._headers(), json=payload, timeout=timeout,
+        )
         _raise_for_status_with_detail(response, self.provider_name)
         data = response.json()
         content = data["choices"][0]["message"]["content"]

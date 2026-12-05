@@ -1,5 +1,10 @@
 {
-  "chat.image_request_rejected": "サーバーが画像の添付を拒否しました。{reason}",
+  "chat.image_request_rejected": "サーバーが画像を含むリクエストを受け付けませんでした。{reason}",
+  "chat.api_authentication_failed": "APIの認証に失敗しました。{reason}",
+  "chat.api_access_denied": "このAPIリクエストを実行する権限がありません。{reason}",
+  "chat.api_limit_reached": "APIのリクエスト数または利用量の上限に達しました。{reason}",
+  "chat.api_server_error": "APIサーバーでエラーが発生しました。{reason}",
+  "chat.api_request_failed": "APIリクエストに失敗しました。{reason}",
   "screen.frame_missing": "共有した画面を確認できないため、テキストのみで回答します。",
   "screen.no_sources": "共有できるモニターやウィンドウがありません。",
   "screen.select_source": "共有する画面を選択",

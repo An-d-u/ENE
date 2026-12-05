@@ -17,7 +17,7 @@ from ..ai.life_record_types import (
 )
 from ..ai.note_service import NoteCommand, NoteCommandResult, NotePlan, NoteService
 from ..ai.response_protocol import (
-    ImageRequestRejected,
+    ImageRequestHTTPError,
     OneShotGenerationResult,
     OneShotTokenUsage,
     RESPONSE_ENVELOPE_SCHEMA_VERSION,
@@ -697,8 +697,8 @@ class AIWorker(QThread):
             local_message = _local_validation_message(failure)
             category = "validation_error" if local_message is not None else "provider_error"
             public_error = local_message if local_message is not None else category
-            if type(failure) is ImageRequestRejected and self.images and self.screen_frame is None:
-                public_error = failure.public_message(self.llm_client.api_key, self.images)
+            if type(failure) is ImageRequestHTTPError and self.images and self.screen_frame is None:
+                public_error = failure.public_message()
             print(f"[AI Worker] request_failed category={category} exception_class={exception_class}")
             if self._is_cancelled():
                 return

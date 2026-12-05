@@ -25,7 +25,6 @@ from ..companion.protocol import (
 from ..companion.transcript import TranscriptEvent
 from ..companion.requests import AdmissionResult
 from ..companion.adapter import AdapterError
-from ..i18n import tr
 
 
 @dataclass(repr=False)
@@ -312,7 +311,7 @@ class CompanionPCBridgeMixin:
     def reroll_companion_message(self, raw):
         return self._retry_companion_message(raw, "reroll")
 
-    def _display_companion_error(self, text, *, request_ref, image_status=None):
+    def _display_companion_error(self, text, *, request_ref, image_status=None, public_text=None):
         """오류 안내를 재시도 대상에 연결하되 성공 답변이나 내부 기억으로 기록하지 않는다."""
         if not self._companion_request_is_current(request_ref):
             return False
@@ -331,11 +330,8 @@ class CompanionPCBridgeMixin:
         if request_ref.key in state.failed_assistant_ids:
             return True
         # 요청 기기와 관계없이 서버 오류에는 PC 문서 문맥이 인용될 수 있다.
-        public_text = text
-        if image_status is not None:
-            public_text = tr("chat.image_request_rejected", reason=f"HTTP {image_status}")
         event = state.public_transcript.publish_assistant(
-            public_text, request_id=request_ref.request_id
+            public_text or text, request_id=request_ref.request_id
         )
         if event is None:
             return True

@@ -15,6 +15,7 @@ from src.ai.http_llm_clients import (
     OllamaClient, OpenAICompatibleClient, OpenAIResponseAPIClient,
 )
 from src.ai.llm_provider import LLMProviderConfig, create_llm_client
+from src.ai.response_protocol import ImageRequestHTTPError
 from src.core.bridge_mixins.screen import ScreenBridgeMixin
 from src.core.bridge_workers import AIWorker
 from src.core.debug_logging import configure_debug_logging
@@ -158,7 +159,7 @@ def test_custom_manual_image_reaches_sender_and_returns_server_reason(monkeypatc
     assert len(wire) == 1
     assert_current_image(client.wire_format, wire[0])
     assert len(errors) == 1 and not replies
-    assert errors[0].startswith("image_request_rejected:HTTP 422")
+    assert errors[0].startswith("image_request_error:HTTP 422")
     assert reason in errors[0]
     assert f"{key}는" not in errors[0]
     for private in (ENCODED[:22], ENCODED[-22:], "합성 내부 기록"):
@@ -168,13 +169,92 @@ def test_custom_manual_image_reaches_sender_and_returns_server_reason(monkeypatc
     events = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
     result, = [event for event in events if event["event"] == "result"]
     assert result["status"] == "error" and result["status_code"] == 422
-    assert "error_body" not in result
-    assert all(value not in str(events) for value in (ENCODED, reason, "합성 내부 기록"))
+    assert reason in result["error_body"] and "합성 내부 기록" in result["error_body"]
+    assert all(value not in str(events) for value in (ENCODED[:22], ENCODED[-22:], f"{key}는"))
     assert client.get_conversation_history() == [{"role": "user", "content": "합성 이전 질문"}]
 
     worker.run()
     assert len(wire) == 2 and len(errors) == 1 and replies == [ANSWER]
     assert_current_image(client.wire_format, wire[1])
+
+
+@pytest.mark.parametrize(("provider", "status"), [
+    ("openai", 401), ("openrouter", 403), ("anthropic", 429), ("ollama", 503),
+])
+def test_named_provider_forwards_manual_image_http_status_and_detail(monkeypatch, provider, status):
+    client = create_llm_client(
+        LLMProviderConfig(provider=provider, api_key="synthetic-wire-key", model_name="synthetic-manual"),
+        settings=structured_settings(ollama_image_input_enabled=True, structured_response_mode="legacy"),
+    )
+    detail = "합성 요청을 지금 처리할 수 없습니다."
+    sent = []
+
+    def post(url, **kwargs):
+        sent.append(kwargs["json"])
+        return DummyHTTPResponse({"error": {"message": detail}}, status_code=status)
+
+    monkeypatch.setattr(requests, "post", post)
+    errors = []
+    worker = AIWorker(client, QUESTION, images=[{"dataUrl": "data:image/jpeg;base64," + ENCODED}])
+    worker.error_occurred.connect(errors.append)
+    worker.run()
+    assert len(sent) == 1
+    assert_current_image(client.wire_format, sent[0])
+    assert errors == [f"image_request_error:HTTP {status} — {detail}"]
+
+
+def test_manual_image_schema_downgrade_reaches_legacy_sender(monkeypatch):
+    client = create_llm_client(
+        LLMProviderConfig(provider="openai", api_key="synthetic", model_name="synthetic-image-downgrade"),
+        settings=structured_settings(),
+    )
+    sent = []
+
+    def post(url, **kwargs):
+        sent.append(kwargs["json"])
+        if len(sent) == 1:
+            return DummyHTTPResponse({"error": {"message": "Unknown parameter: text.format"}}, status_code=400)
+        return response(client.wire_format, legacy_final_reply(ANSWER))
+
+    monkeypatch.setattr(requests, "post", post)
+    result = asyncio.run(client.send_message_with_images(QUESTION, [{"dataUrl": "data:image/jpeg;base64," + ENCODED}]))
+    assert result[0] == ANSWER
+    assert len(sent) == 2 and "text" in sent[0] and "text" not in sent[1]
+    for payload in sent:
+        assert_current_image(client.wire_format, payload)
+
+
+def test_manual_image_error_masks_transport_credentials_and_earlier_attachment(monkeypatch, tmp_path):
+    client = make_client(OpenAICompatibleClient)
+    prior = base64.b64encode(b"synthetic previous attachment for transport testing").decode()
+    client._history = [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + prior}},
+    ]}]
+    reason = "합성 도형의 너비 정보를 확인해 주세요."
+    transport_key = "demo-transport-credential"
+
+    def post(url, **kwargs):
+        assert prior in str(kwargs["json"]) and ENCODED in str(kwargs["json"])
+        failure = DummyHTTPResponse(
+            {"message": f"{reason} {transport_key} {prior[12:34]} {ENCODED[84:121]}",
+             "details": {prior: "합성 형식 정보"}}, status_code=422,
+        )
+        failure.request = requests.Request("POST", url, headers={"Authorization": f"Basic {transport_key}"}).prepare()
+        return failure
+
+    monkeypatch.setattr(requests, "post", post)
+    configure_debug_logging({"debug_mode": True}, root=tmp_path)
+    try:
+        with pytest.raises(ImageRequestHTTPError) as error:
+            asyncio.run(client.send_message_with_images(QUESTION, [{"dataUrl": "data:image/jpeg;base64," + ENCODED}]))
+    finally:
+        configure_debug_logging({"debug_mode": False}, root=tmp_path)
+    assert error.value.__context__ is None
+    log, = tmp_path.rglob("*.jsonl")
+    error_body = json.loads(log.read_text("utf-8").splitlines()[-1])["error_body"]
+    for visible in (error.value.public_message(), error_body):
+        assert reason in visible
+        assert all(secret not in visible for secret in (transport_key, prior[12:34], ENCODED[84:121]))
 
 
 @pytest.mark.parametrize(("body", "text", "content_type", "detail"), [
@@ -193,7 +273,7 @@ def test_image_rejection_extracts_one_message_or_only_http_status(monkeypatch, b
     worker = AIWorker(client, QUESTION, images=[{"dataUrl": "data:image/jpeg;base64," + ENCODED}])
     worker.error_occurred.connect(errors.append)
     worker.run()
-    assert errors == ["image_request_rejected:HTTP 413" + (f" — {detail}" if detail else "")]
+    assert errors == ["image_request_error:HTTP 413" + (f" — {detail}" if detail else "")]
 
 
 @pytest.mark.parametrize("cls", FORMATS)
@@ -263,8 +343,9 @@ def test_revoke_while_preparing_wire_cancels_observation_and_degrades_question(m
 def test_image_error_cannot_echo_original_bytes_into_diagnostics(monkeypatch, tmp_path, image_source):
     client = make_client(OpenAICompatibleClient)
     configure_debug_logging({"debug_mode": True}, root=tmp_path)
+    detail = "합성 이미지 처리 작업이 대기 중입니다."
     monkeypatch.setattr(requests, "post", lambda *a, **kw: DummyHTTPResponse(
-        status_code=503, text=json.dumps({"message": ENCODED}),
+        {"message": f"{detail} {ENCODED} {ENCODED[75:102]}"}, status_code=503,
     ))
     try:
         with pytest.raises(requests.HTTPError) as error:
@@ -278,7 +359,14 @@ def test_image_error_cannot_echo_original_bytes_into_diagnostics(monkeypatch, tm
     finally:
         configure_debug_logging({"debug_mode": False}, root=tmp_path)
     assert ENCODED not in str(error.value)
-    assert all(ENCODED not in file.read_text("utf-8") for file in tmp_path.rglob("*.jsonl"))
+    logs = list(tmp_path.rglob("*.jsonl"))
+    if image_source == "history":
+        log, = logs
+        result = json.loads(log.read_text("utf-8").splitlines()[-1])
+        assert result["status_code"] == 503 and detail in result["error_body"]
+        assert ENCODED[:22] not in result["error_body"] and ENCODED[75:102] not in result["error_body"]
+    else:
+        assert not logs
 
 
 def test_observation_http_failure_is_silent_and_keeps_history(monkeypatch):

@@ -1,5 +1,10 @@
 {
   "chat.image_request_rejected": "이미지 첨부 요청을 서버가 거절했습니다. {reason}",
+  "chat.api_authentication_failed": "API 인증에 실패했습니다. {reason}",
+  "chat.api_access_denied": "이 API 요청을 실행할 권한이 없습니다. {reason}",
+  "chat.api_limit_reached": "API 요청 또는 사용량 한도에 도달했습니다. {reason}",
+  "chat.api_server_error": "API 서버 오류가 발생했습니다. {reason}",
+  "chat.api_request_failed": "API 요청에 실패했습니다. {reason}",
   "screen.frame_missing": "공유한 화면을 확인할 수 없어 텍스트로 답합니다.",
   "screen.no_sources": "공유할 수 있는 모니터나 창이 없습니다.",
   "screen.select_source": "공유할 화면 선택",
