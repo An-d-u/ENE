@@ -3,7 +3,7 @@ from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QComboBox, QGroupBox, QLabel, QTabWidget
 
-from test_fish_audio_settings_ui import dialog_factory
+from test_fish_audio_settings_ui import dialog_factory as dialog_factory
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +68,21 @@ def test_settings_sections_group_related_controls_and_preserve_edits(dialog_fact
     values = dialog._get_current_values()
     assert values["enable_global_ptt"] is True
     assert values["mouse_tracking_enabled"] is False
+
+
+def test_ene_profile_shortcut_explains_unavailable_editor(dialog_factory, tmp_path, monkeypatch):
+    for name in ("ENE_USER_DATA_DIR", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    dialog = dialog_factory()
+    dialog.show()
+    dialog.focus_section("ene_profile")
+    QApplication.processEvents()
+
+    visible_labels = {label.text() for label in dialog.findChildren(QLabel) if label.isVisible()}
+    assert "에네 프로필이 아직 초기화되지 않아 편집 패널을 열 수 없습니다." in visible_labels
+    assert "학습 정보" not in {
+        group.title() for group in dialog.findChildren(QGroupBox) if group.isVisible()
+    }
 
 
 def test_provider_jumps_and_removed_hints_follow_the_visible_form(dialog_factory):

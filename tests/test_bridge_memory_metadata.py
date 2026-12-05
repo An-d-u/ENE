@@ -508,10 +508,8 @@ def test_manual_review_publishes_topic_hints_and_saves_them_on_approval(summary_
     assert {topic.keyword for topic in stored_topics} == set(keywords)
 
 
-def test_manual_review_passes_the_topic_context_loaded_for_a_reply(summary_bridge):
-    client = _ReviewLLMClient()
-    summary_bridge.set_llm_client(client)
-    topics = summary_bridge.knowledge_map_manager
+def _send_replies_with_board_topic(bridge, answers):
+    topics = bridge.knowledge_map_manager
     clue = "가상 조립판의 테두리는 남색이다."
     topics.merge_hints_direct([{
         "keyword": "가상 조립판", "subject": "테두리", "type": "status_flow",
@@ -520,15 +518,58 @@ def test_manual_review_passes_the_topic_context_loaded_for_a_reply(summary_bridg
     query = "가상 조립판"
     expected = asyncio.run(topics.async_build_context_block(query, top_k=2))
     assert clue in expected
+    for answer in answers:
+        bridge.send_to_ai(query)
+        assert expected in asyncio.run(build_memory_context(bridge.llm_client, query))
+        bridge.worker.reply(answer)
+    return expected
+
+
+def test_manual_review_passes_the_topic_context_loaded_for_a_reply(summary_bridge):
+    client = _ReviewLLMClient()
+    summary_bridge.set_llm_client(client)
     reviews = QSignalSpy(summary_bridge.summary_review_ready)
 
-    summary_bridge.send_to_ai(query)
-    assert expected in asyncio.run(build_memory_context(client, query))
-    summary_bridge.worker.reply("남색 테두리를 표시했습니다.")
+    expected = _send_replies_with_board_topic(summary_bridge, ["남색 테두리를 표시했습니다."])
     summary_bridge.summarize_now()
 
     _review_payload(reviews)
     assert client.loaded_topic_context_calls == [expected]
+
+
+@pytest.mark.parametrize("accepts_options", [False, True], ids=["legacy-pair", "metadata-with-options"])
+def test_auto_review_adapts_repeated_topics_to_legacy_callbacks(summary_bridge, tmp_path, accepts_options):
+    summary = "가상 판의 테두리 점검"
+    facts = ["[goal] 가상 판의 테두리를 점검한다."]
+    calls = []
+
+    async def summarize_pair(messages):
+        calls.append((list(messages), {}))
+        return summary, facts
+
+    async def summarize_with_metadata(messages, **options):
+        calls.append((list(messages), options))
+        return summary, facts, {"memory_type": "task"}
+
+    client = summary_bridge.llm_client
+    client.summarize_conversation = summarize_with_metadata if accepts_options else summarize_pair
+    reviews = QSignalSpy(summary_bridge.summary_review_ready)
+    finished = QSignalSpy(summary_bridge.summary_review_finished)
+    context = _send_replies_with_board_topic(
+        summary_bridge, ["첫 테두리를 표시했습니다.", "같은 테두리를 다시 확인했습니다."],
+    )
+    messages = list(summary_bridge.conversation_buffer)
+
+    asyncio.run(summary_bridge._auto_summarize())
+    payload = _review_payload(reviews)
+    assert calls == [(messages, {"loaded_topic_memory_context": context} if accepts_options else {})]
+    assert payload["user_facts"] == facts
+    assert MemoryManager(tmp_path / "memories.json").memories == []
+
+    summary_bridge.approve_summary_review(json.dumps(payload, ensure_ascii=False))
+    assert list(finished) == [["auto", "saved"]]
+    saved, = MemoryManager(tmp_path / "memories.json").memories
+    assert (saved.summary, saved.memory_type) == (summary, "task" if accepts_options else "general")
 
 
 def test_auto_summarize_exposes_topic_hints_for_review_without_saving(summary_bridge, tmp_path):

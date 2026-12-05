@@ -1,6 +1,6 @@
 """합성 Qt 콜백으로 저장 확인·충돌·늦은 응답을 검사한다."""
 
-from test_chat_ui_assets import _run_live2d_parameter_runtime_case
+from tests.chat_dom import run_live2d_parameter_case
 
 
 SETUP = """
@@ -28,7 +28,7 @@ live2dParameterState.dirtyValues.ParamAccent = .8;
 
 
 def run(case):
-    return _run_live2d_parameter_runtime_case(SETUP + case)
+    return run_live2d_parameter_case(SETUP + case)
 
 
 def test_success_waits_for_storage_acknowledgement():

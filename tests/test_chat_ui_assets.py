@@ -3,6 +3,7 @@ import json
 import re
 import subprocess
 
+from tests.chat_dom import run_live2d_parameter_case
 from tests.test_companion_character_runtime import run_character
 
 
@@ -28,53 +29,6 @@ def _runtime_motion_state_text() -> str:
 
 def _gesture_runtime_text() -> str:
     return (WEB_DIR / "runtime_gesture_engine.js").read_text(encoding="utf-8-sig")
-
-
-def _live2d_parameter_runtime_text() -> str:
-    return "\n".join(
-        (WEB_DIR / path).read_text(encoding="utf-8-sig")
-        for path in [
-            "runtime_live2d_parameter_core.js",
-            "runtime_live2d_parameter_ui.js",
-            "runtime_live2d_parameters.js",
-        ]
-    )
-
-
-def _run_live2d_parameter_runtime_case(case_script: str) -> dict:
-    runtime_paths = [
-        str(WEB_DIR / "runtime_live2d_parameter_core.js"),
-        str(WEB_DIR / "runtime_live2d_parameter_ui.js"),
-        str(WEB_DIR / "runtime_live2d_parameters.js"),
-    ]
-    node_script = f"""
-const fs = require('fs');
-const vm = require('vm');
-
-const runtimeSource = {json.dumps(runtime_paths)}.map((path) => fs.readFileSync(path, 'utf8')).join('\\n');
-const caseSource = {json.dumps(case_script)};
-const context = {{
-    window: {{}},
-    console: {{
-        warn: () => {{}},
-    }},
-    result: null,
-}};
-
-vm.createContext(context);
-vm.runInContext(runtimeSource + '\\n' + caseSource, context, {{
-    filename: 'runtime_live2d_parameters.js',
-}});
-process.stdout.write(JSON.stringify(context.result));
-"""
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    return json.loads(completed.stdout)
 
 
 def _run_image_avatar_runtime_case(case_script: str) -> dict:
@@ -1630,7 +1584,7 @@ def test_live2d_model_notifies_parameter_runtime_after_model_load():
 
 
 def test_live2d_parameter_runtime_merges_dirty_removes_and_skips_invalid_values():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 const validIds = [
@@ -1679,7 +1633,7 @@ result = { calls };
 
 
 def test_live2d_parameter_runtime_never_applies_expression_sensitive_overrides():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 const validIds = ['ParamRibbon', 'ParamEyeLOpen', 'ParamMouthOpenY', 'ParamAngleX'];
@@ -1711,7 +1665,7 @@ result = { calls };
 
 
 def test_live2d_parameter_runtime_hooks_each_model_once_and_ignores_stale_hooks():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 function makeModel() {
     const coreModel = {
@@ -1778,7 +1732,7 @@ result = {
 
 
 def test_live2d_parameter_metadata_reads_getters_and_parameter_fallbacks():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const getterCoreModel = {
     getParameterIds: () => ['ParamDecorA', 'ParamEyeLOpen'],
@@ -1862,7 +1816,7 @@ result = {
 
 
 def test_live2d_parameter_metadata_uses_display_info_from_model_config():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const coreModel = {
     getParameterIds: () => ['ParamRibbon', 'ParamEyeLOpen'],
@@ -1922,7 +1876,7 @@ result = collectLive2DParameterMetadata();
 
 
 def test_live2d_parameter_save_payload_keeps_only_saved_dirty_and_favorites_values():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 live2dParameterState.metadata = [
     { id: 'ParamVisibleOnly', current: 0.5, default: 0, min: -1, max: 1, recommended: true },
@@ -1949,7 +1903,7 @@ result = buildLive2DParameterSavePayload();
 
 
 def test_live2d_parameter_save_payload_drops_expression_sensitive_parameters():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 live2dParameterState.values = {
     ParamRibbon: 0.75,
@@ -1976,7 +1930,7 @@ result = buildLive2DParameterSavePayload();
 
 
 def test_live2d_parameter_same_model_update_preserves_unsaved_edits():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 window.live2dModel = {
@@ -2059,7 +2013,7 @@ result = {
 
 
 def test_live2d_parameter_same_model_update_preserves_unsaved_favorite_add():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 window.onLive2DParameterModelChanged({
     modelKey: 'model-a',
@@ -2089,7 +2043,7 @@ result = {
 
 
 def test_live2d_parameter_same_model_update_preserves_unsaved_favorite_removal():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 window.onLive2DParameterModelChanged({
     modelKey: 'model-a',
@@ -2119,7 +2073,7 @@ result = {
 
 
 def test_live2d_parameter_changed_model_resets_favorites_from_config():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 window.onLive2DParameterModelChanged({
     modelKey: 'model-a',
@@ -2150,7 +2104,7 @@ result = {
 
 
 def test_live2d_parameter_changed_model_migrates_legacy_pinned_config_to_favorites():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 window.onLive2DParameterModelChanged({
     modelKey: 'model-a',
@@ -2176,7 +2130,7 @@ result = {
 
 
 def test_live2d_parameter_input_updates_row_without_replacing_list():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 function makeElement(tagName) {
     return {
@@ -2266,7 +2220,7 @@ result = {
 
 
 def test_live2d_parameter_save_refuses_empty_model_key_without_clearing_dirty_state():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 const toasts = [];
@@ -2302,7 +2256,7 @@ result = {
 
 
 def test_live2d_parameter_save_refuses_non_ready_status_and_missing_bridge():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const toasts = [];
 window.showToast = (message, type) => toasts.push([message, type]);
@@ -2333,7 +2287,7 @@ result = {
 
 
 def test_live2d_parameter_reset_removes_saved_param_and_restores_default():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 window.live2dModel = {
@@ -2378,7 +2332,7 @@ result = {
 
 
 def test_live2d_parameter_button_prefers_native_inspector_when_bridge_available():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 const button = {
@@ -2419,7 +2373,7 @@ result = {
 
 
 def test_live2d_parameter_native_inspector_commands_update_runtime_state():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 window.live2dModel = {
@@ -2477,7 +2431,7 @@ result = {
 
 
 def test_live2d_parameter_native_value_update_does_not_rerender_dom_panel():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 let renderCalls = 0;
 renderLive2DParameterInspector = () => {

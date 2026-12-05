@@ -1,7 +1,6 @@
 import json
 import sys
 import types
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +22,11 @@ from src.ui.calendar_dialog import CalendarDialog
 from src.ui.memory_dialog import MemoryDialog
 from src.ui.profile_dialog import ProfileDialog
 from src.ui.topic_memory_mindmap import TopicMemoryMindmapPanel
+from tests.settings_ui_helpers import (
+    stub_prompt_module as _stub_prompt_module,
+    visible_control as _visible_control,
+    visible_widgets as _visible_widgets,
+)
 
 
 _BUNDLED_LOCALES = Path(__file__).resolve().parents[1] / "src" / "locales"
@@ -517,21 +521,6 @@ def test_topic_memory_mindmap_panel_apply_theme_uses_settings_palette():
     panel.close()
 
 
-@contextmanager
-def _stub_prompt_module():
-    prompt_stub = types.ModuleType("src.ai.prompt")
-    prompt_stub.get_available_emotions = lambda: ["eyeclose", "shy"]
-    previous_prompt_module = sys.modules.get("src.ai.prompt")
-    sys.modules["src.ai.prompt"] = prompt_stub
-    try:
-        yield
-    finally:
-        if previous_prompt_module is None:
-            sys.modules.pop("src.ai.prompt", None)
-        else:
-            sys.modules["src.ai.prompt"] = previous_prompt_module
-
-
 @pytest.mark.parametrize("selected, expected", [
     ("usb", [("", "시스템 기본 장치"), ("speaker", "Studio speaker (기본)"),
              ("usb", "USB DAC (현재 사용 중)")]),
@@ -638,19 +627,6 @@ def open_localized_settings():
         if dialog.isVisible():
             dialog.close()
         dialog.deleteLater()
-
-
-def _visible_widgets(root, widget_type):
-    return [widget for widget in root.findChildren(widget_type) if widget.isVisible()]
-
-
-def _visible_control(root, widget_type, text):
-    matches = [
-        widget for widget in _visible_widgets(root, widget_type)
-        if text in (widget.text(), widget.accessibleName())
-    ]
-    assert len(matches) == 1, f"화면에서 {text!r} 컨트롤 {len(matches)}개를 찾았습니다."
-    return matches[0]
 
 
 def _labeled_combo(root, label):
