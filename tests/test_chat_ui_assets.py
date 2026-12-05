@@ -1184,7 +1184,7 @@ result = {
 
 
 def test_expressive_motion_moves_idle_and_speaking_model_and_yields_to_head_pat():
-    run_character(r"""
+    case = r"""
 context.Math = Object.create(Math);
 context.Math.random = () => 0.5;
 const character = context.createCharacter({...host, kind: 'pc'}, canvas);
@@ -1215,6 +1215,7 @@ assert.equal(context.playSyntheticGesture('nod'), true);
 assert.equal(character.applyHeadPat(pat), true);
 await poseAfter(8);
 assert.equal(values.get('ParamEyeLOpen'), 0);
+assert.equal(values.get('ParamEyeROpen'), 0);
 assert.equal(context.isSyntheticGestureActive(), false);
 assert.equal(context.playSyntheticGesture('nod'), false);
 assert.equal(character.applyHeadPat({...pat, seq: 1, phase: 'ended'}), true);
@@ -1223,8 +1224,41 @@ assert.equal(context.playSyntheticGesture('nod'), true);
 context.stopSyntheticGesture();
 context.setExpressiveMotionConfig(false);
 assert.deepEqual(await poseAfter(20), rest);
+
+// Cubism이 매 프레임 기본 눈 모양 위에 그리는 표정과 모델 좌표를 기록한다.
+const core = context.live2dModel.internalModel.coreModel;
+const neutralEyes = {ParamEyeLOpen: 1, ParamEyeROpen: 1, ParamEyeLSquint: 0, ParamEyeRSquint: 0};
+core.multiplyParameterValueById = (id, factor, weight = 1) =>
+    values.set(id, values.get(id) * (1 + (factor - 1) * weight));
+core.addParameterValueById = (id, offset, weight = 1) =>
+    values.set(id, values.get(id) + offset * weight);
+const eyeIds = [...Object.keys(neutralEyes), 'ParamEyeBallX', 'ParamEyeBallY'];
+const eyeFrames = [];
+context.Math.random = () => gazeRoll;
+context.setExpressiveMotionConfig(true);
+for (let i = 0; i < 140; i++) {
+    for (const [id, value] of Object.entries(neutralEyes)) core.setParameterValueById(id, value);
+    await tick();
+    eyeFrames.push(Object.fromEntries(eyeIds.map(id => [id, values.get(id)])));
+}
 character.dispose();
-""")
+return eyeFrames;
+"""
+    # 같은 시각의 기본 몸동작에서 미세 시선이 추가한 차이만 비교한다.
+    glance, quiet = [run_character(f"const gazeRoll = {roll};\n" + case) for roll in (0.2, 0.99)]
+    peak = max(range(len(glance)), key=lambda i: glance[i]["ParamEyeLSquint"])
+    for eye in ("L", "R"):
+        opened, smiled = f"ParamEye{eye}Open", f"ParamEye{eye}Squint"
+        assert 0 < glance[peak][opened] < quiet[peak][opened] <= 1
+        assert glance[peak][smiled] > quiet[peak][smiled] == 0
+    for axis in ("ParamEyeBallX", "ParamEyeBallY"):
+        assert abs(glance[peak][axis] - quiet[peak][axis]) > 0.001
+    assert any(
+        active["ParamEyeLOpen"] == active["ParamEyeROpen"] == 1
+        and active["ParamEyeLSquint"] == active["ParamEyeRSquint"] == 0
+        and all(abs(active[axis] - idle[axis]) < 0.001 for axis in ("ParamEyeBallX", "ParamEyeBallY"))
+        for active, idle in zip(glance[peak + 1:], quiet[peak + 1:], strict=True)
+    )
 
 
 def test_gesture_player_animates_and_clears_the_model_after_finish_or_cancel():

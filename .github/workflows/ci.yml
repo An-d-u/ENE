@@ -43,4 +43,4 @@ jobs:
         run: python -m coverage run --source=src -m pytest -q
 
       - name: Check full source coverage
-        run: python -m coverage report --show-missing --skip-empty --precision=2 --fail-under=80
+        run: python -m coverage report --show-missing --skip-empty --precision=6 --fail-under=80

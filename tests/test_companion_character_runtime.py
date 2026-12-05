@@ -104,7 +104,7 @@ const host={emitInput:value=>inputs.push(value),assetUrl:(kind,id)=>'https://app
 async function main() {
 CASE
 }
-main().then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{console.error(error);process.exitCode=1;});
+main().then(observation=>process.stdout.write(JSON.stringify({ok:true, observation}))).catch(error=>{console.error(error);process.exitCode=1;});
 """
     pc_entry = (WEB / "script.js").read_text(encoding="utf-8")
     script = harness.replace("SOURCE", json.dumps(source)).replace(
@@ -120,7 +120,9 @@ main().then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{c
         timeout=20,
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"ok": True}
+    report = json.loads(result.stdout)
+    assert report["ok"] is True
+    return report.get("observation")
 
 
 def test_phone_invalidation_preserves_prepared_model_and_cancels_late_expression():
