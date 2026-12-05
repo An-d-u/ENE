@@ -3,7 +3,6 @@ import json
 import pytest
 
 from src.core.bridge import AIWorker, WebBridge
-from src.core.bridge_mixins.thoughts import ThoughtBridgeMixin
 
 
 class _DummySignal:
@@ -68,7 +67,6 @@ def _response_ready_dummy(goal_manager=None):
     dummy.reroll_state_changed = _DummySignal()
     dummy._check_auto_summarize = lambda: None
     dummy._resolve_token_usage_payload = lambda payload="": payload or "{}"
-    dummy._sanitize_visible_response_text = lambda text: WebBridge._sanitize_visible_response_text(dummy, text)
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
     dummy._remember_tracked_promise_ids = lambda ids=None: None
     dummy._collect_promise_ids = lambda items=None: []
@@ -108,11 +106,18 @@ def test_on_response_ready_applies_goal_update_and_emits_fresh_snapshot():
 
 def test_on_response_ready_continues_message_emit_without_goal_manager_or_payload():
     dummy = _response_ready_dummy(goal_manager=None)
+    visible = "색상 [12]는 [normal](#sample)과 [Enter]로 확인합니다."
 
-    WebBridge._on_response_ready(dummy, "그대로 보여줄 응답", "normal", "", [])
+    WebBridge._on_response_ready(dummy, f"{visible} [glow]", "glow", "", [])
 
-    assert dummy.message_received.emitted == [("그대로 보여줄 응답", "normal", "")]
+    assert dummy.message_received.emitted == [(visible, "glow", "")]
     assert dummy.goal_items_updated.emitted == []
+
+
+def _display_reply(text):
+    bridge = _response_ready_dummy()
+    WebBridge._on_response_ready(bridge, text, "normal", "", [])
+    return bridge.message_received.emitted[0][0]
 
 
 @pytest.mark.parametrize(
@@ -144,10 +149,7 @@ LEAK_D
     ],
 )
 def test_bridge_visible_sanitizer_discards_malformed_reserved_blocks(response_text, secrets):
-    sanitized = ThoughtBridgeMixin._sanitize_visible_response_text(
-        ThoughtBridgeMixin(),
-        response_text,
-    )
+    sanitized = _display_reply(response_text)
 
     assert sanitized == "VISIBLE"
     for secret in secrets:
@@ -157,8 +159,7 @@ def test_bridge_visible_sanitizer_discards_malformed_reserved_blocks(response_te
 
 
 def test_bridge_visible_sanitizer_strips_orphan_reserved_close_markers():
-    sanitized = ThoughtBridgeMixin._sanitize_visible_response_text(
-        ThoughtBridgeMixin(),
+    sanitized = _display_reply(
         "[/analysis] VISIBLE [normal] AFTER [/thought]",
     )
 
@@ -180,10 +181,7 @@ SYNTHETIC_PROACTIVE
 [/proactive_conversation]
 END"""
 
-    sanitized = ThoughtBridgeMixin._sanitize_visible_response_text(
-        ThoughtBridgeMixin(),
-        response_text,
-    )
+    sanitized = _display_reply(response_text)
 
     assert sanitized.split() == ["VISIBLE", "END"]
     assert "SYNTHETIC_THOUGHT" not in sanitized
@@ -192,8 +190,7 @@ END"""
 
 
 def test_bridge_visible_sanitizer_extracts_spaced_mixed_case_analysis():
-    sanitized = ThoughtBridgeMixin._sanitize_visible_response_text(
-        ThoughtBridgeMixin(),
+    sanitized = _display_reply(
         "[ AnAlYsIs ]\nuser_intent=synthetic_intent\n[ / analysis ]\nVISIBLE",
     )
 
@@ -203,8 +200,7 @@ def test_bridge_visible_sanitizer_extracts_spaced_mixed_case_analysis():
 
 
 def test_bridge_visible_sanitizer_removes_closed_tts_block():
-    sanitized = ThoughtBridgeMixin._sanitize_visible_response_text(
-        ThoughtBridgeMixin(),
+    sanitized = _display_reply(
         "VISIBLE\n[tts]\nSYNTHETIC_TTS\n[/tts]",
     )
 
@@ -214,10 +210,7 @@ def test_bridge_visible_sanitizer_removes_closed_tts_block():
 
 
 def test_sanitize_visible_response_text_removes_leaked_goal_update_block():
-    dummy = type("BridgeDummy", (), {})()
-
-    sanitized = WebBridge._sanitize_visible_response_text(
-        dummy,
+    sanitized = _display_reply(
         "좋아요.\n[ene_goal_update]\naction=create\ntype=short_term\ntitle=물 마시기\nreason=건강\n[/ene_goal_update]\n계속 갈게요.",
     )
 
@@ -225,10 +218,7 @@ def test_sanitize_visible_response_text_removes_leaked_goal_update_block():
 
 
 def test_sanitize_visible_response_text_removes_unclosed_goal_update_block_to_end():
-    dummy = type("BridgeDummy", (), {})()
-
-    sanitized = WebBridge._sanitize_visible_response_text(
-        dummy,
+    sanitized = _display_reply(
         "좋아요.\n[ene_goal_update]\naction=create\ntitle=보이면 안 됨\nreason=닫는 태그 없음",
     )
 

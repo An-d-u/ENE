@@ -463,7 +463,6 @@ def test_on_response_ready_stores_proactive_conversation_when_no_promises():
     dummy._last_request_payload = {"type": "text"}
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append((role, text, timestamp or "2026-05-26 21:20"))
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
@@ -526,7 +525,6 @@ def test_on_response_ready_marks_active_proactive_completed_for_cooldown():
     dummy._last_request_payload = {"type": "proactive"}
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append((role, text, timestamp or "2026-05-26 21:20"))
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
@@ -584,7 +582,6 @@ def test_on_response_ready_defers_proactive_completion_until_tts_pending_respons
     dummy._last_request_payload = {"type": "proactive"}
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append((role, text, timestamp or "2026-05-26 21:20"))
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
@@ -659,7 +656,6 @@ def test_on_response_ready_does_not_chain_proactive_conversations_from_active_pr
     dummy._last_request_payload = {"type": "proactive"}
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append((role, text, timestamp or "2026-05-26 21:20"))
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
@@ -724,7 +720,6 @@ def test_on_response_ready_drops_active_proactive_reply_when_feature_is_disabled
     dummy._last_request_payload = {"type": "proactive"}
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append((role, text, timestamp or "2026-05-26 21:20"))
     history_refreshes = []

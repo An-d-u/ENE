@@ -118,9 +118,6 @@ class _ResponseReadyBridge:
         self.token_usage_ready = _DummySignal()
         self.reroll_state_changed = _DummySignal()
 
-    def _sanitize_visible_response_text(self, text):
-        return WebBridge._sanitize_visible_response_text(self, text)
-
     def _are_ene_thoughts_enabled(self):
         return False
 

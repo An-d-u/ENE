@@ -132,7 +132,6 @@ def build_promise_bridge_dummy(*, response_metadata=None):
     dummy._active_proactive_id = ""
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda _snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._sanitize_visible_thought_text = lambda text: str(text or "").strip()
     dummy._are_ene_thoughts_enabled = lambda: True
     dummy._resolve_token_usage_payload = lambda payload="": payload
@@ -299,7 +298,6 @@ def test_response_ready_respects_schedule_recognition_setting_for_direct_events(
     dummy._active_proactive_id = ""
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append(
         (role, text, timestamp or "2026-04-06 21:00")
@@ -514,7 +512,6 @@ def test_on_response_ready_stores_assistant_promise_when_user_requested_schedule
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append(
         (role, text, timestamp or "2026-04-07 10:00")
@@ -574,7 +571,6 @@ def test_on_response_ready_stores_assistant_promise_when_user_requested_schedule
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append(
         (role, text, timestamp or "2026-04-07 10:00")
@@ -636,7 +632,6 @@ def test_on_response_ready_stores_assistant_promise_after_user_accepts_recent_su
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append(
         (role, text, timestamp or "2026-04-07 21:11")
@@ -695,7 +690,6 @@ def test_on_response_ready_uses_user_fallback_only_when_llm_returns_no_promises(
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append(
         (role, text, timestamp or "2026-04-06 21:00")
@@ -758,7 +752,6 @@ def test_on_response_ready_prefers_llm_promises_over_user_fallback():
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append(
         (role, text, timestamp or "2026-04-06 21:00")
@@ -819,7 +812,6 @@ def test_on_response_ready_tracks_new_promise_ids_on_last_request_payload():
     dummy._last_assistant_response = None
     dummy._last_request_payload = {"type": "text", "message": "3분 뒤 일기 써야지"}
     dummy._emit_mood_changed = lambda snapshot: None
-    dummy._sanitize_visible_response_text = lambda text: text
     dummy._resolve_token_usage_payload = lambda payload="": payload
     dummy._append_conversation = lambda role, text, timestamp=None: dummy.conversation_buffer.append(
         (role, text, timestamp or "2026-04-06 21:00")

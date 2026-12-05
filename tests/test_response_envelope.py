@@ -1520,17 +1520,18 @@ def test_native_envelope_rejects_reply_that_is_empty_after_visible_cleanup():
 
 
 def test_native_same_language_tts_reuses_the_sanitized_visible_reply():
+    visible = "도면 [12]와 [normal](#model)을 함께 표시합니다."
     decoded = decode_response_envelope(
         valid_envelope_json(
-            reply="[normal] Visible synthetic reply",
+            reply=f"[CALM.V2+] {visible} [normal]",
             tts_text="[tts]Unused synthetic speech[/tts]",
         ),
-        requirements=make_requirements(),
+        requirements=make_requirements(allowed_emotions=("normal", "calm.v2+")),
     )
 
     assert decoded.payload is not None
-    assert decoded.payload[0] == "Visible synthetic reply"
-    assert decoded.payload[2] == "Visible synthetic reply"
+    assert decoded.payload[0] == visible
+    assert decoded.payload[2] == visible
 
 
 def test_native_tts_preserves_legitimate_bracketed_plain_content():
