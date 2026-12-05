@@ -48,14 +48,6 @@ class _DummyPromiseManager:
     def find_similar_promise(self, **kwargs):
         return None
 
-    def update_promise_title(self, reminder_id, title):
-        self.updated.append((reminder_id, title))
-        for item in self.items:
-            if item.get("id") == reminder_id:
-                item["title"] = title
-                return True
-        return False
-
     def set_status(self, reminder_id, status):
         self.updated.append((reminder_id, status))
         for item in self.items:
@@ -467,67 +459,38 @@ def test_store_local_promise_candidates_ignores_plain_time_reference():
     assert dummy.promise_manager.added == []
 
 
-def test_store_scheduled_promises_upgrades_generic_title_when_llm_title_arrives():
-    dummy = type("BridgeDummy", (), {})()
-    dummy.promise_manager = _DummyPromiseManager()
-    dummy.promise_notice = _DummySignal()
-    dummy.promise_items_updated = _DummySignal()
-    dummy._emit_promise_items_updated = lambda: WebBridge._emit_promise_items_updated(dummy)
-    dummy.promise_manager.add_promise(
-        id="scheduled-1",
-        title="대화 약속",
-        trigger_at="2026-04-06T21:10:00+09:00",
-        source="assistant",
-        source_excerpt="10분 뒤에 다시 한 번 쓰다듬어 주는 건 어때요",
-        status="scheduled",
+def test_store_scheduled_promises_upgrades_matching_local_reminder(offline_chat_bridge, tmp_path):
+    path = tmp_path / "promises.json"
+    bridge = offline_chat_bridge
+    bridge.promise_manager = PromiseReminderManager(path)
+    [original] = bridge._store_local_promise_candidates(
+        "10분 뒤에 모형의 색상표를 점검하자", "2032-06-01 10:00", source="user",
     )
-    dummy.promise_manager.find_similar_promise = lambda **kwargs: dummy.promise_manager.items[0]
+    bridge._store_scheduled_promises([{
+        "title": "색상표 점검", "trigger_at": original.trigger_at, "source": "assistant",
+        "source_excerpt": "모형의 색상표를 점검하자",
+    }])
 
-    stored = WebBridge._store_scheduled_promises(
-        dummy,
-        [
-            {
-                "title": "쓰다듬기",
-                "trigger_at": "2026-04-06T21:10:00+09:00",
-                "source": "assistant",
-                "source_excerpt": "10분 뒤에 다시 한 번 쓰다듬어 주는 건 어때요",
-            }
-        ],
-    )
-
-    assert stored == []
-    assert dummy.promise_manager.items[0]["title"] == "쓰다듬기"
+    [restored] = PromiseReminderManager(path).list_promises()
+    assert (restored.id, restored.title) == (original.id, "색상표 점검")
 
 
-def test_store_scheduled_promises_keeps_single_item_for_same_time(tmp_path):
-    dummy = type("BridgeDummy", (), {})()
-    dummy.promise_manager = PromiseReminderManager(tmp_path / "promises.json")
-    dummy.promise_notice = _DummySignal()
-    dummy.promise_items_updated = _DummySignal()
-    dummy._emit_promise_items_updated = lambda: WebBridge._emit_promise_items_updated(dummy)
-    dummy.promise_manager.add_promise(
-        title="일기 쓰기",
-        trigger_at="2026-04-07T20:00:00+09:00",
-        source="user",
-        source_excerpt="8시에 일기 쓰자",
-    )
+def test_store_scheduled_promises_preserves_nearby_distinct_items_after_reload(offline_chat_bridge, tmp_path):
+    path = tmp_path / "promises.json"
+    bridge = offline_chat_bridge
+    bridge.promise_manager = PromiseReminderManager(path)
+    items = [
+        {"title": "도안 인쇄", "trigger_at": "2032-06-01T10:00:00+09:00", "source_excerpt": "도안을 찍자"},
+        {"title": "신호등 점검", "trigger_at": "2032-06-01T10:01:00+09:00", "source_excerpt": "부품과 도색을 확인하자"},
+        {"title": "도색 확인", "trigger_at": "2032-06-01T10:01:00+09:00", "source_excerpt": "부품과 도색을 확인하자"},
+    ]
 
-    stored = WebBridge._store_scheduled_promises(
-        dummy,
-        [
-            {
-                "title": "기업 조사",
-                "trigger_at": "2026-04-07T20:00:30+09:00",
-                "source": "assistant",
-                "source_excerpt": "8시에 기업 조사 시작하자",
-            }
-        ],
-    )
+    bridge._store_scheduled_promises(items)
+    bridge._store_scheduled_promises([dict(items[1], source="assistant")])
 
-    assert stored == []
-    items = dummy.promise_manager.list_promises()
-    assert len(items) == 1
-    assert items[0].title == "일기 쓰기"
+    assert [(r.title, r.trigger_at) for r in PromiseReminderManager(path).list_promises()] == [
+        (item["title"], item["trigger_at"]) for item in items
+    ]
 
 
 def test_on_response_ready_stores_assistant_promise_when_user_requested_schedule():
@@ -986,83 +949,39 @@ def test_reroll_last_response_deletes_only_tracked_promises():
     ]
 
 
-def test_enqueue_due_promise_skips_duplicate_signature_already_in_queue():
-    dummy = type("BridgeDummy", (), {})()
-    _attach_bridge_promise_helpers(dummy)
-    dummy.worker = _RunningWorker()
-    dummy.promise_manager = _DummyPromiseManager()
-    dummy.promise_items_updated = _DummySignal()
-    dummy._emit_promise_items_updated = lambda: WebBridge._emit_promise_items_updated(dummy)
-    dummy.promise_run_queue = [
-        {
-            "id": "queued-1",
-            "title": "기업 조사",
-            "trigger_at": "2026-04-08T20:00:00+09:00",
-            "source_excerpt": "8시에 기업 조사 시작",
-        }
+def test_due_reminders_keep_distinct_contents_and_suppress_replays(offline_chat_bridge, tmp_path):
+    bridge = offline_chat_bridge
+    path = tmp_path / "promises.json"
+    bridge.promise_manager = PromiseReminderManager(path)
+    bridge.worker = _RunningWorker()
+    fields = {"title": "대화 약속", "trigger_at": "2032-06-01T10:00:00+09:00", "source": "user"}
+    first, second, duplicate = [
+        bridge.promise_manager.add_promise(**fields, source_excerpt=text)
+        for text in ("잉크 보충", "보관함 정리", "잉크  보충.")
     ]
-    dummy._active_promise_signature = None
-    dummy._recent_promise_fire_signatures = {}
-    dummy._current_promise_fire_time = lambda: __import__("datetime").datetime(2026, 4, 8, 20, 0, 0)
-    dummy._start_promise_ai_worker = lambda payload: (_ for _ in ()).throw(AssertionError("중복이면 시작되면 안 됩니다."))
+    for item in (first, second, duplicate, first):
+        bridge._enqueue_due_promise(item.to_public_dict())
 
-    dummy.promise_manager.add_promise(
-        id="dup-1",
-        title="기업 조사",
-        trigger_at="2026-04-08T20:00:00+09:00",
-        source="assistant",
-        source_excerpt="정각 8시예요",
-        status="scheduled",
-    )
-
-    WebBridge._enqueue_due_promise(
-        dummy,
-        {
-            "id": "dup-1",
-            "title": "기업 조사",
-            "trigger_at": "2026-04-08T20:00:00+09:00",
-            "source_excerpt": "정각 8시예요",
-        },
-    )
-
-    assert [item["id"] for item in dummy.promise_run_queue] == ["queued-1"]
-    assert dummy.promise_manager.deleted == ["dup-1"]
-
-
-def test_enqueue_due_promise_skips_recently_fired_duplicate_signature():
-    dummy = type("BridgeDummy", (), {})()
-    _attach_bridge_promise_helpers(dummy)
-    dummy.worker = None
-    dummy.promise_manager = _DummyPromiseManager()
-    dummy.promise_items_updated = _DummySignal()
-    dummy._emit_promise_items_updated = lambda: WebBridge._emit_promise_items_updated(dummy)
-    dummy.promise_run_queue = []
-    dummy._active_promise_signature = None
-    dummy._recent_promise_fire_signatures = {
-        "기업 조사|2026-04-08T20:00": __import__("datetime").datetime(2026, 4, 8, 20, 0, 0)
+    assert [item["id"] for item in bridge.promise_run_queue] == [first.id, second.id]
+    assert {r.id: r.status for r in PromiseReminderManager(path).list_promises()} == {
+        first.id: "queued", second.id: "queued",
     }
-    dummy._current_promise_fire_time = lambda: __import__("datetime").datetime(2026, 4, 8, 20, 4, 0)
-    started = []
-    dummy._start_promise_ai_worker = lambda payload: started.append(payload)
 
-    dummy.promise_manager.add_promise(
-        id="dup-2",
-        title="기업 조사",
-        trigger_at="2026-04-08T20:00:00+09:00",
-        source="assistant",
-        source_excerpt="8시 정각이에요",
-        status="scheduled",
-    )
 
-    WebBridge._enqueue_due_promise(
-        dummy,
-        {
-            "id": "dup-2",
-            "title": "기업 조사",
-            "trigger_at": "2026-04-08T20:00:00+09:00",
-            "source_excerpt": "8시 정각이에요",
-        },
-    )
+def test_due_reminder_skips_recently_fired_duplicate(offline_chat_bridge, tmp_path):
+    bridge = offline_chat_bridge
+    path = tmp_path / "promises.json"
+    bridge.promise_manager = PromiseReminderManager(path)
+    fields = {"title": "모형 점검", "trigger_at": "2032-06-01T10:00:00+09:00", "source_excerpt": "바퀴 점검"}
+    first = bridge.promise_manager.add_promise(**fields, source="user")
+    duplicate = bridge.promise_manager.add_promise(**fields, source="assistant")
+    bridge.promise_manager.set_status(first.id, "triggered")
+    bridge._mark_promise_fire_started(first.to_public_dict())
+    bridge._active_promise_signature = None
+    bridge.worker = _RunningWorker()
 
-    assert started == []
-    assert dummy.promise_manager.deleted == ["dup-2"]
+    bridge._enqueue_due_promise(duplicate.to_public_dict())
+    bridge._enqueue_due_promise(first.to_public_dict())
+
+    assert not bridge.promise_run_queue
+    assert [r.id for r in PromiseReminderManager(path).list_promises()] == [first.id]

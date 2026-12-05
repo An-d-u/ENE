@@ -44,10 +44,18 @@ def _coerce_base_datetime(now: str | datetime | None = None) -> datetime:
     return base.astimezone(PROMISE_TIMEZONE)
 
 
-def _normalize_promise_text(text: str) -> str:
+def normalize_promise_text(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", str(text or "").strip())
     cleaned = cleaned.strip(" .,!?:;\"'`~")
     return cleaned
+
+
+def _matches_promise_text(left: str, right: str, min_fragment_length: int) -> bool:
+    return (
+        left == right
+        or (len(left) >= min_fragment_length and left in right)
+        or (len(right) >= min_fragment_length and right in left)
+    )
 
 
 def _infer_promise_title(text: str) -> str:
@@ -56,7 +64,7 @@ def _infer_promise_title(text: str) -> str:
 
 
 def _has_promise_intent(text: str, source: str = "user") -> bool:
-    normalized = _normalize_promise_text(text)
+    normalized = normalize_promise_text(text)
     if not normalized:
         return False
 
@@ -164,7 +172,7 @@ def _parse_absolute_trigger(text: str, base_dt: datetime) -> datetime | None:
 
 
 def extract_promise_candidates(text: str, now: str | datetime | None = None, source: str = "user") -> list[dict]:
-    normalized = _normalize_promise_text(text)
+    normalized = normalize_promise_text(text)
     if not normalized:
         return []
     if not _has_promise_intent(normalized, source=source):
@@ -292,11 +300,10 @@ class PromiseReminderManager:
         if include_statuses:
             allowed_statuses = {str(status or "").strip() for status in include_statuses if str(status or "").strip()}
 
-        normalized_title = _normalize_promise_text(title)
-        normalized_excerpt = _normalize_promise_text(source_excerpt)
-        generic_title = _normalize_promise_text(GENERIC_PROMISE_TITLE)
+        normalized_title = normalize_promise_text(title).lower()
+        normalized_excerpt = normalize_promise_text(source_excerpt)
         try:
-            target_dt = datetime.fromisoformat(str(trigger_at or "").strip())
+            target_dt = _coerce_base_datetime(str(trigger_at or "").strip())
         except Exception:
             return None
 
@@ -304,29 +311,22 @@ class PromiseReminderManager:
             if allowed_statuses is not None and item.status not in allowed_statuses:
                 continue
             try:
-                item_dt = datetime.fromisoformat(item.trigger_at)
+                item_dt = _coerce_base_datetime(str(item.trigger_at or ""))
             except Exception:
                 continue
             if abs((item_dt - target_dt).total_seconds()) > max(0, tolerance_seconds):
                 continue
 
-            item_title = _normalize_promise_text(item.title)
-            item_excerpt = _normalize_promise_text(item.source_excerpt)
-            same_title = normalized_title != generic_title and bool(normalized_title) and (
-                item_title == normalized_title
-                or (len(normalized_title) >= 2 and normalized_title in item_title)
-                or (len(item_title) >= 2 and item_title in normalized_title)
-            )
-            same_generic_time = normalized_title == generic_title and item_title == generic_title
-            same_excerpt = bool(normalized_excerpt) and (
-                item_excerpt == normalized_excerpt
-                or (len(normalized_excerpt) >= 4 and normalized_excerpt in item_excerpt)
-                or (len(item_excerpt) >= 4 and item_excerpt in normalized_excerpt)
-            )
-            if same_title or same_excerpt or same_generic_time:
+            item_title = normalize_promise_text(item.title).lower()
+            item_excerpt = normalize_promise_text(item.source_excerpt)
+            if normalized_excerpt and item_excerpt:
+                compatible_titles = GENERIC_PROMISE_TITLE in (normalized_title, item_title) or _matches_promise_text(
+                    normalized_title, item_title, min_fragment_length=2,
+                )
+                if compatible_titles and _matches_promise_text(normalized_excerpt, item_excerpt, min_fragment_length=4):
+                    return item
+            elif normalized_title == item_title and normalized_title not in ("", GENERIC_PROMISE_TITLE):
                 return item
-            # 같은 시각에 잡힌 약속은 제목이 달라도 하나의 예정으로 합친다.
-            return item
         return None
 
     def list_promises(self) -> List[PromiseReminder]:
@@ -362,9 +362,7 @@ class PromiseReminderManager:
         self,
         now: str | datetime | None = None,
     ) -> tuple[List[PromiseReminder], List[PromiseReminder], List[PromiseReminder]]:
-        current = datetime.fromisoformat(now) if isinstance(now, str) else now
-        if current is None:
-            current = datetime.now().astimezone()
+        current = _coerce_base_datetime(now)
 
         due_items: List[PromiseReminder] = []
         missed_items: List[PromiseReminder] = []
@@ -375,7 +373,7 @@ class PromiseReminderManager:
             if item.status != "scheduled":
                 continue
 
-            trigger_at = datetime.fromisoformat(item.trigger_at)
+            trigger_at = _coerce_base_datetime(str(item.trigger_at or ""))
             overdue_minutes = (current - trigger_at).total_seconds() / 60.0
             if overdue_minutes < 0:
                 continue

@@ -1,22 +1,22 @@
+import pytest
+
 from src.ai.promise_reminder_manager import PromiseReminderManager, extract_promise_candidates
 
 
-def test_add_promise_persists_and_returns_sorted_items(tmp_path):
-    manager = PromiseReminderManager(tmp_path / "promises.json")
+def test_mixed_timezone_promises_persist_and_fire_at_their_local_time(offline_chat_bridge, tmp_path):
+    path = tmp_path / "promises.json"
+    bridge = offline_chat_bridge
+    bridge.promise_manager = PromiseReminderManager(path)
+    [first] = bridge._store_scheduled_promises([{"title": "도안 인쇄", "trigger_at": "2032-06-01T10:00:00+09:00"}])
+    [second] = bridge._store_scheduled_promises([{"title": "Calibrate", "trigger_at": "2032-06-01T10:01:00"}])
+    bridge._store_scheduled_promises([{"title": "CALIBRATE", "trigger_at": "2032-06-01T01:01:00+00:00"}])
 
-    created = manager.add_promise(
-        title="쉬는 시간",
-        trigger_at="2026-04-06T21:10:00+09:00",
-        source="user",
-        source_excerpt="10분만 쉬고 다시 할게",
-    )
-
-    items = manager.list_promises()
-
-    assert len(items) == 1
-    assert items[0].id == created.id
-    assert items[0].title == "쉬는 시간"
-    assert items[0].status == "scheduled"
+    restored = PromiseReminderManager(path)
+    assert [(r.id, r.title, r.status) for r in restored.list_promises()] == [
+        (first.id, "도안 인쇄", "scheduled"), (second.id, "Calibrate", "scheduled"),
+    ]
+    due, _, _ = restored.refresh_overdue_statuses("2032-06-01T01:00:59+00:00")
+    assert [r.id for r in due] == [first.id]
 
 
 def test_mark_overdue_promises_uses_10_and_60_minute_policy(tmp_path):
@@ -42,7 +42,7 @@ def test_mark_overdue_promises_uses_10_and_60_minute_policy(tmp_path):
     )
 
     due_items, missed_items, expired_items = manager.refresh_overdue_statuses(
-        "2026-04-06T21:10:00+09:00"
+        "2026-04-06T21:10:00"
     )
 
     assert [item.title for item in due_items] == ["곧 다시 하기"]
@@ -148,61 +148,20 @@ def test_extract_promise_candidates_ignores_plain_time_reference_without_promise
     assert items == []
 
 
-def test_find_similar_promise_matches_nearby_same_excerpt(tmp_path):
+@pytest.mark.parametrize("title", ["대화 약속", "부품 점검"])
+def test_similar_reminder_uses_contents_inside_two_minute_window(tmp_path, title):
     manager = PromiseReminderManager(tmp_path / "promises.json")
-    manager.add_promise(
-        title="일기 쓰기",
-        trigger_at="2026-04-06T21:03:00+09:00",
-        source="user",
-        source_excerpt="3분 뒤 일기 써야지",
+    first = manager.add_promise(
+        title=title, trigger_at="2032-06-01T10:00:00+09:00", source="user", source_excerpt="모형의 축을 맞추자",
+    )
+    second = manager.add_promise(
+        title=title, trigger_at="2032-06-01T10:00:30+09:00", source="user", source_excerpt="도안의 눈금을 보자",
     )
 
-    matched = manager.find_similar_promise(
-        title="일기",
-        trigger_at="2026-04-06T21:04:00+09:00",
-        source_excerpt="3분 뒤 일기 써야지",
-        include_statuses=("scheduled",),
-    )
+    def match(at, excerpt):
+        return manager.find_similar_promise(title=title, trigger_at=at, source_excerpt=excerpt)
 
-    assert matched is not None
-    assert matched.title == "일기 쓰기"
-
-
-def test_find_similar_promise_matches_generic_title_by_time_only(tmp_path):
-    manager = PromiseReminderManager(tmp_path / "promises.json")
-    manager.add_promise(
-        title="대화 약속",
-        trigger_at="2026-04-07T20:00:00+09:00",
-        source="user",
-        source_excerpt="8시도 안됐는데 잘 순 없잖아",
-    )
-
-    matched = manager.find_similar_promise(
-        title="대화 약속",
-        trigger_at="2026-04-07T20:00:30+09:00",
-        source_excerpt="어느새 8시가 됐네요",
-        include_statuses=("scheduled",),
-    )
-
-    assert matched is not None
-    assert matched.trigger_at == "2026-04-07T20:00:00+09:00"
-
-
-def test_find_similar_promise_matches_same_time_even_with_different_title(tmp_path):
-    manager = PromiseReminderManager(tmp_path / "promises.json")
-    manager.add_promise(
-        title="일기 쓰기",
-        trigger_at="2026-04-07T20:00:00+09:00",
-        source="user",
-        source_excerpt="8시에 일기 쓰자",
-    )
-
-    matched = manager.find_similar_promise(
-        title="기업 조사",
-        trigger_at="2026-04-07T20:00:30+09:00",
-        source_excerpt="8시에 기업 조사하자",
-        include_statuses=("scheduled",),
-    )
-
-    assert matched is not None
-    assert matched.title == "일기 쓰기"
+    assert match("2032-06-01T10:01:00+09:00", "눈금을 보자") == second
+    assert match("2032-06-01T10:02:00+09:00", first.source_excerpt) == first
+    assert match("2032-06-01T10:02:01+09:00", first.source_excerpt) is None
+    assert match("2032-06-01T10:00:00+09:00", "서랍을 비우자") is None

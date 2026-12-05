@@ -357,9 +357,12 @@ class PromiseBridgeMixin:
         )
 
     def _dismiss_duplicate_promise_payload(self, payload: dict | None) -> bool:
-        """중복으로 판단된 예약은 예정 목록에서 제거하고 건너뛴다."""
+        """이미 대기 중이거나 발화한 원본은 보존하고 별도로 저장된 중복 예약만 지운다."""
         reminder_id = str((payload or {}).get("id", "") or "").strip()
         if not reminder_id or not self.promise_manager:
+            return False
+        scheduled = self.promise_manager.list_promise_dicts(include_statuses=("scheduled",))
+        if not any(item["id"] == reminder_id for item in scheduled):
             return False
         removed = bool(self.promise_manager.delete_promise(reminder_id))
         if removed:
