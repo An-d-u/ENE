@@ -92,16 +92,30 @@ const overlayNoticeStack = document.getElementById('overlay-notice-stack');
 const tokenUsageBubble = document.getElementById('token-usage-bubble');
 const promiseNoticeBubble = document.getElementById('promise-notice-bubble');
 const MAX_ATTACHMENT_COUNT = 5;
-const DOCUMENT_MIME_TYPES = new Map([
-    ['txt', 'text/plain'],
-    ['md', 'text/markdown'],
+const CODE_DATA_MIME_TYPES = new Map([
     ['py', 'text/x-python'],
     ['json', 'application/json'],
     ['csv', 'text/csv'],
     ['log', 'text/plain'],
+    ['js', 'text/javascript'],
+    ['yaml', 'application/yaml'],
+    ['yml', 'application/yaml'],
+    ['toml', 'application/toml'],
+    ['xml', 'application/xml'],
+    ['sql', 'application/sql'],
+    ['html', 'text/html'],
+    ['css', 'text/css'],
+    ...['ts', 'tsx', 'jsx', 'sh', 'bat', 'ini', 'c', 'cpp', 'h', 'rs', 'go', 'java']
+        .map(extension => [extension, 'text/plain'])
+]);
+const DOCUMENT_MIME_TYPES = new Map([
+    ['txt', 'text/plain'],
+    ['md', 'text/markdown'],
+    ...CODE_DATA_MIME_TYPES,
     ['pdf', 'application/pdf'],
     ['docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
 ]);
+const DOCUMENT_EXTENSIONS = [...DOCUMENT_MIME_TYPES.keys()];
 const MESSAGE_TYPING_BASE_INTERVAL_MS = 28;
 const MESSAGE_TYPING_MAX_DURATION_MS = 2400;
 const MESSAGE_TYPING_MIN_INTERVAL_MS = 10;

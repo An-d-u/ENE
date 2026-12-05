@@ -3,6 +3,7 @@
 from fnmatch import fnmatchcase
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 from urllib.parse import quote
@@ -184,7 +185,7 @@ def test_long_history_keeps_input_and_attachment_removal_reachable(run_page, vie
     assert value["removed"] and value["namedHandle"]
 
 
-@pytest.mark.parametrize("extensions", [("png", "txt", "md", "pdf", "docx"), ("py", "json", "csv", "log")])
+@pytest.mark.parametrize("extensions", [("png", "txt", "md", "pdf", "docx"), ("py", "json", "csv", "log", "TS")])
 def test_keyboard_attachment_picker_offers_and_previews_files(run_page, tmp_path, extensions):
     from docx import Document
     from PIL import Image
@@ -200,6 +201,11 @@ def test_keyboard_attachment_picker_offers_and_previews_files(run_page, tmp_path
     report = run_page("""
         const button = $('#attach-button'), preview = $('#image-preview-container'), rejected = [];
         window.alert = message => rejected.push(message);
+        const picker = $('input[type=file]'), transfer = new DataTransfer();
+        transfer.items.add(new File(['42'], 'tile.bin', {type: 'application/octet-stream'}));
+        picker.files = transfer.files;
+        picker.dispatchEvent(new Event('change'));
+        const hint = rejected.pop();
         button.focus();
         const accessible = hit(button) && document.activeElement === button &&
             !!(button.ariaLabel || button.innerText || button.title || '').trim();
@@ -208,15 +214,20 @@ def test_keyboard_attachment_picker_offers_and_previews_files(run_page, tmp_path
             '선택한 파일 미리보기');
         const image = preview.querySelector('img');
         if (image) await image.decode();
-        return {accessible, rejected, preview: preview.innerText, image: image && [image.naturalWidth, image.naturalHeight]};
+        return {accessible, rejected, hint, preview: preview.innerText,
+                image: image && [image.naturalWidth, image.naturalHeight]};
     """, files=[str(path) for path in paths], fixture=[path.name for path in paths])
     filters, = report["picker_filters"]
     mime_db = QMimeDatabase()
-    for path in paths:
+    code_extensions = "py json csv log js ts tsx jsx yaml yml toml xml sql html css sh bat ini c cpp h rs go java".split()
+    for extension in {*extensions, *code_extensions}:
+        path = tmp_path / f"tile.{extension}"
         mime = mime_db.mimeTypeForFile(str(path), QMimeDatabase.MatchMode.MatchExtension).name()
-        assert any(path.suffix == token or fnmatchcase(mime, token) for token in filters), (path.name, filters)
+        assert any(path.suffix.lower() == token or fnmatchcase(mime, token) for token in filters), (path.name, filters)
+    for path in paths:
         assert path.name in report["value"]["preview"]
     assert report["value"]["accessible"] and not report["value"]["rejected"]
+    assert set(code_extensions) <= set(re.findall(r"[a-z]+", report["value"]["hint"].lower()))
     assert report["value"]["image"] == ([3, 2] if "png" in extensions else None)
 
 

@@ -41,6 +41,9 @@ def test_plain_document_trims_outer_whitespace_and_estimates_tokens(name, mime_t
     ("palette.log", "text/plain", "text/plain", "latin-1", "\tcafé \x1b[32mOK\x1b[0m\r\n"),
     ("measurements", "application/json; charset=utf-8", "application/octet-stream", "utf-8", '  ["표본"]\n'),
     ("fragment", "text/x-python", "text/x-python", "utf-8", "    조각 = 3\n"),
+    ("grid.TS", "video/mp2t", "video/mp2t", "utf-8", "\r\n\t도형 표본  \r\n"),
+    ("tiles.XML", "image/svg+xml", "image/svg+xml", "utf-8", "  <tiles />\r\n"),
+    ("blank.INI", "", "application/octet-stream", "utf-8", " \t\r\n"),
 ])
 def test_code_and_data_files_keep_original_text_in_the_prompt(name, declared_type, wire_type, encoding, source):
     [prepared] = prepare_attachments([{
@@ -54,7 +57,7 @@ def test_code_and_data_files_keep_original_text_in_the_prompt(name, declared_typ
     assert prepared["extractedText"] == source
     context = build_attachment_context_block([prepared], language="ko")
     prompt = build_general_chat_prompt("도형의 크기를 비교해 줘.", attachment_context=context, language="ko")
-    assert name in prompt and source in prompt
+    assert name in prompt and f"\n{source}\n\n[사용자 메시지]" in prompt
 
 
 @pytest.mark.parametrize(("name", "mime_type", "payload"), [
@@ -62,6 +65,7 @@ def test_code_and_data_files_keep_original_text_in_the_prompt(name, declared_typ
     ("values.bin", "application/octet-stream", None),
     ("values.bin", "text/plain", None),
     ("trace.log", "text/plain", b"\x01\x02\x03"),
+    ("tiles.TS", "video/mp2t", b"G\x00\x01\x02"),
     ("trace.log", "text/plain", "시료\x00기록".encode("utf-16")),
 ])
 def test_binary_attachment_is_excluded_from_document_context(name, mime_type, payload):

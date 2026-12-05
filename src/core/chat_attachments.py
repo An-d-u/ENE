@@ -27,6 +27,17 @@ from ..ai.prompt_language import resolve_prompt_language
     ".json": "application/json",
     ".csv": "text/csv",
     ".log": "text/plain",
+    ".js": "text/javascript",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".toml": "application/toml",
+    ".xml": "application/xml",
+    ".sql": "application/sql",
+    ".html": "text/html",
+    ".css": "text/css",
+    **dict.fromkeys(
+        (".ts", ".tsx", ".jsx", ".sh", ".bat", ".ini", ".c", ".cpp", ".h", ".rs", ".go", ".java"), "text/plain"
+    ),
 }
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 문서_MIME = {
@@ -204,11 +215,14 @@ def prepare_attachments(raw_attachments: Iterable[dict], model_name: str = "") -
     for item in raw_attachments or []:
         attachment_id = str((item or {}).get("id", "")).strip()
         name = str((item or {}).get("name", "")).strip() or "이름 없는 첨부"
+        suffix = Path(name).suffix.lower()
         declared_type = str((item or {}).get("type") or "").split(";", 1)[0].strip().lower()
         if not declared_type or declared_type == "application/octet-stream":
-            declared_type = 문서_MIME.get(Path(name).suffix.lower(), "application/octet-stream")
+            declared_type = 문서_MIME.get(suffix, "application/octet-stream")
         data_url = str((item or {}).get("dataUrl", "")).strip()
         mime_type, payload = _parse_data_url(data_url, fallback_mime=declared_type)
+        # 운영체제가 TS를 동영상 등으로 보고해도 소스 파일은 텍스트로만 읽는다.
+        mime_type = 코드_데이터_MIME.get(suffix, mime_type)
         category = _guess_attachment_category(name, mime_type)
 
         base_info = {
@@ -333,10 +347,7 @@ def build_attachment_context_block(documents: Iterable[dict], language: str | No
         parts.append(f"[{labels['file']}:{name}]")
         parts.append(f"- {labels['type']}: {mime_type}")
         parts.append(f"- {labels['tokens']}: {token_estimate}")
-        if extracted_text.strip():
-            parts.append(extracted_text)
-        else:
-            parts.append(labels["empty"])
+        parts.append(extracted_text or labels["empty"])
 
     return "\n".join(parts)
 

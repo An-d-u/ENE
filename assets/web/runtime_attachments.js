@@ -14,9 +14,12 @@ function getFileExtension(name) {
 }
 
 function getAttachmentMimeType(fileLike) {
+    const extension = getFileExtension(fileLike?.name);
+    const sourceMimeType = CODE_DATA_MIME_TYPES.get(extension);
+    if (sourceMimeType) return sourceMimeType;
     const mimeType = String(fileLike?.type || '').split(';', 1)[0].trim().toLowerCase();
     if (mimeType && mimeType !== 'application/octet-stream') return mimeType;
-    return DOCUMENT_MIME_TYPES.get(getFileExtension(fileLike?.name)) || 'application/octet-stream';
+    return DOCUMENT_MIME_TYPES.get(extension) || 'application/octet-stream';
 }
 
 function classifyAttachment(fileLike) {

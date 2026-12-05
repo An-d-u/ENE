@@ -23,6 +23,7 @@ function dispatchBridgeCall(task, onError) {
 /**
  * 첨부 선택 창 열기.
  */
+imageInput.accept = ['image/*', ...DOCUMENT_EXTENSIONS.map(extension => `.${extension}`)].join(',');
 attachButton.addEventListener('click', () => {
     imageInput.click();
 });
@@ -36,7 +37,7 @@ imageInput.addEventListener('change', async (e) => {
     for (const file of files) {
         const category = classifyAttachment(file);
         if (!category) {
-            alert('이미지, TXT, MD, PY, JSON, CSV, LOG, PDF, DOCX 파일을 첨부할 수 있어요.');
+            alert(`이미지, ${DOCUMENT_EXTENSIONS.join(', ').toUpperCase()} 파일을 첨부할 수 있어요.`);
             continue;
         }
         if (attachedAttachments.length >= MAX_ATTACHMENT_COUNT) {

@@ -3,11 +3,11 @@ from tests.chat_dom import run_dom_case
 
 SELECT_TEXT_FILE = """
 const picker = document.getElementById('image-input');
-async function selectTextFile(name) {
+async function selectTextFile(name, type = 'text/plain') {
     const requested = new Promise(resolve => {
         bridge.preview_attachments = raw => resolve(JSON.parse(raw));
     });
-    picker.files = [new File(['ABC'], name, {type: 'text/plain'})];
+    picker.files = [new File(['ABC'], name, {type})];
     picker.dispatchEvent({type: 'change'});
     return requested;
 }
@@ -63,7 +63,7 @@ result = {keep, pending, attempts, recovered, cleared: [input.value, preview.tex
 
 def test_attachment_without_text_reaches_legacy_bridge():
     result = run_dom_case(SELECT_TEXT_FILE + """
-const [selected] = await selectTextFile('shapes.txt');
+const [selected] = await selectTextFile('shapes.XML', 'image/svg+xml');
 const delivered = new Promise(resolve => {
     bridge.send_to_ai_with_attachments = (text, raw) => resolve([text, JSON.parse(raw)]);
 });
@@ -74,5 +74,6 @@ result = {selected, delivered: await delivered};
     assert text == ""
     assert len(attachments) == 1
     assert attachments[0]["id"] == result["selected"]["id"]
-    assert attachments[0]["name"] == "shapes.txt"
-    assert attachments[0]["dataUrl"] == "data:text/plain;base64,QUJD"
+    assert attachments[0]["name"] == "shapes.XML" and attachments[0]["category"] == "document"
+    assert attachments[0]["type"] == result["selected"]["type"] == "application/xml"
+    assert attachments[0]["dataUrl"] == "data:image/svg+xml;base64,QUJD"
