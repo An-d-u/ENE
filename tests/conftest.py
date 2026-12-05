@@ -6,6 +6,7 @@ from google import genai as _google_genai  # noqa: F401
 import pytest
 
 from tests.bridge_fixtures import bridge, offline_chat_bridge  # noqa: F401
+from tests.node_cases import close_node_worker
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -16,6 +17,7 @@ def pytest_configure(config):
     env = pytest.MonkeyPatch()
     env.setenv("ENE_USER_DATA_DIR", user_data.name)
     config.add_cleanup(env.undo)
+    config.add_cleanup(close_node_worker)
 
 
 @pytest.fixture(scope="session", autouse=True)

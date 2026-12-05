@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 
 from test_life_record_panel_assets import WEB_DIR, _run_panel_case
+from tests.node_cases import run_node_case
 
 
 def _run_controls_case(case_script: str) -> dict:
@@ -57,17 +57,9 @@ const context = {{ window, chatInput, sendButton, attachButton, imageInput, edit
   Map, result: null }};
 vm.createContext(context);
 vm.runInContext(runtimeSource + '\\n' + {json.dumps(case_script)}, context, {{ filename: 'runtime_chat_panel_controls.js' }});
-process.stdout.write(JSON.stringify(context.result));
+context.result;
 """
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=20,
-    )
-    assert completed.returncode == 0, completed.stderr
-    return json.loads(completed.stdout)
+    return run_node_case(node_script)
 
 
 def _ready_records_script(*, writable: bool = True, language: str = "ko") -> str:

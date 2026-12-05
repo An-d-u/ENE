@@ -1,8 +1,8 @@
 """Node VM에서 PC 초안·수락 순서·ID 표시의 실제 상태 전이를 검증한다."""
 
-import json
 from pathlib import Path
-import subprocess
+
+from tests.node_cases import run_node_case
 
 
 RUNTIME = Path(__file__).resolve().parents[1] / "assets/web/runtime_companion_chat.js"
@@ -21,7 +21,7 @@ let nextId = 40;
 const id = (value) => `00000000-0000-4000-8000-${String(value).padStart(12, '0')}`;
 const context = {console, result: null, window: {}};
 vm.createContext(context);
-vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
+vm.runInContext(fs.readFileSync(caseOptions[0], 'utf8'), context);
 const chat = context.createCompanionChatRuntime({
     newId: () => id(nextId++),
     readDraft: () => structuredClone(draft),
@@ -40,16 +40,9 @@ const event = (requestId = id(40)) => ({op: 'append', server_epoch: id(1), conve
 const status = (state, extra = {}) => ({request_id: id(40), state, ...extra});
 """
         + case
-        + "\nprocess.stdout.write(JSON.stringify(result));"
+        + "\nresult;"
     )
-    completed = subprocess.run(
-        ["node", "-e", script, str(RUNTIME)],
-        capture_output=True,
-        encoding="utf-8",
-        timeout=10,
-    )
-    assert completed.returncode == 0, completed.stderr
-    return json.loads(completed.stdout)
+    return run_node_case(script, options=[str(RUNTIME)], timeout=10)
 
 
 def test_reserved_then_rejected_keeps_text_and_attachments():
@@ -203,20 +196,13 @@ const context = {
   result: null,
 };
 vm.createContext(context);
-vm.runInContext(fs.readFileSync(process.argv[1], 'utf8') + '\n' + JSON.parse(process.argv[2]), context);
+vm.runInContext(fs.readFileSync(caseOptions[0], 'utf8') + '\n' + caseOptions[1], context);
 vm.runInContext('connectCompanionChatBridge(window.pyBridge);', context);
 """
         + case
-        + "\nprocess.stdout.write(JSON.stringify(context.result));"
+        + "\ncontext.result;"
     )
-    completed = subprocess.run(
-        ["node", "-e", script, str(RUNTIME), json.dumps(flow[start:end])],
-        capture_output=True,
-        encoding="utf-8",
-        timeout=10,
-    )
-    assert completed.returncode == 0, completed.stderr
-    return json.loads(completed.stdout)
+    return run_node_case(script, options=[str(RUNTIME), flow[start:end]], timeout=10)
 
 
 def test_actual_send_entry_preserves_draft_until_ack_and_renders_event_once():
@@ -277,7 +263,7 @@ const context = {
  dispatchBridgeCall: task => task(), setRequestPending() {},
 };
 vm.createContext(context);
-vm.runInContext(JSON.parse(process.argv[1]), context);
+vm.runInContext(caseOptions[0], context);
 context.openInlineEdit(node);
 revision = 2;
 const input = stack.querySelector('.inline-edit-input');
@@ -287,16 +273,9 @@ const before = {renders, open: Boolean(stack.querySelector('.inline-edit-wrap'))
 calls[0].callback({state: 'rejected', code: 'stale_target'});
 const rejected = {open: Boolean(stack.querySelector('.inline-edit-wrap')), text: input.value};
 calls[0].callback({state: 'accepted'});
-process.stdout.write(JSON.stringify({before, rejected, after: Boolean(stack.querySelector('.inline-edit-wrap')), target: calls[0].target}));
+({before, rejected, after: Boolean(stack.querySelector('.inline-edit-wrap')), target: calls[0].target});
 """
-    completed = subprocess.run(
-        ["node", "-e", script, json.dumps(rendering[start:end])],
-        capture_output=True,
-        encoding="utf-8",
-        timeout=10,
-    )
-    assert completed.returncode == 0, completed.stderr
-    result = json.loads(completed.stdout)
+    result = run_node_case(script, options=[rendering[start:end]], timeout=10)
     assert result["before"] == {"renders": 0, "open": True}
     assert result["rejected"] == {"open": True, "text": "가상 수정 초안"}
     assert result["after"] is False

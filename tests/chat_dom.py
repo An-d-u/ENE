@@ -2,19 +2,12 @@
 
 import json
 from pathlib import Path
-import subprocess
+
+from tests.node_cases import run_node_case
 
 
 def run_dom_case(source, *options):
-    completed = subprocess.run(
-        ["node", str(Path(__file__).with_name("chat_dom_harness.js")), *options],
-        input=source,
-        capture_output=True,
-        encoding="utf-8",
-        timeout=15,
-    )
-    assert completed.returncode == 0, completed.stderr
-    return json.loads(completed.stdout)
+    return run_node_case(source=source, options=options, timeout=15)
 
 
 def run_live2d_parameter_case(case_script: str) -> dict:
@@ -42,14 +35,6 @@ vm.createContext(context);
 vm.runInContext(runtimeSource + '\\n' + caseSource, context, {{
     filename: 'runtime_live2d_parameters.js',
 }});
-process.stdout.write(JSON.stringify(context.result));
+context.result;
 """
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        check=True,
-        timeout=15,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    return json.loads(completed.stdout)
+    return run_node_case(node_script, timeout=15)

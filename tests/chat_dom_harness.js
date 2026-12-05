@@ -113,7 +113,8 @@ const bridge = {
     reroll_companion_message(raw, callback) { calls.push({payload: JSON.parse(raw), callback}); },
     reroll_last_response() {}, edit_last_user_message() {},
 };
-if (process.argv.includes('--legacy-bridge')) delete bridge.submit_pc_chat;
+const options = typeof caseOptions === 'undefined' ? process.argv : caseOptions;
+if (options.includes('--legacy-bridge')) delete bridge.submit_pc_chat;
 let nextId = 1;
 const timers = new Set();
 function browserTimeout(callback, delay) {
@@ -142,7 +143,7 @@ if (html.includes('src="runtime_screen_share.js"')) {
     vm.runInContext(fs.readFileSync(path.join(web, 'runtime_screen_share.js'), 'utf8'), context, {filename: 'runtime_screen_share.js'});
 }
 const scripts = ['runtime_chat_state.js', 'runtime_attachments.js', 'runtime_chat_panel_controls.js', 'runtime_message_helpers.js', 'runtime_message_rendering.js', 'runtime_companion_chat.js'];
-if (process.argv.includes('--chat-input')) scripts.push('runtime_chat_flow.js');
+if (options.includes('--chat-input')) scripts.push('runtime_chat_flow.js');
 for (const name of scripts) {
     vm.runInContext(fs.readFileSync(path.join(web, name), 'utf8'), context, {filename: name});
 }
@@ -152,7 +153,10 @@ vm.runInContext(`
 `, context);
 // 공개 메시지뿐 아니라 일반 오류 신호도 실제 PC 연결 코드를 거치게 한다.
 vm.runInContext(fs.readFileSync(path.join(web, 'runtime_bridge.js'), 'utf8'), context, {filename: 'runtime_bridge.js'});
-const source = fs.readFileSync(0, 'utf8');
-vm.runInContext(`(async () => { ${source} })()`, context).then(() => {
-    process.stdout.write(JSON.stringify(context.result));
-}).catch(error => { console.error(error); process.exitCode = 1; }).finally(() => timers.forEach(clearTimeout));
+const source = typeof caseSource === 'undefined' ? fs.readFileSync(0, 'utf8') : caseSource;
+const result = vm.runInContext(`(async () => { ${source} })()`, context)
+    .then(() => context.result).finally(() => timers.forEach(clearTimeout));
+if (typeof caseSource === 'undefined') {
+    result.then(value => process.stdout.write(JSON.stringify(value))).catch(error => { console.error(error); process.exitCode = 1; });
+}
+result;

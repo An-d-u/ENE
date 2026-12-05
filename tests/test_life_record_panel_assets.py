@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-import subprocess
+
+from tests.node_cases import run_node_case
 
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "assets" / "web"
@@ -129,23 +130,9 @@ const runtimeSource = fs.readFileSync({json.dumps(str(PANEL_PATH))}, 'utf8');
 const caseSource = {json.dumps(case_script)};
 vm.createContext(context);
 vm.runInContext(runtimeSource + '\\n' + caseSource, context, {{ filename: 'runtime_life_record_panel.js' }});
-process.stdout.write(JSON.stringify(context.result));
+context.result;
 """
-    try:
-        completed = subprocess.run(
-            ["node", "-e", node_script],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=20,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise AssertionError("life record panel Node test timed out") from error
-    assert completed.returncode == 0, (
-        f"life record panel Node test failed (exit={completed.returncode}); "
-        f"stdout_chars={len(completed.stdout)} stderr_chars={len(completed.stderr)}"
-    )
-    return json.loads(completed.stdout)
+    return run_node_case(node_script)
 
 
 def test_life_record_panel_markup_and_runtime_are_loaded_in_safe_order():

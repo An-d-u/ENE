@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from PyQt6 import sip
-from PyQt6.QtCore import QEvent, QObject, QPointF, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QEvent, QEventLoop, QObject, QPointF, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWebChannel import QWebChannel
@@ -142,11 +142,9 @@ class Page(QWebEnginePage):
             self.errors.append(f"{Path(source).name}:{line} {message}")
 
 
-def main():
-    case = json.load(sys.stdin)
+def run_page(case):
     path = Path(case["entry"]).resolve()
-    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
-    app = QApplication(["ene-chat-ui-test"])
+    loop = QEventLoop()
     profile = QWebEngineProfile()
     interceptor = LocalAssets(path.parent, profile)
     profile.setUrlRequestInterceptor(interceptor)
@@ -237,31 +235,39 @@ def main():
     def finish(raw):
         if raw and not result:
             result.update(json.loads(raw))
-            app.quit()
+            loop.quit()
 
     def run_case(ok):
         if not ok:
             result["error"] = "배포 HTML을 열지 못했습니다."
-            app.quit()
+            loop.quit()
             return
         page.runJavaScript(source)
 
     timer = QTimer()
     timer.timeout.connect(lambda: page.runJavaScript("window.chatTestResult", finish))
+    watchdog = QTimer()
+    watchdog.setSingleShot(True)
+    watchdog.timeout.connect(loop.quit)
     page.loadFinished.connect(run_case)
     view.show()
     page.load(QUrl.fromLocalFile(str(path)))
     timer.start(25)
-    QTimer.singleShot(30000, app.quit)
-    app.exec()
+    watchdog.start(30000)
+    loop.exec()
+    watchdog.stop()
     timer.stop()
     if not result:
         result["error"] = "브라우저 응답 시간 초과"
     result.update(calls=bridge.calls, errors=page.errors, logs=page.logs, confirmations=page.confirmations)
     sip.delete(view)
     sip.delete(profile)
-    print(json.dumps(result))
+    return result
 
 
 if __name__ == "__main__":
-    main()
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
+    app = QApplication(["ene-chat-ui-test"])
+    app.setQuitOnLastWindowClosed(False)
+    for line in sys.stdin:
+        print(json.dumps(run_page(json.loads(line))), flush=True)

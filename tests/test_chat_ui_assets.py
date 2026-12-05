@@ -1,8 +1,8 @@
 from pathlib import Path
 import json
-import subprocess
 
 from tests.chat_dom import run_dom_case, run_live2d_parameter_case
+from tests.node_cases import run_node_case
 from tests.test_companion_character_runtime import run_character
 
 
@@ -84,16 +84,9 @@ vm.createContext(context);
 vm.runInContext(runtimeSource + '\\n' + caseSource, context, {{
     filename: 'runtime_image_avatar.js',
 }});
-process.stdout.write(JSON.stringify(context.result));
+context.result;
 """
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    return json.loads(completed.stdout)
+    return run_node_case(node_script)
 
 
 def _run_head_pat_runtime_case(case_script: str) -> dict:
@@ -169,16 +162,9 @@ vm.runInContext(preludeSource + '\\n' + runtimeSource + '\\n' +
     caseSource + '\\nresult = {{ ...result, changeCalls, headPatCount: getHeadPatCount(), timeoutCount: timeoutCallbacks.length }};', context, {{
     filename: 'runtime_head_pat.js',
 }});
-process.stdout.write(JSON.stringify(context.result));
+context.result;
 """
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    return json.loads(completed.stdout)
+    return run_node_case(node_script)
 
 
 def _run_motion_state_runtime_case(case_script: str) -> dict:
@@ -212,16 +198,9 @@ vm.createContext(context);
 vm.runInContext(runtimeSource + '\\n' + caseSource, context, {{
     filename: 'runtime_motion_state.js',
 }});
-process.stdout.write(JSON.stringify(context.result));
+context.result;
 """
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    return json.loads(completed.stdout)
+    return run_node_case(node_script)
 
 
 def test_tracking_runtime_blends_center_gaze_with_motion_eye_offsets():

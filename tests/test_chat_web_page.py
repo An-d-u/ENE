@@ -1,15 +1,13 @@
 """배포 HTML과 CSS, 앱의 Qt 브리지를 통해 채팅 화면을 조작한다."""
 
 import json
-import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 from urllib.parse import quote
 
 import pytest
-from PyQt6.QtCore import QUrl
+from PyQt6.QtCore import QDeadlineTimer, QProcess, QProcessEnvironment, QUrl
 
 from src.core.i18n import I18n
 from src.core.model_emotions import DEFAULT_MODEL_JSON_PATH
@@ -35,27 +33,53 @@ PIXI.live2d.Live2DModel.from = url => {
     return web / "index.html"
 
 
-@pytest.fixture
-def run_page(web_entry, tmp_path):
+@pytest.fixture(scope="module")
+def run_page(web_entry, tmp_path_factory):
+    # Qt 엔진만 공유한다. 드라이버는 요청마다 비공개 프로필, 페이지와 브리지를 새로 만든다.
+    directory = str(tmp_path_factory.mktemp("chat-browser"))
+    env = QProcessEnvironment.systemEnvironment()
+    for key in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"):
+        env.insert(key, directory)
+    env.insert("QT_QPA_PLATFORM", "offscreen")
+    env.insert("QTWEBENGINE_DISABLE_SANDBOX", "1")
+    env.insert("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+    env.insert("PYTHONUTF8", "1")
+    child = QProcess()
+    child.setProcessEnvironment(env)
+    child.setProgram(sys.executable)
+    child.setArguments([str(Path(__file__).with_name("chat_web_driver.py"))])
+
+    def kill():
+        child.kill()
+        child.waitForFinished(5000)
+
     def run(script, *, viewport=(840, 600), **data):
-        env = os.environ.copy()
-        for key in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"):
-            env[key] = str(tmp_path)
-        # CI의 데스크톱과 GPU 권한 없이, 복사한 웹 자산만 허용하는 자식 프로세스를 실행한다.
-        env.update(QT_QPA_PLATFORM="offscreen", QTWEBENGINE_DISABLE_SANDBOX="1",
-                   QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu", PYTHONUTF8="1")
+        if child.state() == QProcess.ProcessState.NotRunning:
+            child.start()
+            assert child.waitForStarted(10000), child.errorString()
         case = dict(entry=str(web_entry), viewport=viewport, script=script, **data)
-        child = subprocess.run(
-            [sys.executable, str(Path(__file__).with_name("chat_web_driver.py"))],
-            input=json.dumps(case), capture_output=True, encoding="utf-8", env=env, timeout=45,
-        )
-        assert child.returncode == 0, child.stderr
-        report = json.loads(child.stdout)
+        child.write((json.dumps(case) + "\n").encode("utf-8"))
+        deadline = QDeadlineTimer(45000)
+        while not child.canReadLine():
+            if deadline.hasExpired() or not child.waitForReadyRead(deadline.remainingTime()):
+                reason = child.errorString()
+                kill()
+                stderr = bytes(child.readAllStandardError()).decode("utf-8", errors="replace")
+                pytest.fail(f"Qt 브라우저 응답 실패 ({reason})\n{stderr}")
+        report = json.loads(bytes(child.readLine()))
         assert not report["errors"], report["errors"]
         assert "error" not in report, (report.get("error"), report.get("stack"))
         return report
 
-    return run
+    try:
+        yield run
+    finally:
+        if child.state() != QProcess.ProcessState.NotRunning:
+            child.closeWriteChannel()
+            if not child.waitForFinished(5000):
+                kill()
+                pytest.fail("Qt 브라우저 종료 시간 초과")
+            assert child.exitCode() == 0, bytes(child.readAllStandardError()).decode("utf-8", errors="replace")
 
 
 def test_deployed_chat_receives_private_reply_and_submits_one_draft(run_page, web_entry):
