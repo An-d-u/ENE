@@ -59,8 +59,10 @@ def test_image_attachment_and_sdk_conversion_use_installed_codecs(image_format):
         assert converted.format == "PNG"
 
 
-@pytest.mark.parametrize("with_cmap", [False, True], ids=["base-font", "unicode-cmap"])
-def test_pdf_attachment_extracts_text_with_installed_reader(with_cmap):
+@pytest.mark.parametrize(("with_cmap", "mime"), [
+    (False, "application/pdf"), (True, "application/pdf"), (False, "text/plain"),
+], ids=["base-font", "unicode-cmap", "incorrect-mime"])
+def test_pdf_attachment_extracts_text_with_installed_reader(with_cmap, mime):
     # 폰트와 텍스트 스트림을 직접 만든 정상 PDF만 사용한다.
     writer = PdfWriter()
     page = writer.add_blank_page(width=200, height=200)
@@ -91,9 +93,9 @@ def test_pdf_attachment_extracts_text_with_installed_reader(with_cmap):
     encoded = base64.b64encode(payload.getvalue()).decode("ascii")
 
     prepared = prepare_attachments([{
-        "name": "synthetic.pdf",
-        "type": "application/pdf",
-        "dataUrl": f"data:application/pdf;base64,{encoded}",
+        "name": "synthetic.PDF",
+        "type": mime,
+        "dataUrl": f"data:{mime};base64,{encoded}",
     }])
 
     assert prepared[0]["status"] == "ready"

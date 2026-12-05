@@ -163,6 +163,9 @@ _CUSTOM_RESPONSE_WIRE_FORMATS = {
     LLMFormat.OLLAMA.value: "ollama",
 }
 
+# 사용자 첨부를 마지막 메시지에 직렬화하는 내장 Custom API 포맷이다.
+_CUSTOM_IMAGE_WIRE_FORMATS = {"openai_chat", "openai_responses", "anthropic", "google_cloud", "mistral"}
+
 
 def _normalized_custom_api_format(settings) -> str:
     default_format = LLMFormat.OPENAI_COMPATIBLE.value
@@ -703,10 +706,13 @@ def create_llm_client(
     meta = PROVIDER_CATALOG.get(provider)
     if meta is not None:
         capability_values = {capability.value for capability in meta.capabilities}
-        if getattr(client, "wire_format", None) == "ollama":
+        wire_format = getattr(client, "wire_format", None)
+        if wire_format == "ollama":
             capability_values.discard(LLMCapability.STREAMING.value)
             if settings and settings.get("ollama_image_input_enabled", False) is True:
                 capability_values.add(LLMCapability.IMAGE_INPUT.value)
+        elif builder is _build_custom_api_client and wire_format in _CUSTOM_IMAGE_WIRE_FORMATS:
+            capability_values.add(LLMCapability.IMAGE_INPUT.value)
         try:
             client.llm_capabilities = {
                 capability.value: capability.value in capability_values
@@ -716,12 +722,10 @@ def create_llm_client(
             if _BUILTIN_PROVIDER_BUILDERS.get(provider) is builder:
                 # 수동 첨부와 별도로 선택한 서버의 화면 전송 기능을 사용한다.
                 wire_supports_screen = (
-                    client.wire_format != "ollama"
-                    and getattr(client, "supports_screen_transport", False)
+                    client.supports_image_input if wire_format in {"gemini", "ollama"}
+                    else getattr(client, "supports_screen_transport", False)
                 )
-                client.screen_model_supported = (
-                    client.supports_image_input or wire_supports_screen
-                ) and supports_screen_model(provider, client.model_name)
+                client.screen_model_supported = wire_supports_screen and supports_screen_model(provider, client.model_name)
         except Exception:
             pass
     return client

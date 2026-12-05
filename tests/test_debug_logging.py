@@ -135,6 +135,40 @@ def test_http_logs_actual_payload_and_original_error(debug_log):
     assert "synthetic-key" not in json.dumps([start, end])
 
 
+@pytest.mark.parametrize("as_json", [True, False])
+def test_image_error_log_masks_wire_credentials_and_image_fragments(debug_log, as_json):
+    image = "U3ludGhldGljIHNhbXBsZSBmcmFtZSBmb3IgY29kZWMgdGVzdHM="
+    fragment = image[13:28]
+    headers = {"Authorization": "Bearer demo-wire-authorization", "x-api-key": "demo-wire-header"}
+    diagnosis = "Basic validation 단계에서 expected_pixel_count와 토큰 수 32를 확인했습니다."
+    reflected = f"{diagnosis} {fragment} {image} demo-wire-authorization demo-wire-header demo-wire-query"
+    if as_json:
+        body = json.dumps({
+            "message": reflected, "access_token": "demo-response-token", "password": "demo-password",
+            "input_tokens": 32, "type": "invalid_image_dimensions", "limits": {"token": 16},
+        }, ensure_ascii=False)
+    else:
+        body = f"{reflected}\naccess_token=demo-response-token password: demo-password"
+    response = requests.Response()
+    response.status_code = 400
+    response.encoding = "utf-8"
+    response._content = body.encode("utf-8")
+    _post_with_safe_errors(
+        "ollama", "https://example.invalid/api?key=demo-wire-query", lambda *args, **kwargs: response,
+        json={"messages": [{"role": "user", "images": [image]}]}, headers=headers,
+    )
+    end = records(debug_log)[-1]
+    assert end["status_code"] == 400
+    assert diagnosis in end["error_body"]
+    for value in (fragment, image, "demo-wire-authorization", "demo-wire-header", "demo-wire-query",
+                  "demo-response-token", "demo-password"):
+        assert value not in end["error_body"]
+    if as_json:
+        logged = json.loads(end["error_body"])
+        assert logged["input_tokens"] == 32 and logged["type"] == "invalid_image_dimensions"
+        assert logged["limits"] == {"token": 16}
+
+
 def test_http_network_failure_is_logged_before_sanitizing(debug_log):
     def fail(*args, **kwargs):
         raise requests.Timeout("가상 네트워크 원본 오류")

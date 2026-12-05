@@ -1,13 +1,15 @@
 """배포 HTML과 CSS, 앱의 Qt 브리지를 통해 채팅 화면을 조작한다."""
 
+from fnmatch import fnmatchcase
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 from urllib.parse import quote
 
 import pytest
-from PyQt6.QtCore import QDeadlineTimer, QProcess, QProcessEnvironment, QUrl
+from PyQt6.QtCore import QDeadlineTimer, QMimeDatabase, QProcess, QProcessEnvironment, QUrl
 
 from src.core.i18n import I18n
 from src.core.model_emotions import DEFAULT_MODEL_JSON_PATH
@@ -103,18 +105,22 @@ def test_deployed_chat_receives_private_reply_and_submits_one_draft(run_page, we
         await wait(() => visible(loading) && loading.innerText.includes('합성 검색 대기'), '검색 중 안내');
         input.value = '전송할 표본 육각형';
         input.dispatchEvent(new Event('input', {bubbles: true}));
-        const locked = send.disabled && visible(loading);
+        const history = $('#chat-messages');
+        const reply = history.querySelector('.assistant .message-bubble');
+        const locked = send.disabled && history.contains(loading) &&
+            !!(reply.compareDocumentPosition(loading) & Node.DOCUMENT_POSITION_FOLLOWING);
         send.click();
         await emit('request_pending_changed', false);
         await wait(() => !send.disabled && !visible(loading), '입력 재개');
         send.click();
         await wait(() => input.value === '', '브리지 접수 후 초안 비우기');
-        return {model: window.requestedModel, before, after, locked, getterCalled, returned:consoleReturn === undefined};
+        return {model: window.requestedModel, before, after, locked, ended:!history.contains(loading),
+                getterCalled, returned:consoleReturn === undefined};
     """, messages=[{"id": "seed", "role": "user", "text": "입력 준비 표본"}],
        private_samples={"reply": "비공개 표본 오각형", "thought": "비공개 표본 내부 메모", "diagnostic": "관찰기 점검 표본"})
     value = report["value"]
     assert Path(QUrl(value["model"]).toLocalFile()) == web_entry.parents[2] / DEFAULT_MODEL_JSON_PATH
-    assert not value["before"] and value["after"] and value["locked"]
+    assert not value["before"] and value["after"] and value["locked"] and value["ended"]
     assert not value["getterCalled"] and value["returned"]
     assert report["consoleFields"] == ["diagnostic"]
     assert report["calls"] == [["send", "전송할 표본 육각형"]]
@@ -126,18 +132,25 @@ def test_deployed_chat_receives_private_reply_and_submits_one_draft(run_page, we
 def test_long_history_keeps_input_and_attachment_removal_reachable(run_page, viewport):
     messages = [{"id": f"shape-{index}", "role": "assistant" if index % 2 else "user",
                  "text": f"종이 도형 {index}"} for index in range(20)]
+    messages[-2]["displayed_at"] = "2099-04-06T06:14:00"
+    messages[-1]["displayed_at"] = "2099-04-06T19:37:00"
     report = run_page("""
         await wait(() => $('#chat-messages').innerText.includes('종이 도형 19'), '긴 대화 표시');
         const history = $('#chat-messages'), panel = $('#chat-container');
         const handle = $('[role="separator"]'), rect = node => node.getBoundingClientRect();
         const input = $('#chat-input'), attach = $('#attach-button'), send = $('#send-button');
+        setRecentEditButtonEnabled(false);
+        setRerollButtonEnabled(false);
+        const actionsHidden = !$('.message-edit-btn, .message-reroll-btn');
+        setRecentEditButtonEnabled(true);
+        setRerollButtonEnabled(true);
         const recent = [$('.message-edit-btn'), $('.message-reroll-btn')];
         const messageActions = recent.map(button => {
             button.scrollIntoView({block:'center'});
             const time = button.closest('.message').querySelector('.message-time');
             const bubble = button.closest('.message').querySelector('.message-bubble');
-            return hit(button) && !button.disabled && !!button.ariaLabel && !!time.innerText &&
-                rect(time).top < rect(bubble).bottom && rect(time).bottom > rect(bubble).top;
+            return [time.innerText, hit(button) && !button.disabled && !!button.ariaLabel &&
+                rect(time).top < rect(bubble).bottom && rect(time).bottom > rect(bubble).top];
         });
         const transfer = new DataTransfer();
         transfer.items.add(new File(['sample'], 'shapes.txt', {type: 'text/plain'}));
@@ -159,7 +172,7 @@ def test_long_history_keeps_input_and_attachment_removal_reachable(run_page, vie
         remove.click();
         const avatarReachable = document.elementFromPoint(innerWidth / 2, innerHeight / 2) === $('#live2d-canvas');
         return {bounds, composer, scroll:end - start, assistantLeft, userLeft, avatarReachable, messageActions,
-                removed: !visible($('#image-preview-container')), namedHandle: !!handle.ariaLabel};
+                removed: !visible($('#image-preview-container')), namedHandle: !!handle.ariaLabel, actionsHidden};
     """, viewport=viewport, messages=messages)
     value = report["value"]
     top, bottom, handle_end, history_top, history_end, remove_top, input_top = value["bounds"]
@@ -168,8 +181,54 @@ def test_long_history_keeps_input_and_attachment_removal_reachable(run_page, vie
     assert value["scroll"] > 0
     assert value["assistantLeft"] < value["userLeft"]
     assert value["composer"] == [True] * 4
-    assert value["messageActions"] == [True, True]
+    assert value["actionsHidden"] and value["messageActions"] == [["AM 06:14", True], ["PM 07:37", True]]
     assert value["removed"] and value["namedHandle"]
+
+
+@pytest.mark.parametrize("extensions", [("png", "txt", "md", "pdf", "docx"), ("py", "json", "csv", "log", "TS")])
+def test_keyboard_attachment_picker_offers_and_previews_files(run_page, tmp_path, extensions):
+    from docx import Document
+    from PIL import Image
+
+    paths = [tmp_path / f"tile.{ext}" for ext in extensions]
+    for path in paths:
+        if path.suffix in {".png", ".pdf"}:
+            Image.new("RGB", (3, 2), "navy").save(path)
+        elif path.suffix == ".docx":
+            Document().save(path)
+        else:
+            path.write_text("42", encoding="utf-8")
+    report = run_page("""
+        const button = $('#attach-button'), preview = $('#image-preview-container'), rejected = [];
+        window.alert = message => rejected.push(message);
+        const picker = $('input[type=file]'), transfer = new DataTransfer();
+        transfer.items.add(new File(['42'], 'tile.bin', {type: 'application/octet-stream'}));
+        picker.files = transfer.files;
+        picker.dispatchEvent(new Event('change'));
+        const hint = rejected.pop();
+        button.focus();
+        const accessible = hit(button) && document.activeElement === button &&
+            !!(button.ariaLabel || button.innerText || button.title || '').trim();
+        await pyBridge.pressKey('Space');
+        await wait(() => rejected.length || (visible(preview) && fixture.every(name => preview.innerText.includes(name))),
+            '선택한 파일 미리보기');
+        const image = preview.querySelector('img');
+        if (image) await image.decode();
+        return {accessible, rejected, hint, preview: preview.innerText,
+                image: image && [image.naturalWidth, image.naturalHeight]};
+    """, files=[str(path) for path in paths], fixture=[path.name for path in paths])
+    filters, = report["picker_filters"]
+    mime_db = QMimeDatabase()
+    code_extensions = "py json csv log js ts tsx jsx yaml yml toml xml sql html css sh bat ini c cpp h rs go java".split()
+    for extension in {*extensions, *code_extensions}:
+        path = tmp_path / f"tile.{extension}"
+        mime = mime_db.mimeTypeForFile(str(path), QMimeDatabase.MatchMode.MatchExtension).name()
+        assert any(path.suffix.lower() == token or fnmatchcase(mime, token) for token in filters), (path.name, filters)
+    for path in paths:
+        assert path.name in report["value"]["preview"]
+    assert report["value"]["accessible"] and not report["value"]["rejected"]
+    assert set(code_extensions) <= set(re.findall(r"[a-z]+", report["value"]["hint"].lower()))
+    assert report["value"]["image"] == ([3, 2] if "png" in extensions else None)
 
 
 def test_quick_menu_opens_scheduled_items_and_separates_live_notices(run_page):
@@ -195,11 +254,15 @@ def test_quick_menu_opens_scheduled_items_and_separates_live_notices(run_page):
         await emit('promise_notice', '도형 전시 알림');
         await wait(() => visible(token) && visible(notice), '두 알림 표시');
         const bounds = notice.getBoundingClientRect();
-        return {initial, expanded, opened, closed: !visible(panel), token: token.innerText,
+        const shown = {initial, expanded, opened, closed: !visible(panel), token: token.innerText,
                 notice: notice.innerText, live: notice.closest('[aria-live]')?.ariaLive,
                 separate: token.getBoundingClientRect().bottom <= bounds.top,
                 passThrough: document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
                     === $('#live2d-canvas') && bounds.bottom < $('#chat-container').getBoundingClientRect().top};
+        setTokenUsageBubbleEnabled(false);
+        const dismissed = !visible(token);
+        await emit('token_usage_ready', JSON.stringify({input_tokens: 521, output_tokens: 84}));
+        return {...shown, staysOff: dismissed && !visible(token)};
     """)
     value = report["value"]
     assert value["initial"] == [False] * 4
@@ -208,6 +271,7 @@ def test_quick_menu_opens_scheduled_items_and_separates_live_notices(run_page):
     assert value["closed"] and value["separate"] and value["passThrough"]
     assert value["live"] == "polite"
     assert "319" in value["token"] and "107" in value["token"]
+    assert value["staysOff"]
     assert value["notice"] == "도형 전시 알림"
     assert report["calls"] == [["note-panel"]]
 
@@ -521,7 +585,7 @@ def test_parameter_panel_keyboard_drag_and_switch_between_avatar_modes(run_page)
         const save = [...panel.querySelectorAll('button')].find(control => control.innerText === '표본 설정 저장');
         const awaitingModel = visible(save) && save.disabled && search.disabled;
         close.focus();
-        await pyBridge.pressTab();
+        await pyBridge.pressKey('Tab');
         await wait(() => document.activeElement !== close, '키보드로 닫기에서 다음 조작 요소로 이동');
         const keyboardInTabs = tabs.includes(document.activeElement);
         const selectedName = () => document.getElementById(list.getAttribute('aria-labelledby')).textContent;

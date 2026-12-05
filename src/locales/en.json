@@ -1,4 +1,10 @@
 {
+  "chat.image_request_rejected": "The server rejected the request containing the image. {reason}",
+  "chat.api_authentication_failed": "API authentication failed. {reason}",
+  "chat.api_access_denied": "You do not have permission to make this API request. {reason}",
+  "chat.api_limit_reached": "The API rate or usage limit was reached. {reason}",
+  "chat.api_server_error": "The API server returned an error. {reason}",
+  "chat.api_request_failed": "The API request failed. {reason}",
   "screen.frame_missing": "The shared screen is unavailable. Answering from text only.",
   "screen.no_sources": "No monitors or windows are available to share.",
   "screen.select_source": "Choose what to share",

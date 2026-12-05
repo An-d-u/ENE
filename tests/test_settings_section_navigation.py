@@ -1,9 +1,10 @@
 import pytest
 from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QComboBox, QGroupBox, QLabel, QTabWidget
+from PyQt6.QtWidgets import QApplication, QCheckBox, QComboBox, QGroupBox, QLabel, QTabWidget
 
 from test_fish_audio_settings_ui import dialog_factory as dialog_factory
+from tests.settings_ui_helpers import visible_control
 
 
 @pytest.fixture(autouse=True)
@@ -40,7 +41,12 @@ def test_compact_navigation_preserves_page_and_escape_reverts_preview(dialog_fac
 
 
 def test_settings_sections_group_related_controls_and_preserve_edits(dialog_factory):
-    dialog = dialog_factory()
+    dialog = dialog_factory({"show_token_usage_bubble": True})
+    dialog.show()
+    dialog.focus_section("behavior")
+    token = visible_control(dialog, QCheckBox, "대화 토큰 확인")
+    assert token.isChecked() and dialog._get_current_values()["show_token_usage_bubble"]
+    token.click()
     model = dialog.findChild(QTabWidget, "modelSectionTabs")
     behavior = dialog.findChild(QTabWidget, "behaviorSectionTabs")
     voice = dialog.findChild(QTabWidget, "ttsSectionTabs")
@@ -68,6 +74,7 @@ def test_settings_sections_group_related_controls_and_preserve_edits(dialog_fact
     values = dialog._get_current_values()
     assert values["enable_global_ptt"] is True
     assert values["mouse_tracking_enabled"] is False
+    assert values["show_token_usage_bubble"] is False
 
 
 def test_ene_profile_shortcut_explains_unavailable_editor(dialog_factory, tmp_path, monkeypatch):

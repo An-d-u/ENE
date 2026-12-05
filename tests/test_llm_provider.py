@@ -178,112 +178,51 @@ def test_create_openai_client_uses_responses_api():
 
 
 @pytest.mark.parametrize(
-    ("format_value", "expected_type"),
+    ("format_name", "expected_type", "wire_format", "attachments", "screen"),
     [
-        ("openai_compatible", OpenAICompatibleClient),
-        ("openai_response_api", OpenAIResponseAPIClient),
-        ("anthropic", AnthropicClient),
-        ("mistral", MistralClient),
-        ("google_cloud", GoogleCloudClient),
-        ("cohere", CohereClient),
-        ("ollama", OllamaClient),
+        ("openai_compatible", OpenAICompatibleClient, "openai_chat", True, True),
+        ("openai_response_api", OpenAIResponseAPIClient, "openai_responses", True, True),
+        ("anthropic", AnthropicClient, "anthropic", True, True),
+        ("mistral", MistralClient, "mistral", True, False),
+        ("google_cloud", GoogleCloudClient, "google_cloud", True, True),
+        ("cohere", CohereClient, "cohere", False, False),
+        ("ollama", OllamaClient, "ollama", False, False),
+        ("gemini", OpenAICompatibleClient, "openai_chat", True, True),
+        ("custom", OpenAICompatibleClient, "openai_chat", True, True),
     ],
 )
-def test_custom_api_format_clients_forward_goal_manager(format_value, expected_type):
-    class SettingsDummy:
-        def get(self, key, default=None):
-            values = {
-                "custom_api_format": format_value,
-                "custom_api_url": "",
-                "custom_api_request_model": "custom-model",
-            }
-            return values.get(key, default)
-
+@pytest.mark.parametrize("use_enum", [False, True], ids=["string", "enum"])
+def test_custom_api_format_selects_client_and_image_capabilities(
+    format_name, expected_type, wire_format, attachments, screen, use_enum,
+):
     goal_manager = object()
-    config = LLMProviderConfig(provider="custom_api", api_key="k", model_name="")
-
-    client = create_llm_client(config, settings=SettingsDummy(), goal_manager=goal_manager)
+    client = create_llm_client(
+        LLMProviderConfig(provider="custom_api", api_key="synthetic-key"),
+        settings={
+            "custom_api_format": LLMFormat(format_name) if use_enum else format_name,
+            "custom_api_url": "" if use_enum else "https://synthetic.invalid/v1/generate",
+            "custom_api_request_model": "synthetic-model",
+        },
+        goal_manager=goal_manager,
+    )
 
     assert isinstance(client, expected_type)
     assert client.goal_manager is goal_manager
-    if isinstance(client, OpenAICompatibleClient):
-        assert client.provider_name == "custom_api"
-    if format_value == "openai_response_api":
-        assert client.provider_name == "custom_api"
+    assert client.provider_name == "custom_api"
+    assert client.wire_format == wire_format
+    assert client.supports_image_input is attachments
+    assert client.llm_capabilities["image_input"] is attachments
+    assert client.screen_model_supported is screen
 
 
 def test_custom_api_format_normalization_keeps_builder_and_identity_aligned():
-    class SettingsDummy:
-        def get(self, key, default=None):
-            values = {
-                "custom_api_format": " ANTHROPIC ",
-                "custom_api_url": "",
-                "custom_api_request_model": "synthetic-model",
-            }
-            return values.get(key, default)
-
     client = create_llm_client(
-        LLMProviderConfig(
-            provider="custom_api",
-            api_key="synthetic-key",
-            model_name="",
-        ),
-        settings=SettingsDummy(),
+        LLMProviderConfig(provider="custom_api", api_key="synthetic-key"),
+        settings={"custom_api_format": " ANTHROPIC ", "custom_api_request_model": "synthetic-model"},
     )
-
     assert isinstance(client, AnthropicClient)
     assert client.provider_name == "custom_api"
     assert client.wire_format == "anthropic"
-
-
-@pytest.mark.parametrize(
-    ("format_value", "expected_type", "expected_wire_format"),
-    [
-        (LLMFormat.GEMINI, OpenAICompatibleClient, "openai_chat"),
-        (
-            LLMFormat.OPENAI_COMPATIBLE,
-            OpenAICompatibleClient,
-            "openai_chat",
-        ),
-        (
-            LLMFormat.OPENAI_RESPONSE_API,
-            OpenAIResponseAPIClient,
-            "openai_responses",
-        ),
-        (LLMFormat.ANTHROPIC, AnthropicClient, "anthropic"),
-        (LLMFormat.MISTRAL, MistralClient, "mistral"),
-        (LLMFormat.GOOGLE_CLOUD, GoogleCloudClient, "google_cloud"),
-        (LLMFormat.COHERE, CohereClient, "cohere"),
-        (LLMFormat.OLLAMA, OllamaClient, "ollama"),
-        (LLMFormat.CUSTOM, OpenAICompatibleClient, "openai_chat"),
-    ],
-)
-def test_custom_api_format_enum_values_keep_builder_and_identity_aligned(
-    format_value,
-    expected_type,
-    expected_wire_format,
-):
-    class SettingsDummy:
-        def get(self, key, default=None):
-            values = {
-                "custom_api_format": format_value,
-                "custom_api_url": "",
-                "custom_api_request_model": "synthetic-model",
-            }
-            return values.get(key, default)
-
-    client = create_llm_client(
-        LLMProviderConfig(
-            provider="custom_api",
-            api_key="synthetic-key",
-            model_name="",
-        ),
-        settings=SettingsDummy(),
-    )
-
-    assert isinstance(client, expected_type)
-    assert client.provider_name == "custom_api"
-    assert client.wire_format == expected_wire_format
 
 
 def test_registered_named_replacement_is_not_forced_to_builtin_identity():
@@ -390,44 +329,6 @@ def test_named_factory_identity_builds_resolvable_provider_profile(
     assert resolve_response_mode(current) is expected_mode
 
 
-@pytest.mark.parametrize(
-    ("format_value", "expected_wire_format"),
-    [
-        ("openai_compatible", "openai_chat"),
-        ("openai_response_api", "openai_responses"),
-        ("anthropic", "anthropic"),
-        ("mistral", "mistral"),
-        ("google_cloud", "google_cloud"),
-        ("cohere", "cohere"),
-        ("ollama", "ollama"),
-    ],
-)
-def test_custom_api_clients_expose_custom_identity_for_every_wire_format(
-    format_value,
-    expected_wire_format,
-):
-    class SettingsDummy:
-        def get(self, key, default=None):
-            values = {
-                "custom_api_format": format_value,
-                "custom_api_url": "https://synthetic.invalid/v1/generate",
-                "custom_api_request_model": "synthetic-model",
-            }
-            return values.get(key, default)
-
-    client = create_llm_client(
-        LLMProviderConfig(
-            provider="custom_api",
-            api_key="synthetic-key",
-            model_name="",
-        ),
-        settings=SettingsDummy(),
-    )
-
-    assert client.provider_name == "custom_api"
-    assert client.wire_format == expected_wire_format
-
-
 def test_create_llm_client_for_supported_providers():
     for provider in ["openai", "openrouter", "deepseek", "anthropic", "ollama", "custom_api"]:
         config = LLMProviderConfig(provider=provider, api_key="k", model_name="m")
@@ -444,7 +345,7 @@ def test_create_llm_client_for_supported_providers():
         ("anthropic", True),
         ("deepseek", False),
         ("ollama", False),
-        ("custom_api", False),
+        ("custom_api", True),
     ],
 )
 def test_create_llm_client_sets_image_input_capability(monkeypatch, provider, expected):
@@ -477,10 +378,10 @@ def test_create_llm_client_sets_image_input_capability(monkeypatch, provider, ex
         ("openrouter", "synthetic/future", True, True),
         ("deepseek", "deepseek-chat", False, False),
         ("deepseek", "synthetic-future", True, False),
-        ("custom_api", "synthetic-endpoint-alias", True, False),
+        ("custom_api", "synthetic-endpoint-alias", True, True),
     ],
 )
-def test_screen_capability_uses_selected_model_without_changing_manual_attachments(
+def test_screen_and_manual_attachments_obey_their_own_capabilities(
     monkeypatch, provider, model, screen, attachments,
 ):
     if provider == "gemini":

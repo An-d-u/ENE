@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import io
 import math
 from pathlib import Path
@@ -21,9 +22,30 @@ from PIL import Image
 from ..ai.prompt_language import resolve_prompt_language
 
 
-지원_문서_확장자 = {".txt", ".md", ".pdf", ".docx"}
-지원_DOCX_MIME = {
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+코드_데이터_MIME = {
+    ".py": "text/x-python",
+    ".json": "application/json",
+    ".csv": "text/csv",
+    ".log": "text/plain",
+    ".js": "text/javascript",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".toml": "application/toml",
+    ".xml": "application/xml",
+    ".sql": "application/sql",
+    ".html": "text/html",
+    ".css": "text/css",
+    **dict.fromkeys(
+        (".ts", ".tsx", ".jsx", ".sh", ".bat", ".ini", ".c", ".cpp", ".h", ".rs", ".go", ".java"), "text/plain"
+    ),
+}
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+문서_MIME = {
+    **코드_데이터_MIME,
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".pdf": "application/pdf",
+    ".docx": DOCX_MIME,
 }
 삭제된_이미지_문구 = "[사진이 삭제되었습니다.]"
 
@@ -69,7 +91,9 @@ def _parse_data_url(data_url: str, fallback_mime: str = "application/octet-strea
     header, payload = raw.split(",", 1)
     mime_type = fallback_mime
     if header.startswith("data:"):
-        mime_type = header[5:].split(";", 1)[0] or fallback_mime
+        header_type = header[5:].split(";", 1)[0].strip().lower()
+        if header_type and header_type != "application/octet-stream":
+            mime_type = header_type
 
     try:
         return mime_type, base64.b64decode(payload)
@@ -78,12 +102,24 @@ def _parse_data_url(data_url: str, fallback_mime: str = "application/octet-strea
 
 
 def _decode_text_bytes(payload: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
-        try:
-            return payload.decode(encoding).replace("\x00", "").strip()
-        except UnicodeDecodeError:
-            continue
-    return payload.decode("latin-1", errors="ignore").replace("\x00", "").strip()
+    if payload.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        text = payload.decode("utf-16")
+    else:
+        for encoding in ("utf-8-sig", "cp949", "euc-kr"):
+            try:
+                text = payload.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            text = payload.decode("latin-1")
+
+    if "\x00" in text or (
+        text and not text.isspace()
+        and not any(char.isprintable() and not char.isspace() for char in text)
+    ):
+        raise ValueError("텍스트 문서에서 바이너리 데이터를 발견했습니다.")
+    return text
 
 
 def _extract_pdf_text(payload: bytes) -> str:
@@ -114,30 +150,20 @@ def _extract_docx_text(payload: bytes) -> str:
 
 def _guess_attachment_category(name: str, mime_type: str) -> str:
     suffix = Path(str(name or "")).suffix.lower()
-    normalized = str(mime_type or "").lower()
+    normalized = str(mime_type or "").split(";", 1)[0].strip().lower()
     if normalized.startswith("image/"):
         return "image"
-    if suffix in 지원_문서_확장자:
+    if suffix in 문서_MIME:
         return "document"
     if normalized.startswith("text/"):
         return "document"
-    if normalized == "application/pdf":
-        return "document"
-    if normalized in 지원_DOCX_MIME:
+    if normalized in {"application/json", "application/pdf", DOCX_MIME}:
         return "document"
     return "unsupported"
 
 
 def _is_ready_attachment(item: dict) -> bool:
     return str((item or {}).get("status", "ready")).strip() == "ready"
-
-
-def _is_deleted_image(item: dict) -> bool:
-    return (
-        _is_ready_attachment(item)
-        and str((item or {}).get("category", "")).strip() == "image"
-        and bool((item or {}).get("deleted"))
-    )
 
 
 def _estimate_text_tokens(text: str, model_name: str = "") -> int:
@@ -168,15 +194,16 @@ def _estimate_image_tokens(payload: bytes) -> tuple[int, int, int]:
 
 def _extract_document_text(name: str, mime_type: str, payload: bytes) -> str:
     suffix = Path(str(name or "")).suffix.lower()
-    normalized = str(mime_type or "").lower()
-
-    if suffix in {".txt", ".md"} or normalized.startswith("text/"):
-        return _decode_text_bytes(payload)
-    if suffix == ".pdf" or normalized == "application/pdf":
+    if suffix in {".pdf", ".docx"}:
+        mime_type = 문서_MIME[suffix]
+    if mime_type == "application/pdf":
         return _extract_pdf_text(payload)
-    if suffix == ".docx" or normalized in 지원_DOCX_MIME:
+    if mime_type == DOCX_MIME:
         return _extract_docx_text(payload)
-    raise ValueError(f"지원하지 않는 문서 형식입니다: {name}")
+    text = _decode_text_bytes(payload)
+    if suffix in 코드_데이터_MIME or mime_type in {"application/json", "text/json", "text/csv", "text/x-python"}:
+        return text
+    return text.strip()
 
 
 def prepare_attachments(raw_attachments: Iterable[dict], model_name: str = "") -> list[dict]:
@@ -188,9 +215,14 @@ def prepare_attachments(raw_attachments: Iterable[dict], model_name: str = "") -
     for item in raw_attachments or []:
         attachment_id = str((item or {}).get("id", "")).strip()
         name = str((item or {}).get("name", "")).strip() or "이름 없는 첨부"
-        declared_type = str((item or {}).get("type", "")).strip() or "application/octet-stream"
+        suffix = Path(name).suffix.lower()
+        declared_type = str((item or {}).get("type") or "").split(";", 1)[0].strip().lower()
+        if not declared_type or declared_type == "application/octet-stream":
+            declared_type = 문서_MIME.get(suffix, "application/octet-stream")
         data_url = str((item or {}).get("dataUrl", "")).strip()
         mime_type, payload = _parse_data_url(data_url, fallback_mime=declared_type)
+        # 운영체제가 TS를 동영상 등으로 보고해도 소스 파일은 텍스트로만 읽는다.
+        mime_type = 코드_데이터_MIME.get(suffix, mime_type)
         category = _guess_attachment_category(name, mime_type)
 
         base_info = {
@@ -235,10 +267,12 @@ def build_attachment_context_block(documents: Iterable[dict], language: str | No
     deleted_images = []
     items = []
     for item in documents or []:
-        if _is_deleted_image(item):
-            deleted_images.append(item)
+        if not _is_ready_attachment(item):
             continue
         category = str((item or {}).get("category", "")).strip()
+        if category == "image" and item.get("deleted"):
+            deleted_images.append(item)
+            continue
         if category == "document":
             items.append(item)
             continue
@@ -309,16 +343,13 @@ def build_attachment_context_block(documents: Iterable[dict], language: str | No
         name = str(item.get("name", "")).strip() or labels["unnamed"]
         mime_type = str(item.get("type", "")).strip() or "application/octet-stream"
         token_estimate = int(item.get("tokenEstimate", 0) or 0)
-        extracted_text = str(item.get("extractedText", "") or "").strip()
+        extracted_text = str(item.get("extractedText", "") or "")
         parts.append(f"[{labels['file']}:{name}]")
         parts.append(f"- {labels['type']}: {mime_type}")
         parts.append(f"- {labels['tokens']}: {token_estimate}")
-        if extracted_text:
-            parts.append(extracted_text)
-        else:
-            parts.append(labels["empty"])
+        parts.append(extracted_text or labels["empty"])
 
-    return "\n".join(parts).strip()
+    return "\n".join(parts)
 
 
 def build_general_chat_prompt(
@@ -332,10 +363,10 @@ def build_general_chat_prompt(
     """
     sections: list[str] = []
     obs_context = str(obsidian_context or "").strip()
-    attach_context = str(attachment_context or "").strip()
+    attach_context = str(attachment_context or "")
     if obs_context:
         sections.append(obs_context)
-    if attach_context:
+    if attach_context.strip():
         sections.append(attach_context)
     resolved_language = resolve_prompt_language(language)
     message_label = {"ko": "사용자 메시지", "en": "User Message", "ja": "ユーザーメッセージ"}[resolved_language]

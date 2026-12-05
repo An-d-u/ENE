@@ -3,11 +3,13 @@
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
+import re
 from types import MappingProxyType
 
 
 RESPONSE_ENVELOPE_SCHEMA_VERSION = "1"
 RESPONSE_ENVELOPE_SCHEMA_ID = "response_envelope"
+IMAGE_REQUEST_ERROR_PREFIX = "image_request_error:"
 LIFE_RECORD_SCHEMA_ID = "life_record_output"
 LIFE_RECORD_SCHEMA_VERSION = "1"
 
@@ -186,6 +188,26 @@ class StructuredOutputUnsupported(RuntimeError):
         super().__init__("structured_output_unsupported")
         self.mode = mode
         self.provider = provider
+
+
+class ImageRequestHTTPError(RuntimeError):
+    """수동 이미지 첨부 요청의 HTTP 상태와 민감한 값을 가린 서버 메시지를 전달한다."""
+
+    def __init__(self, status: str, detail: str):
+        super().__init__("image_request_error")
+        self.status = status
+        self._detail = detail
+
+    def public_message(self) -> str:
+        summary = f"{IMAGE_REQUEST_ERROR_PREFIX}HTTP {self.status}"
+        detail = self._detail
+        if (
+            not detail or detail.startswith(("{", "[{"))
+            or re.search(r"<(?:!doctype|html|body|script)\b|</[\w-]+\s*>", detail, re.IGNORECASE)
+        ):
+            return summary
+        detail = " ".join(detail.split())
+        return f"{summary} — {detail[:240]}"
 
 
 class ProviderRefusalError(RuntimeError):

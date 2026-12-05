@@ -26,7 +26,9 @@ from uuid import UUID
 
 import requests
 
-from ..core.debug_logging import debug_request, debug_logging_enabled, record_debug_error
+from ..core.debug_logging import (
+    debug_request, debug_logging_enabled, http_error_text_redactor, record_debug_error, redact_http_error_body,
+)
 
 from ..conversation_format import prepend_message_time
 from .memory_context_builder import build_memory_context as build_common_memory_context
@@ -49,6 +51,7 @@ from .response_envelope import (
 from .mood_policy import build_mood_policy_retry_appendix
 from .response_pipeline import ResponseAttempt, execute_final_response
 from .response_protocol import (
+    ImageRequestHTTPError,
     InvalidFinalResponseError,
     LIFE_RECORD_SCHEMA_ID,
     LIFE_RECORD_SCHEMA_VERSION,
@@ -1198,7 +1201,7 @@ def _build_summary_prompt(conversation_text: str) -> str:
     return build_summary_prompt_from_text(conversation_text).prompt
 
 
-def _extract_error_detail(response) -> str:
+def _extract_error_detail(response, *, allow_raw_body: bool = True) -> str:
     try:
         data = response.json()
     except Exception:
@@ -1206,17 +1209,26 @@ def _extract_error_detail(response) -> str:
 
     if isinstance(data, dict):
         error = data.get("error")
-        if isinstance(error, dict):
-            message = error.get("message")
+        nested = error.get("message") if isinstance(error, dict) else error
+        detail = data.get("detail")
+        for message in (nested, data.get("message"), detail):
             if isinstance(message, str) and message.strip():
                 return message.strip()
-        message = data.get("message")
-        if isinstance(message, str) and message.strip():
-            return message.strip()
+        if not allow_raw_body and isinstance(detail, list):
+            for entry in detail:
+                message = entry.get("msg") if isinstance(entry, dict) else None
+                if isinstance(message, str) and message.strip():
+                    return message.strip()
+    elif not allow_raw_body and isinstance(data, str):
+        return data.strip()
 
     text = getattr(response, "text", "")
     if isinstance(text, str) and text.strip():
-        return text.strip()
+        if allow_raw_body:
+            return text.strip()
+        content_type = getattr(response, "headers", {}).get("Content-Type", "")
+        if content_type.partition(";")[0].strip().lower() == "text/plain":
+            return text.strip().splitlines()[0]
     return ""
 
 
@@ -1261,6 +1273,65 @@ def _raise_for_status_with_detail(response, provider_name: str) -> None:
     ) from None
 
 
+def _attachment_parts(value):
+    """HTTP 대화 본문에서 공급자별 이미지 데이터와 미디어 유형을 꺼낸다."""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _attachment_parts(item)
+        return
+    if not isinstance(value, dict):
+        return
+
+    image_url = value.get("image_url")
+    if isinstance(image_url, dict):
+        image_url = image_url.get("url")
+    if isinstance(image_url, str) and image_url:
+        header, comma, encoded = image_url.partition(",")
+        mime = header.split(":", 1)[1].split(";", 1)[0] if comma and ":" in header and ";" in header else ""
+        yield encoded if comma else image_url, mime
+        return
+    for field, mime_field in (("inlineData", "mimeType"), ("source", "media_type")):
+        block = value.get(field)
+        if isinstance(block, dict) and block.get("data"):
+            yield str(block["data"]), str(block.get(mime_field, ""))
+            return
+    if isinstance(value.get("images"), list):
+        for image in value["images"]:
+            if image:
+                yield str(image), ""
+        return
+    for nested in value.values():
+        yield from _attachment_parts(nested)
+
+
+class _ImageResponseHTTPError(requests.HTTPError):
+    """구조화 출력 재시도 판정에 필요한 HTTP 응답과 공개 가능한 첨부 오류를 묶는다."""
+
+    def __init__(self, response, safe_detail):
+        super().__init__("image_request_error", response=response)
+        self.public_error = ImageRequestHTTPError(_safe_error_status(response), safe_detail)
+
+
+def _handle_http_error_response(response, url, headers, payload, manual_image_request):
+    messages = payload.get("messages", payload.get("input", payload.get("contents", ())))
+    images = tuple(image for image, _ in _attachment_parts(messages) if image)
+    redact = http_error_text_redactor(url, headers, images, getattr(response, "request", None)) if images else None
+    if debug_logging_enabled():
+        try:
+            body = response.text
+            record_debug_error(
+                status_code=response.status_code,
+                error_body=redact_http_error_body(body, redact) if redact else body,
+            )
+        except Exception:
+            # 진단 본문을 읽지 못해도 실제 HTTP 오류 상태는 기록한다.
+            record_debug_error(status_code=response.status_code)
+    if manual_image_request and redact:
+        detail = _extract_error_detail(response, allow_raw_body=False)
+        return _ImageResponseHTTPError(response, redact(detail))
+    return None
+
+
 def _post_with_safe_errors(
     provider_name: str,
     url: str,
@@ -1277,16 +1348,16 @@ def _post_with_safe_errors(
             request_descriptor.prepare_screen_payload(payload)
             return post_request(url, **kwargs)
         model = debug_model or (payload.get("model") if isinstance(payload, dict) else None)
+        image_error = None
         with debug_request("llm", provider_name, model, payload):
             response = post_request(url, **kwargs)
-            if debug_logging_enabled():
-                try:
-                    if isinstance(response.status_code, int) and response.status_code >= 400:
-                        record_debug_error(error_body=response.text, status_code=response.status_code)
-                except Exception:
-                    # 진단 본문을 읽는 실패는 기존 응답 처리를 방해하지 않는다.
-                    pass
-            return response
+            manual_image_request = request_descriptor is not None and bool(request_descriptor.context.attachments_metadata)
+            if manual_image_request or debug_logging_enabled():
+                status = getattr(response, "status_code", None)
+                if isinstance(status, int) and 400 <= status < 600:
+                    image_error = _handle_http_error_response(
+                        response, url, kwargs.get("headers", {}), payload, manual_image_request,
+                    )
     except requests.RequestException as failure:
         if isinstance(failure, requests.Timeout):
             error_type = requests.Timeout
@@ -1294,6 +1365,10 @@ def _post_with_safe_errors(
             error_type = requests.ConnectionError
         else:
             error_type = requests.RequestException
+    else:
+        if image_error is not None:
+            raise image_error
+        return response
 
     provider = _safe_error_provider(provider_name)
     raise error_type(
@@ -1517,72 +1592,10 @@ class _CommonMixin:
 
     def _attachment_metadata_from_content(self, content) -> list[dict]:
         """provider user content 안에 포함된 이미지 첨부를 원문 없이 요약한다."""
-        metadata = []
-
-        def add_payload(payload: str, mime_type: str = "") -> None:
-            metadata.append(
-                self._image_payload_metadata(
-                    index=len(metadata),
-                    payload=payload,
-                    mime_type=mime_type,
-                )
-            )
-
-        def add_data_url(data_url: str) -> None:
-            payload = data_url
-            mime_type = ""
-            if data_url and "," in data_url:
-                header, payload = data_url.split(",", 1)
-                if ":" in header and ";" in header:
-                    mime_type = header.split(":", 1)[1].split(";", 1)[0]
-            add_payload(payload, mime_type)
-
-        def visit(value) -> None:
-            if isinstance(value, list):
-                for item in value:
-                    visit(item)
-                return
-            if not isinstance(value, dict):
-                return
-
-            image_url = value.get("image_url")
-            if isinstance(image_url, dict):
-                url = image_url.get("url")
-                if isinstance(url, str) and url:
-                    add_data_url(url)
-                return
-            if isinstance(image_url, str) and image_url:
-                add_data_url(image_url)
-                return
-
-            inline_data = value.get("inlineData")
-            if isinstance(inline_data, dict) and inline_data.get("data"):
-                add_payload(
-                    str(inline_data.get("data", "")),
-                    mime_type=str(inline_data.get("mimeType", "")),
-                )
-                return
-
-            source = value.get("source")
-            if isinstance(source, dict) and source.get("data"):
-                add_payload(
-                    str(source.get("data", "")),
-                    mime_type=str(source.get("media_type", "")),
-                )
-                return
-
-            images = value.get("images")
-            if isinstance(images, list):
-                for image in images:
-                    if image:
-                        add_payload(str(image))
-                return
-
-            for nested in value.values():
-                visit(nested)
-
-        visit(content)
-        return metadata
+        return [
+            self._image_payload_metadata(index=index, payload=payload, mime_type=mime_type)
+            for index, (payload, mime_type) in enumerate(_attachment_parts(content))
+        ]
 
     def _empty_text_fallback_response(self) -> LLM_RESPONSE_TUPLE:
         return "음... 무슨 일이 있었나봐요.", "confused", None, [], {}, [], "", {}, [], "", None
@@ -1702,9 +1715,10 @@ class _CommonMixin:
                 schema=schema,
                 timeout_seconds=20.0 if is_repair else 60.0,
             )
+            public_error = None
             try:
                 raw_response = requester(descriptor)
-            except Exception as failure:
+            except requests.HTTPError as failure:
                 if (
                     attempt.mode is not ResponseMode.LEGACY_TAGS
                     and is_explicit_structured_output_unsupported(
@@ -1717,7 +1731,11 @@ class _CommonMixin:
                         attempt.mode,
                         provider=profile.provider,
                     ) from failure
-                raise
+                if not isinstance(failure, _ImageResponseHTTPError):
+                    raise
+                public_error = failure.public_error
+            if public_error is not None:
+                raise public_error
 
             if isinstance(raw_response, str):
                 status = (
