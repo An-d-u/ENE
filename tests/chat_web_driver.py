@@ -17,6 +17,9 @@ from PyQt6.QtWidgets import QApplication
 class Bridge(QObject):
     message_received = pyqtSignal(str, str, str)
     expression_changed = pyqtSignal(str)
+    gesture_requested = pyqtSignal(str)
+    mouth_pose_update = pyqtSignal(str)
+    lip_sync_update = pyqtSignal(float)
     chat_display_event = pyqtSignal(str)
     request_pending_changed = pyqtSignal(bool)
     request_pending_stage_changed = pyqtSignal(str)

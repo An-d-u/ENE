@@ -25,10 +25,11 @@ def web_entry(tmp_path_factory):
     (web / "lib" / core).write_text("window.Live2DCubismCore = {};", encoding="utf-8")
     with (web / "lib" / "pixi-live2d-display.min.js").open("a", encoding="utf-8") as vendor:
         vendor.write("""
-;PIXI.Application = class { constructor() { this.stage = new PIXI.Container(); } destroy() {} };
+;PIXI.Application = class { constructor() { this.stage = window.avatarStage = new PIXI.Container(); } destroy() {} };
+window.modelLoads = [];
 PIXI.live2d.Live2DModel.from = url => {
     window.requestedModel = new URL(url, document.baseURI).href;
-    return new Promise(() => {});
+    return new Promise((resolve, reject) => modelLoads.push({url, resolve, reject}));
 };
 """)
     return web / "index.html"
@@ -483,7 +484,7 @@ def test_image_opens_from_media_and_requires_confirmation_before_deletion(run_pa
     assert report["calls"] == [["delete", "sheet", "tile"]]
 
 
-def test_parameter_panel_keyboard_labels_and_drag_keep_controls_in_view(run_page):
+def test_parameter_panel_keyboard_drag_and_switch_between_avatar_modes(run_page):
     report = run_page("""
         $('#floating-actions-toggle').click();
         const button = $('#live2d-parameters-floating-btn');
@@ -517,11 +518,50 @@ def test_parameter_panel_keyboard_labels_and_drag_keep_controls_in_view(run_page
         const dragged = moved.left < old.left && moved.top < old.top && moved.left >= 0 && moved.top >= 0 && hit(close);
         const after = selectedName();
         close.click();
-        return {before, after, accessible, dragged, awaitingModel, closed:!visible(panel),
+        const closed = !visible(panel);
+        const openMenu = () => {
+            const toggle = $('#floating-actions-toggle');
+            if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+        };
+        openMenu();
+        await wait(() => visible(button), '모델 전환 전 조정 버튼');
+        const pending = applyENEModelSettings({modelPath:'./sample.model3.json'});
+        const first = modelLoads[0], second = modelLoads.at(-1);
+        const normal = PIXI.Texture.WHITE, bright = PIXI.Texture.EMPTY;
+        PIXI.Texture.from = key => key === 'sample-normal' ? normal : bright;
+        await applyENEModelSettings({avatarMode:'image', imageAvatar:{images:{normal:'sample-normal', bright:'sample-bright'}}});
+        openMenu();
+        const sprite = avatarStage.children[0], baseY = sprite.y;
+        const imageMode = !visible(button) && sprite.texture === normal && modelLoads.length === 2;
+        let discarded = false;
+        first.resolve({destroy() { discarded = true; }});
+        second.reject(new Error('합성 모델 읽기 실패'));
+        await pending;
+        const kept = discarded && avatarStage.children.length === 1 && avatarStage.children[0] === sprite;
+        await emit('expression_changed', 'bright');
+        await wait(() => sprite.texture === bright, '선택한 표정 이미지 표시');
+        await emit('gesture_requested', 'nod');
+        await wait(() => isSyntheticGestureActive(), '음성 제스처 예약');
+        await emit('mouth_pose_update', JSON.stringify({source:'viseme', open:0.8}));
+        await wait(() => sprite.y < baseY, '음성에 따라 아바타 이동');
+        await emit('lip_sync_update', 0);
+        await wait(() => sprite.y === baseY, '다시 정지 위치로 복귀');
+        const resumed = applyENEModelSettings({avatarMode:'live2d', modelKey:'sample', parameterOverrides:{values:{ParamSample:0.4}}});
+        const last = modelLoads.at(-1), parameters = new Map(), model = new PIXI.Sprite(normal);
+        model.internalModel = {coreModel:{getParameterIndex:() => 0,
+            setParameterValueById:(id, value) => parameters.set(id, value)}};
+        last.resolve(model);
+        await resumed;
+        openMenu();
+        const reloaded = [modelLoads.length, last.url === second.url, avatarStage.children[0] === model,
+            visible(button), parameters.get('ParamSample')];
+        return {before, after, accessible, dragged, awaitingModel, closed, imageMode, kept, reloaded,
                 filtered:Array.from(document.querySelectorAll('body *')).filter(el => getComputedStyle(el).backdropFilter !== 'none').length};
     """)
     value = report["value"]
     assert value["before"] and value["after"] and value["before"] != value["after"]
     assert value["accessible"] == [True] * 5
     assert value["dragged"] and value["closed"] and value["awaitingModel"]
+    assert value["imageMode"] and value["kept"]
+    assert value["reloaded"] == [3, True, True, True, 0.4]
     assert value["filtered"] == 0
