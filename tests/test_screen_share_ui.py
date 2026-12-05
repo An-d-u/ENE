@@ -1,6 +1,6 @@
 """합성 브리지로 화면 공유 동의, 활성 표시와 종료를 실제 PC 채팅 런타임에서 검증한다."""
 
-from tests.test_chat_dom_runtime import run_dom_case
+from tests.chat_dom import run_dom_case
 
 
 def test_only_quick_menu_opens_controls_without_starting_capture():

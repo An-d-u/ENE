@@ -254,7 +254,7 @@ def test_retry_status_keeps_client_correlation_id(admission):
 
 @pytest.mark.parametrize("deferred_tts", [False, True])
 def test_reroll_display_events_keep_frontend_button_available(admission, deferred_tts):
-    from tests.test_chat_dom_runtime import run_dom_case
+    from tests.chat_dom import run_dom_case
 
     bridge, _, _ = completed_pair(admission)
     if deferred_tts:

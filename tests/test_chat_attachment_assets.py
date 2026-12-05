@@ -1,7 +1,7 @@
 from pathlib import Path
 import re
 
-from tests.test_chat_dom_runtime import run_dom_case
+from tests.chat_dom import run_dom_case
 
 
 ROOT = Path(__file__).resolve().parents[1]
