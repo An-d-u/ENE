@@ -9,13 +9,11 @@ python -m pip check
 $env:QT_QPA_PLATFORM = 'offscreen'
 python -m coverage run --source=src -m pytest -q
 if ($LASTEXITCODE -ne 0) { throw "테스트 실패: $LASTEXITCODE" }
-python -m coverage report --show-missing --skip-empty --precision=2
-if ($LASTEXITCODE -ne 0) { throw "전체 커버리지 보고 실패" }
-python -m coverage report --rcfile=.github/coverage-legacy.ini --format=total --precision=2 --fail-under=80
-if ($LASTEXITCODE -ne 0) { throw "커버리지 기준 미달: $LASTEXITCODE" }
+python -m coverage report --show-missing --skip-empty --precision=2 --fail-under=80
+if ($LASTEXITCODE -ne 0) { throw "전체 커버리지 기준 미달 또는 보고 실패" }
 ```
 
-Windows와 Linux 모두 한 번의 테스트 실행으로 전체 `src`를 측정한다. 첫 보고서는 오디오, 전역 단축키, 브리지 등 이전에 빠진 24파일의 미실행 문장도 보여 준다. 두 번째 보고서는 같은 측정값에 `.github/coverage-legacy.ini`를 적용해 기존 범위의 80% 기준을 검사한다. 두 운영체제의 전체 커버리지가 80% 이상인지 확인한 뒤에는 전체 범위로 기준을 옮긴다.
+Windows와 Linux 모두 한 번의 테스트 실행으로 전체 `src`를 측정한다. 오디오, 전역 단축키, 브리지와 공급자 코드를 포함해 파일별 실행률과 미실행 문장을 출력하고, 전체가 80% 미만이면 CI가 실패한다.
 
 웹 UI 동작 테스트를 로컬에서 실행하려면 `node` 명령이 PATH에 있어야 한다.
 Ubuntu에서 Qt 위젯과 멀티미디어 모듈을 불러오려면 `sudo apt-get install -y libegl1 libpulse0 libva-drm2`를 실행한다.
@@ -131,8 +129,7 @@ python -m pytest tests/test_settings.py tests/test_ui_i18n_smoke.py tests/test_b
   1. 의존성 설치
   2. `ruff` 검사
   3. `pytest + coverage` 실행 (테스트 실패 시 다음 단계로 진행하지 않음)
-  4. 전체 `src`의 파일별 커버리지와 미실행 문장 출력
-  5. 기존 선별 범위의 커버리지가 80% 미만이면 실패
+  4. 별도 단계에서 전체 `src`의 파일별 커버리지와 미실행 문장을 출력하고 80% 기준을 판정
 
 TLS 종료 회귀 검사는 지원 하한인 Python 3.11과 로컬 Python 3.12에서 확인한다. 3.11은 서버를 닫기 전에 종료 대기를 등록해야 진행 중인 TLS 협상까지 기다린다. Windows ACL 검사는 PowerShell 7에서 상속된 `PSModulePath`만 자식 프로세스 환경에서 제외하며, 현재 사용자/SYSTEM만 허용하고 상속을 차단하는 기존 권한 기준은 유지한다.
 

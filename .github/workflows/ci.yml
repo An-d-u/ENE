@@ -42,8 +42,5 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -m coverage run --source=src -m pytest -q
 
-      - name: Report full source coverage
-        run: python -m coverage report --show-missing --skip-empty --precision=2
-
-      - name: Check previous coverage threshold
-        run: python -m coverage report --rcfile=.github/coverage-legacy.ini --format=total --precision=2 --fail-under=80
+      - name: Check full source coverage
+        run: python -m coverage report --show-missing --skip-empty --precision=2 --fail-under=80
