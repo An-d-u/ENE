@@ -6,13 +6,18 @@
 python -m pip install --upgrade pip
 pip install -r requirements-dev.txt
 python -m pip check
-python -m coverage run --source=src --omit="src/core/app.py,src/core/audio_player.py,src/core/global_ptt.py,src/core/overlay_window.py,src/core/bridge_workers.py,src/core/bridge_mixins/attachments.py,src/core/bridge_mixins/away.py,src/core/bridge_mixins/memory_summary.py,src/core/bridge_mixins/mood.py,src/core/bridge_mixins/obsidian.py,src/ui/drag_bar.py,src/ui/settings_dialog_hotkeys.py,src/ui/settings_dialog_profile.py,src/ui/settings_dialog_prompt.py,src/ui/settings_dialog_theme.py,src/ui/settings_dialog_tts.py,src/ui/settings_dialog_widgets.py,src/ai/http_llm_clients.py,src/ai/http_llm_common.py,src/ai/http_llm_openai.py,src/ai/http_llm_custom_providers.py,src/ai/http_llm_anthropic.py,src/ai/http_llm_ollama.py,src/ai/llm_client.py" -m pytest -q
+$env:QT_QPA_PLATFORM = 'offscreen'
+python -m coverage run --source=src -m pytest -q
 if ($LASTEXITCODE -ne 0) { throw "테스트 실패: $LASTEXITCODE" }
-python -m coverage report --show-missing --skip-empty --fail-under=80
+python -m coverage report --show-missing --skip-empty --precision=2
+if ($LASTEXITCODE -ne 0) { throw "전체 커버리지 보고 실패" }
+python -m coverage report --rcfile=.github/coverage-legacy.ini --format=total --precision=2 --fail-under=80
 if ($LASTEXITCODE -ne 0) { throw "커버리지 기준 미달: $LASTEXITCODE" }
 ```
 
-이 커버리지 게이트는 GUI, 오디오 장치, 외부 HTTP 런타임처럼 CI에서 안정적으로 재현하기 어려운 표면을 제외한 선별 대상 기준이다.
+Windows와 Linux 모두 한 번의 테스트 실행으로 전체 `src`를 측정한다. 첫 보고서는 오디오, 전역 단축키, 브리지 등 이전에 빠진 24파일의 미실행 문장도 보여 준다. 두 번째 보고서는 같은 측정값에 `.github/coverage-legacy.ini`를 적용해 기존 범위의 80% 기준을 검사한다. 두 운영체제의 전체 커버리지가 80% 이상인지 확인한 뒤에는 전체 범위로 기준을 옮긴다.
+
+웹 UI 동작 테스트를 로컬에서 실행하려면 `node` 명령이 PATH에 있어야 한다.
 
 ## 의존성 환경 검증
 
@@ -89,7 +94,11 @@ python -m ruff check . --select E9,F63,F7,F82
 - `tests/test_bridge_tts_streaming.py`
   - 스트리밍 TTS에서 메시지 표시, 오디오 시작, 립싱크 시작 시점 동기화와 `mouth_pose` 생성 검증
 - `tests/test_chat_ui_assets.py`
-  - web 자산의 `mouth_pose` 훅과 다중 입 파라미터 적용 경로 존재 검증
+  - 제스처와 쓰다듬기의 우선순위, 발화 중 입 모양과 발화 종료 후 모델 출력 검증
+- `tests/test_chat_attachment_assets.py`
+  - 첨부 선택 후 미리보기, 전송과 재시도 동작 검증
+- `tests/test_audio_player.py`와 `tests/test_global_ptt_shutdown.py`
+  - 가상 장치로 오디오 재생·스트리밍·정지 및 전역 음성 단축키 설정 변경 검증
 - `tests/test_settings.py`
   - 설정 로드/저장/복구 로직 검증
 
@@ -121,7 +130,8 @@ python -m pytest tests/test_settings.py tests/test_ui_i18n_smoke.py tests/test_b
   1. 의존성 설치
   2. `ruff` 검사
   3. `pytest + coverage` 실행 (테스트 실패 시 다음 단계로 진행하지 않음)
-  4. 별도 단계에서 커버리지 판정 (`선별 대상 최소 80% 미만이면 실패`)
+  4. 전체 `src`의 파일별 커버리지와 미실행 문장 출력
+  5. 기존 선별 범위의 커버리지가 80% 미만이면 실패
 
 TLS 종료 회귀 검사는 지원 하한인 Python 3.11과 로컬 Python 3.12에서 확인한다. 3.11은 서버를 닫기 전에 종료 대기를 등록해야 진행 중인 TLS 협상까지 기다린다. Windows ACL 검사는 PowerShell 7에서 상속된 `PSModulePath`만 자식 프로세스 환경에서 제외하며, 현재 사용자/SYSTEM만 허용하고 상속을 차단하는 기존 권한 기준은 유지한다.
 

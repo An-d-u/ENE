@@ -23,78 +23,6 @@ def test_web_library_setup_script_resolves_project_root():
     assert setup_web_libs.get_project_root() == root
 
 
-def test_ci_coverage_threshold_is_80_percent():
-    root = Path(__file__).resolve().parents[1]
-    ci_config = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8-sig")
-
-    assert "--fail-under=80" in ci_config
-    assert "--cov-fail-under=4" not in ci_config
-
-
-def test_ci_coverage_command_omits_ci_unstable_runtime_surfaces():
-    root = Path(__file__).resolve().parents[1]
-    ci_config = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8-sig")
-
-    expected_omits = [
-        "src/core/app.py",
-        "src/core/audio_player.py",
-        "src/core/global_ptt.py",
-        "src/core/overlay_window.py",
-        "src/core/bridge_workers.py",
-        "src/core/bridge_mixins/attachments.py",
-        "src/core/bridge_mixins/away.py",
-        "src/core/bridge_mixins/memory_summary.py",
-        "src/core/bridge_mixins/mood.py",
-        "src/core/bridge_mixins/obsidian.py",
-        "src/ui/drag_bar.py",
-        "src/ui/settings_dialog_hotkeys.py",
-        "src/ui/settings_dialog_profile.py",
-        "src/ui/settings_dialog_prompt.py",
-        "src/ui/settings_dialog_theme.py",
-        "src/ui/settings_dialog_tts.py",
-        "src/ui/settings_dialog_widgets.py",
-        "src/ai/http_llm_clients.py",
-        "src/ai/http_llm_common.py",
-        "src/ai/http_llm_openai.py",
-        "src/ai/http_llm_custom_providers.py",
-        "src/ai/http_llm_anthropic.py",
-        "src/ai/http_llm_ollama.py",
-        "src/ai/llm_client.py",
-    ]
-
-    for omitted_path in expected_omits:
-        assert omitted_path in ci_config
-
-    assert "coverage run --source=src --omit=" in ci_config
-    assert "coverage report --show-missing --skip-empty --fail-under=80" in ci_config
-
-
-def test_ci_coverage_steps_keep_linux_and_windows_commands_in_sync():
-    root = Path(__file__).resolve().parents[1]
-    ci_config = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8-sig")
-    linux_step = _extract_ci_step(ci_config, "Run tests with coverage (Linux)")
-    windows_step = _extract_ci_step(ci_config, "Run tests with coverage (Windows)")
-    coverage_step = _extract_ci_step(ci_config, "Check coverage threshold")
-
-    expected_fragments = [
-        "coverage run --source=src --omit=",
-        "src/core/app.py",
-        "src/ai/http_llm_clients.py",
-        "src/ai/http_llm_openai.py",
-        "src/ai/http_llm_ollama.py",
-    ]
-
-    for fragment in expected_fragments:
-        assert fragment in linux_step
-        assert fragment in windows_step
-
-    report = "coverage report --show-missing --skip-empty --fail-under=80"
-    assert report in coverage_step
-    assert report not in linux_step and report not in windows_step
-    commands = lambda step: [line.strip() for line in step.splitlines() if line.strip().startswith("python ")]
-    assert commands(linux_step) == commands(windows_step)
-
-
 def test_http_llm_clients_is_compatibility_facade():
     root = Path(__file__).resolve().parents[1]
     facade = root / "src" / "ai" / "http_llm_clients.py"
@@ -193,12 +121,3 @@ def test_main_configures_webengine_safe_rendering_before_qt_import():
         "--disable-accelerated-2d-canvas",
     ]:
         assert flag in main_text
-
-
-def _extract_ci_step(ci_config: str, step_name: str) -> str:
-    start_marker = f"      - name: {step_name}"
-    start = ci_config.index(start_marker)
-    next_step = ci_config.find("\n      - name:", start + len(start_marker))
-    if next_step == -1:
-        return ci_config[start:]
-    return ci_config[start:next_step]

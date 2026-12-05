@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const {File} = require('node:buffer');
 
 class Element {
     constructor(tagName = 'div') {
@@ -36,8 +37,10 @@ class Element {
         this.parentElement = null;
     }
     contains(child) { return child === this || this.children.some(node => node.contains(child)); }
-    set innerHTML(value) { this.children.slice().forEach(child => child.remove()); this._html = value; }
+    set innerHTML(value) { this.children.slice().forEach(child => child.remove()); this._text = ''; this._html = value; }
     get innerHTML() { return this._html || ''; }
+    set textContent(value) { this.innerHTML = ''; this._text = String(value); }
+    get textContent() { return (this._text || '') + this.children.map(child => child.textContent).join(''); }
     setAttribute(name, value) {
         this.attributes[name] = String(value);
         if (name === 'id') this.id = String(value);
@@ -46,8 +49,18 @@ class Element {
             this.dataset[name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = String(value);
         }
     }
-    addEventListener(name, callback) { this.listeners[name] = callback; }
-    click() { if (!this.disabled) this.listeners.click?.(); }
+    addEventListener(name, callback) {
+        const previous = this.listeners[name];
+        this.listeners[name] = previous ? event => { previous(event); callback(event); } : callback;
+    }
+    dispatchEvent(event) {
+        event.target = this;
+        this.listeners[event.type]?.(event);
+        this[`on${event.type}`]?.(event);
+    }
+    click() {
+        if (!this.disabled) this.dispatchEvent({type: 'click', preventDefault() {}, stopPropagation() {}});
+    }
     showModal() { this.open = true; }
     close() { this.open = false; this.listeners.close?.(); }
     focus() { context.document.activeElement = this; }
@@ -94,28 +107,43 @@ const bridge = {
     configure_screen_share(question, observe) { this.screenCalls.push([question, observe]); },
     stop_screen_share() { this.screenCalls.push('stop'); },
     chat_display_event: signal(), chat_admission_result: signal(),
-    message_received: signal(), expression_changed: signal(), request_pending_changed: signal(),
+    message_received: signal(), expression_changed: signal(), request_pending_changed: signal(), attachment_preview_ready: signal(),
     get_companion_chat_state(callback) { callback(JSON.stringify({server_epoch: 'epoch', conversation_id: 'conversation', conversation_revision: 0, event_seq: 0, messages: [], processing: {phase: 'idle'}})); },
     submit_pc_chat(raw, callback) { calls.push({payload: JSON.parse(raw), callback}); },
     reroll_companion_message(raw, callback) { calls.push({payload: JSON.parse(raw), callback}); },
     reroll_last_response() {}, edit_last_user_message() {},
 };
+if (process.argv.includes('--legacy-bridge')) delete bridge.submit_pc_chat;
 let nextId = 1;
+const timers = new Set();
+function browserTimeout(callback, delay) {
+    const timer = setTimeout(callback, delay);
+    timers.add(timer);
+    return timer;
+}
 const context = {
-    console: {...console, log() {}}, document: {body, getElementById: id => elements[id] || null, querySelector: selector => body.querySelector(selector), createElement: tag => new Element(tag)},
-    window: {pyBridge: bridge, crypto: {randomUUID: () => `request-${nextId++}`}, setTimeout, clearTimeout},
+    console: {...console, log() {}}, document: {body, getElementById: id => elements[id] || null, querySelector: selector => body.querySelector(selector), createElement: tag => new Element(tag), addEventListener: body.addEventListener.bind(body)},
+    window: {pyBridge: bridge, crypto: {randomUUID: () => `request-${nextId++}`}, setTimeout: browserTimeout, clearTimeout},
+    File, FileReader: class {
+        async readAsDataURL(file) {
+            this.result = `data:${file.type};base64,${Buffer.from(await file.arrayBuffer()).toString('base64')}`;
+            this.onload({target: this});
+        }
+    },
     QWebChannel: function (_transport, callback) { callback({objects: {bridge}}); },
     qt: {webChannelTransport: {}}, requestMoodSnapshot() {},
     DEFAULT_UI_STRINGS: {loading: '합성 대기 표시'},
     cancelPendingPatEmotionRestore() {}, changeExpression() {}, autoResizeTextarea() {}, updateAttachmentPreview() {},
     dispatchBridgeCall(task, failure) { try { task(); } catch (error) { if (failure) failure(error); else throw error; } },
-    createAttachmentId: () => `attachment-${nextId++}`, setTimeout, clearTimeout, result: null, calls, bridge,
+    setTimeout: browserTimeout, clearTimeout, result: null, calls, bridge,
 };
 vm.createContext(context);
 if (html.includes('src="runtime_screen_share.js"')) {
     vm.runInContext(fs.readFileSync(path.join(web, 'runtime_screen_share.js'), 'utf8'), context, {filename: 'runtime_screen_share.js'});
 }
-for (const name of ['runtime_chat_state.js', 'runtime_message_helpers.js', 'runtime_chat_panel_controls.js', 'runtime_message_rendering.js', 'runtime_companion_chat.js']) {
+const scripts = ['runtime_chat_state.js', 'runtime_attachments.js', 'runtime_chat_panel_controls.js', 'runtime_message_helpers.js', 'runtime_message_rendering.js', 'runtime_companion_chat.js'];
+if (process.argv.includes('--chat-input')) scripts.push('runtime_chat_flow.js');
+for (const name of scripts) {
     vm.runInContext(fs.readFileSync(path.join(web, name), 'utf8'), context, {filename: name});
 }
 vm.runInContext(`
@@ -127,4 +155,4 @@ vm.runInContext(fs.readFileSync(path.join(web, 'runtime_bridge.js'), 'utf8'), co
 const source = fs.readFileSync(0, 'utf8');
 vm.runInContext(`(async () => { ${source} })()`, context).then(() => {
     process.stdout.write(JSON.stringify(context.result));
-}).catch(error => { console.error(error); process.exitCode = 1; });
+}).catch(error => { console.error(error); process.exitCode = 1; }).finally(() => timers.forEach(clearTimeout));

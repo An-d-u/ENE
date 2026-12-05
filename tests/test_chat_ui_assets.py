@@ -3,6 +3,8 @@ import json
 import re
 import subprocess
 
+from tests.test_companion_character_runtime import run_character
+
 
 def test_profile_review_uses_proposal_ids_and_separate_subject_consent():
     result = _run_message_helpers_runtime_case("""
@@ -1181,242 +1183,85 @@ result = {
     assert result["selectedSpeech"] not in result["flags"]
 
 
-def test_tracking_runtime_exposes_expressive_style_motion_layer():
-    script = _runtime_motion_state_text()
-    tracking_script = (WEB_DIR / "runtime_auto_blink_tracking.js").read_text(encoding="utf-8-sig")
-    head_pat_script = (WEB_DIR / "runtime_head_pat.js").read_text(encoding="utf-8-sig")
-    live2d_script = (WEB_DIR / "runtime_live2d_model.js").read_text(encoding="utf-8-sig")
-    lipsync_script = (WEB_DIR / "runtime_lipsync.js").read_text(encoding="utf-8-sig")
+def test_expressive_motion_moves_idle_and_speaking_model_and_yields_to_head_pat():
+    run_character(r"""
+context.Math = Object.create(Math);
+context.Math.random = () => 0.5;
+const character = context.createCharacter({...host, kind: 'pc'}, canvas);
+await character.applySnapshot({...snapshot, settings: {
+    ...snapshot.settings, enable_idle_motion: false, enable_expressive_motion: false,
+    enable_auto_eye_blink: false,
+}});
+async function poseAfter(count, speaking = false) {
+    for (let i = 0; i < count; i++) {
+        if (speaking) context.applyMouthPose({source: 'rms', open: 1});
+        await tick();
+    }
+    return {bodyY: values.get('ParamBodyAngleY'), breath: values.get('ParamBreath'),
+        y: context.live2dModel.y};
+}
+const rest = await poseAfter(1);
+context.setExpressiveMotionConfig(true, 1, 1, 2);
+const idle = await poseAfter(12);
+const speaking = await poseAfter(14, true);
+assert.notEqual(idle.bodyY, rest.bodyY);
+assert.notEqual(idle.y, rest.y);
+assert.ok(speaking.bodyY > idle.bodyY + 0.5);
+assert.ok(speaking.breath > idle.breath + 0.4);
 
-    assert "const EXPRESSIVE_MOTION_POSES = [" in script
-    assert "function buildExpressiveStyleMotionOffsets" in script
-    assert "rootXPercent" in script
-    assert "rootYPercent" in script
-    assert "rootScale" in script
-    assert "eyeOpen" in script
-    assert "eyeSmile" in script
-    assert "eyeOpen: 0,\n        eyeSmile: 0,\n        rootXPercent: 0," in script
-    for pose_name in ["lean-in", "settle-back", "drift-left-counter", "look-up-curious", "look-down-soft", "shy-side-hold"]:
-        assert f'name: "{pose_name}"' in script
-    assert 'name: "soft-left"' not in script
-    assert 'name: "soft-right"' not in script
-    assert "const EXPRESSIVE_CHANNEL_RESPONSE_HZ = {" in script
-    assert "const EXPRESSIVE_TORSO_MOTION_RESPONSE_HZ = { idle: 2.1, speech: 4.4 };" in script
-    assert "let expressiveTorsoMotionLaggedOffsets = createEmptySyntheticGestureOffsets();" in script
-    assert "function buildExpressiveTorsoMotionOffsets(motionModeBlend, speechBob, dtSeconds)" in script
-    assert "const torsoOffsets = buildExpressiveTorsoMotionOffsets(motionModeBlend, speechBob, dtSeconds);" in script
-    assert "const torsoTargetOffsets = {" in script
-    assert "bodyY: (softBounce * 0.72) + (speechPulse * 1.05)" in script
-    assert "bodyZ: (softSway * 0.64) + (speechPulse * 0.42)" in script
-    assert "breath: (softBounce * 0.24) + (speechPulse * 0.52)" in script
-    assert "const poseOffsets = attenuateExpressiveSpeechLateralPoseOffsets(expressiveMotionCurrentPose, motionModeBlend);" in script
-    assert "const combinedMotionOffsets = composeExpressiveMotionLayers(" in script
-    assert "let expressiveMotionLaggedOffsets = createEmptySyntheticGestureOffsets();" in script
-    assert "const EXPRESSIVE_MICRO_GAZE_SCHEDULE = {" in script
-    assert "idle: { minMs: 2200, maxMs: 4200, chance: 0.70 }" in script
-    assert "speech: { minMs: 700, maxMs: 1500, chance: 0.88 }" in script
-    assert "let expressiveMicroGazeState = createExpressiveMicroGazeState();" in script
-    assert "function createExpressiveMicroGazeState()" in script
-    assert "function scheduleNextExpressiveMicroGazeEvent(nowMs, speechActive)" in script
-    assert "function startExpressiveMicroGazeEvent(nowMs, speechActive)" in script
-    assert "function buildExpressiveMicroGazeOffsets(nowMs, speechActive)" in script
-    assert "const microGazeOffsets = buildExpressiveMicroGazeOffsets(nowMs, speechActive);" in script
-    assert "const combinedMotionOffsets = composeExpressiveMotionLayers(" in script
-    assert "eyeX: direction * randomBetween(0.032, speechActive ? 0.070 : 0.052)" in script
-    assert "eyeY: randomBetween(-0.024, 0.036)" in script
-    assert "eyeOpen: -randomBetween(0.006, 0.026)" in script
-    assert "{ t: 0.62, value: { eyeX: target.eyeX * 0.92, eyeY: target.eyeY * 0.82, eyeOpen: target.eyeOpen * 0.62, eyeSmile: target.eyeSmile * 0.70 } }" in script
-    assert "eyeX: -0.09" not in script
-    assert "eyeX: 0.09" not in script
-    assert "function applyExpressiveChannelLag(targetOffsets, dtSeconds)" in script
-    assert "root: ['rootXPercent', 'rootYPercent', 'rootScale']" in script
-    assert "expression: ['eyeOpen', 'eyeSmile']" in script
-    assert "const laggedMotionOffsets = applyExpressiveChannelLag(rawMotionOffsets, dtSeconds);" in script
-    assert "const EXPRESSIVE_ACCENT_MOTIONS = [" in script
-    assert "const EXPRESSIVE_STAGED_ACCENT_EYE_LEAD_T = 0.14;" in script
-    assert "function createExpressiveStagedAccentFrames" in script
-    assert "function applyExpressiveExpressionOverlay(coreModel, offsets = null)" in script
-    assert 'interpolation: "cubic"' in script
-    assert "function interpolateExpressiveAccentOffsetsCubic(frames, previousIndex, nextIndex, t)" in script
-    assert "rootXPercent: -0.72" in script
-    assert "bodyX: -7.2" in script
-    assert "rootScale: 0.016" in script
-    assert "bodyY: 3.7" in script
-    assert "rootXPercent: -5.4" not in script
-    assert "rootScale: 0.095" not in script
-    assert "eyeX: -0.16, eyeY: 0.19" not in script
-    assert "eyeY: -0.17" not in script
-    assert "eyeX: 0.16" not in script
-    assert "eyeX: -0.07, eyeY: 0.10" not in script
-    assert "eyeX: 0.08" not in script
-    assert "eyeY: 0.13" not in script
-    assert "eyeY: -0.08" not in script
-    assert "speech: { minMs: 1200, maxMs: 3000, chance: 0.96 }" in script
-    assert "idle: { x: 0.8, y: 0.55, scale: 0.008 }" in script
-    assert "speech: { x: 1.0, y: 0.75, scale: 0.010 }" in script
-    assert "const gain = speechActive ? 0.18 : 0.14;" in script
-    for accent_name in ["big-sway", "lean-peek", "curious-look", "question-tilt", "soft-bounce", "talk-bounce-lift", "talk-bounce-double", "talk-bounce-triple", "talk-hop-recoil", "idle-breath-lift", "idle-soft-attention", "side-hold", "glance-left-return", "glance-right-return", "settle-shift", "rhythm-sway", "bounce-groove-small", "bounce-groove-large"]:
-        assert f'name: "{accent_name}"' in script
-    assert "{ t: 0.40, value: { eyeX: -0.014, eyeY: 0.012, angleZ: -10.4, angleX: -0.8, bodyX: -7.2, bodyY: 1.5, bodyZ: -5.4, breath: 0.72, eyeOpen: -0.08, eyeSmile: 0.10, rootXPercent: -0.72, rootYPercent: -0.16, rootScale: 0.004 } }" in script
-    assert "{ t: 0.84, value: { eyeX: 0.014, eyeY: 0.012, angleZ: 11.2, angleX: 0.9, bodyX: 8.0, bodyY: 1.6, bodyZ: 6.0, breath: 0.74, eyeOpen: -0.08, eyeSmile: 0.10, rootXPercent: 0.84, rootYPercent: -0.16, rootScale: 0.004 } }" in script
-    assert "{ t: EXPRESSIVE_STAGED_ACCENT_EYE_LEAD_T, value: { eyeX: -0.02, eyeY: 0.04 } }" in script
-    assert "name: \"glance-left-return\"" in script
-    assert "name: \"glance-right-return\"" in script
-    assert "durationMs: 2450" in script
-    assert "speechWeight: 0.12" in script
-    assert "eyeX: -0.14" not in script
-    assert "eyeX: 0.14" not in script
-    assert "durationMs: 1850" not in script
-    assert "{ t: 0.26, value: { eyeX: -0.06, eyeY: 0.02 } }" in script
-    assert "{ t: 0.52, value: { eyeX: -0.05, eyeY: 0.01, angleZ: 0.2 } }" in script
-    assert "{ t: 0.84, value: { eyeX: 0, eyeY: 0, angleZ: 0 } }" in script
-    assert "{ t: 0.26, value: { eyeX: 0.06, eyeY: 0.02 } }" in script
-    assert "durationMs: 3800" in script
-    assert "{ t: 0.20, value: { bodyX: -1.8, bodyY: 1.1, bodyZ: -2.8, breath: 0.34, rootXPercent: -0.4, rootYPercent: -0.2 } }" in script
-    assert "{ t: 0.28, value: { angleX: 1.4, angleY: -1.0, angleZ: -5.2, eyeX: 0, eyeY: 0, eyeOpen: -0.08, eyeSmile: 0.08 } }" in script
-    assert "{ t: 0.58, value: { angleX: -1.2, angleY: -0.8, angleZ: 5.0, eyeX: 0, eyeY: 0, eyeOpen: -0.10, eyeSmile: 0.10 } }" in script
-    assert "durationMs: 2850" in script
-    assert "name: \"bounce-groove-small\"" in script
-    assert "name: \"bounce-groove-large\"" in script
-    assert "durationMs: 3250" in script
-    assert "speechWeight: 4.60" in script
-    assert "{ t: 0.18, value: { bodyY: 7.2, bodyZ: 1.2, breath: 1.12, rootYPercent: -0.55, rootScale: 0.007 } }" in script
-    assert "{ t: 0.28, value: { angleY: 6.8, angleZ: -1.1, eyeX: 0, eyeY: 0.01, eyeOpen: -0.15, eyeSmile: 0.14 } }" in script
-    assert "{ t: 0.44, value: { bodyY: -1.8, bodyZ: -1.0, breath: 0.26, rootYPercent: 0.2, rootScale: -0.002 } }" in script
-    assert "speechWeight: 0.45" in script
-    assert "speechWeight: 2.40" in script
-    assert "speechWeight: 4.20" in script
-    assert "speechWeight: 4.80" in script
-    assert "speechWeight: 0.45" in script
-    assert "speechWeight: 0.18" in script
-    assert "idleWeight: 1.25" in script
-    assert "name: \"talk-bounce-lift\"" in script
-    assert "name: \"talk-bounce-double\"" in script
-    assert "name: \"talk-bounce-triple\"" in script
-    assert "name: \"talk-hop-recoil\"" in script
-    assert "name: \"idle-breath-lift\"" in script
-    assert "{ t: 0.18, value: { eyeX: 0, eyeY: 0.02, angleY: 5.8, angleZ: 0.2, bodyY: 5.6, bodyZ: 0.8, breath: 0.88, rootYPercent: -0.45, rootScale: 0.005 } }" in script
-    assert "{ t: 0.58, value: { eyeX: 0, eyeY: 0.02, angleY: 5.2, angleZ: -0.2, bodyY: 5.0, bodyZ: 0.6, breath: 0.78, rootYPercent: -0.40, rootScale: 0.004 } }" in script
-    assert "speechWeight: 4.10" in script
-    assert "{ t: 0.16, value: { eyeX: 0, eyeY: 0.02, angleY: 4.8, angleZ: 0.1, bodyY: 4.8, bodyZ: 0.6, breath: 0.72, rootYPercent: -0.34, rootScale: 0.004 } }" in script
-    assert "{ t: 0.46, value: { eyeX: 0, eyeY: 0.02, angleY: 5.2, angleZ: -0.1, bodyY: 5.2, bodyZ: 0.6, breath: 0.78, rootYPercent: -0.38, rootScale: 0.004 } }" in script
-    assert "{ t: 0.74, value: { eyeX: 0, eyeY: 0.01, angleY: 4.4, angleZ: 0, bodyY: 4.4, bodyZ: 0.4, breath: 0.64, rootYPercent: -0.30, rootScale: 0.003 } }" in script
-    assert "{ t: 0.16, value: { eyeX: 0, eyeY: 0.03, angleY: 8.4, angleZ: 0.6, bodyY: 8.4, bodyZ: 1.4, breath: 1.18, eyeOpen: -0.10, rootYPercent: -0.62, rootScale: 0.008 } }" in script
-    assert "{ t: 0.42, value: { eyeX: 0, eyeY: -0.01, angleY: -3.4, angleZ: -0.2, bodyY: -2.8, bodyZ: -0.9, breath: 0.18, rootYPercent: 0.22, rootScale: -0.003 } }" in script
-    assert "{ t: 0.32, value: { eyeX: 0, eyeY: 0.01, angleY: 2.4, angleZ: 0.3, bodyY: 3.8, bodyZ: 0.6, breath: 0.74, rootYPercent: -0.32, rootScale: 0.004 } }" in script
-    assert "{ t: 0.68, value: { eyeX: 0, eyeY: 0, angleY: 1.8, angleZ: -0.2, bodyY: 2.8, bodyZ: 0.4, breath: 0.58, rootYPercent: -0.24, rootScale: 0.003 } }" in script
-    assert "name: \"talk-tilt-left-hold\"" not in script
-    assert "name: \"talk-tilt-right-hold\"" not in script
-    assert "name: \"idle-soft-attention\"" in script
-    assert "{ t: 0.20, value: { eyeX: 0, eyeY: 0.02, angleY: 6.2, angleZ: 0.4, bodyY: 6.8, bodyZ: 1.0, breath: 1.05, rootYPercent: -0.55, rootScale: 0.006 } }" in script
-    assert "angleZ: -7.8" not in script
-    assert "angleZ: 7.8" not in script
-    assert "const idleWaveScale = 0.78 - (motionModeBlend * 0.28);" in script
-    assert "const speechWaveScale = 1 + (motionModeBlend * 1.05);" in script
-    assert "bodyY: speechBob * 1.55" in script
-    assert "angleZ: Math.sin(expressiveMotionPhase * 1.6 + 0.3) * speechBob * 0.04" in script
-    assert "breath: speechBob * 0.75" in script
-    assert "eyeOpen: -speechBob * 0.035" in script
-    assert "rootYPercent: -speechBob * 0.08" in script
-    assert "rootScale: speechBob * 0.0012" in script
-    assert "Math.sin(expressiveMotionPhase * 1.18 + 1.4) * 0.18 * motionModeBlend" in script
-    assert "Math.sin(expressiveMotionPhase * 1.05 + 0.4) * 0.18 * motionModeBlend" in script
-    assert "{ t: 0.16, value: { bodyY: 3.9, bodyZ: 1.2, breath: 0.70, rootYPercent: -0.5, rootScale: 0.006 } }" in script
-    assert "{ t: 0.24, value: { angleY: 4.8, angleZ: -2.6, eyeX: 0, eyeY: 0.01, eyeOpen: -0.12, eyeSmile: 0.12 } }" in script
-    assert "{ t: 0.34, value: { bodyY: -1.4, bodyZ: -0.8, breath: 0.24, rootYPercent: 0.2, rootScale: -0.002 } }" in script
-    assert "let expressiveAccentMotionState = createExpressiveAccentMotionState();" in script
-    assert "function createExpressiveAccentMotionState()" in script
-    assert "function scheduleNextExpressiveAccentMotion(nowMs, speechActive)" in script
-    assert "function canPlayExpressiveAccentMotion()" in script
-    assert "function buildExpressiveAccentMotionOffsets(nowMs, speechActive)" in script
-    assert "if (!canPlayExpressiveAccentMotion())" in script
-    assert "typeof window.isSyntheticGestureActive === 'function' && window.isSyntheticGestureActive()" in script
-    assert "const accentOffsets = buildExpressiveAccentMotionOffsets(nowMs, speechActive);" in script
-    assert "const combinedMotionOffsets = composeExpressiveMotionLayers(" in script
-    assert "const splitMotionOffsets = splitExpressiveMotionOffsets(combinedMotionOffsets);" in script
-    assert "const placementOffsets = reduceExpressiveRootMotionOffsets(splitMotionOffsets.placementOffsets, speechActive);" in script
-    assert "const rawMotionOffsets = addMotionOffsets(splitMotionOffsets.bodyOffsets, placementOffsets);" in script
-    assert "applyExpressiveExpressionOverlay(coreModel, trackingOffsets);" in tracking_script
-    assert "coreModel.multiplyParameterValueById('ParamEyeLOpen', openMultiplier, 1);" in script
-    assert "coreModel.addParameterValueById('ParamEyeLSquint', eyeSmile, 1);" in script
-    assert "window.setExpressiveMotionConfig = function" in script
-    assert "window.updateExpressiveSpeechMotionEnergy = function" in script
-    assert "const EXPRESSIVE_SPEECH_MOTION_RESPONSE_HZ" in script
-    assert "const EXPRESSIVE_SPEECH_ACTIVITY_RESPONSE_HZ" in script
-    assert "const EXPRESSIVE_SPEECH_POSE_NAMES = new Set(['center', 'lean-in', 'look-up-curious', 'return-breath']);" in script
-    assert "const EXPRESSIVE_IDLE_POSE_NAMES = new Set" in script
-    assert "function attenuateExpressiveSpeechLateralPoseOffsets(offsets = {}, speechBlend = 0)" in script
-    assert "const lateralScale = 1 - (speechAmount * 0.55);" in script
-    assert "attenuated.angleZ *= lateralScale;" in script
-    assert "attenuated.bodyX *= lateralScale;" in script
-    assert "attenuated.bodyZ *= lateralScale;" in script
-    assert "attenuated.rootXPercent *= rootLateralScale;" in script
-    assert "let expressiveSpeechActivityBlend = 0;" in script
-    assert "function pickWeightedExpressiveMotionPose(speechActive = false)" in script
-    assert "const preferredNames = speechActive ? EXPRESSIVE_SPEECH_POSE_NAMES : EXPRESSIVE_IDLE_POSE_NAMES;" in script
-    assert "startNextExpressiveMotionPose(nowMs, speechPoseMode);" in script
-    assert "expressiveSpeechActivityBlend += (speechActivityTarget - expressiveSpeechActivityBlend) * speechActivityDamping;" in script
-    assert "const idleWaveScale = 0.78 - (motionModeBlend * 0.28);" in script
-    assert "const speechWaveScale = 1 + (motionModeBlend * 1.05);" in script
-    assert "Math.sin(expressiveMotionPhase * 0.31 + 1.2) * 0.22" in script
-    assert "Math.sin(expressiveMotionPhase * 0.57 + 2.2) * 0.16" in script
-    assert "Math.sin(expressiveMotionPhase * 0.44 + 0.6) * 0.0015" in script
-    assert "bodyY: Math.sin(expressiveMotionPhase * 1.22 + 0.2) * 0.88" in script
-    assert "bodyX: Math.sin(expressiveMotionPhase * 0.41 + 0.8) * 1.45" in script
-    assert "let expressiveSpeechMotionEnergyFiltered = 0;" in script
-    assert "expressiveSpeechMotionEnergyFiltered += (expressiveSpeechEnergySmoothed - expressiveSpeechMotionEnergyFiltered) * speechMotionDamping;" in script
-    assert "function addMotionOffsets" in script
-    assert "buildExpressiveStyleMotionOffsets(nowMs, dtMs)" in tracking_script
-    assert "addMotionOffsets(idleOffsets, expressiveOffsets, emotionOffsets)" in tracking_script
-    assert "const playIdle = idleMotionEnabled && !isSpeakingNow(nowMs);" in tracking_script
-    assert "idleWeight(!playIdle, dtMs)" in tracking_script
-    assert "const expressiveOffsets = typeof buildExpressiveStyleMotionOffsets === 'function'" in tracking_script
-    assert "const expressiveOffsets = !hasHeadPatEffect && typeof buildExpressiveStyleMotionOffsets === 'function'" not in tracking_script
-    assert "const motionFadeScale = hasHeadPatEffect ? Math.max(0.65, 1 - (patMotionBlend * 0.35)) : 1;" in tracking_script
-    assert "const fadedTrackingOffsets = motionFadeScale < 0.999 && typeof scaleMotionOffsets === 'function'" in tracking_script
-    assert "window.setLive2DRootMotionOffsets(fadedTrackingOffsets);" in tracking_script
-    assert "lastNonPatTrackingState = { ...baseTrackingOffsets };" in tracking_script
-    assert "function buildHeadPatOverlayOffsets()" in tracking_script
-    assert "const patOverlayOffsets = buildHeadPatOverlayOffsets();" in tracking_script
-    assert "scaleMotionOffsets(patOffsetsCurrent, patMotionBlend)" in tracking_script
-    assert "scaleMotionOffsets(patOffsetsCurrent, patBlend)" not in tracking_script
-    assert "addMotionOffsets(baseTrackingOffsets, patOverlayOffsets)" in tracking_script
-    assert "lastNonPatTrackingState = { ...patOffsetsApplied };" not in tracking_script
-    assert "lastNonPatTrackingState = { ...patOffsetsApplied };" not in head_pat_script
-    assert "window.setLive2DRootMotionOffsets = function" in live2d_script
-    assert "const resolvedScale = Math.max(0.05, scale * (1 + rootOffsets.rootScale));" in live2d_script
-    assert "model.x = window.innerWidth * (resolvedXPercent / 100);" in live2d_script
-    assert "model.y = window.innerHeight * (resolvedYPercent / 100);" in live2d_script
-    assert "window.updateExpressiveSpeechMotionEnergy(open);" in lipsync_script
+const pat = {source: 'phone', model_version: snapshot.model_version, interaction_id: 'synthetic',
+    interaction_no: 1, seq: 0, phase: 'accepted', intensity: 0.8};
+assert.equal(context.playSyntheticGesture('nod'), true);
+assert.equal(character.applyHeadPat(pat), true);
+await poseAfter(8);
+assert.equal(values.get('ParamEyeLOpen'), 0);
+assert.equal(context.isSyntheticGestureActive(), false);
+assert.equal(context.playSyntheticGesture('nod'), false);
+assert.equal(character.applyHeadPat({...pat, seq: 1, phase: 'ended'}), true);
+await poseAfter(20);
+assert.equal(context.playSyntheticGesture('nod'), true);
+context.stopSyntheticGesture();
+context.setExpressiveMotionConfig(false);
+assert.deepEqual(await poseAfter(20), rest);
+character.dispose();
+""")
 
 
-def test_gesture_engine_exposes_chat_gesture_player():
-    script = _gesture_runtime_text()
+def test_gesture_player_animates_and_clears_the_model_after_finish_or_cancel():
+    run_character(r"""
+const character = context.createCharacter({...host, kind: 'pc'}, canvas);
+await character.applySnapshot({...snapshot, settings: {
+    ...snapshot.settings, enable_idle_motion: false, enable_expressive_motion: false,
+}});
+async function advance(count) {
+    for (let i = 0; i < count; i++) await tick();
+}
+assert.equal(context.playSyntheticGesture('unknown'), false);
+assert.equal(context.isSyntheticGestureActive(), false);
+for (const gesture of ['bow', 'shake', 'surprise', 'sway']) {
+    assert.equal(context.playSyntheticGesture(gesture), true);
+    context.stopSyntheticGesture();
+}
+assert.equal(context.playSyntheticGesture('nod'), true);
+await advance(5);
+assert.ok(values.get('ParamAngleY') < 0);
+await advance(6);
+assert.ok(values.get('ParamAngleY') > 0);
+await advance(41);
+assert.equal(context.isSyntheticGestureActive(), false);
+assert.equal(values.get('ParamAngleY'), 0);
 
-    assert "const GESTURE_INTENSITY = 1.0;" in script
-    assert "const GESTURE_SPEED = 0.75;" in script
-    assert "const SPEECH_GESTURE_MIN_DELAY_MS = 700;" in script
-    assert "const SPEECH_GESTURE_MAX_DELAY_MS = 3200;" in script
-    assert "const SPEECH_GESTURE_ECHO_THRESHOLDS_MS = [3800, 7200, 11200];" in script
-    assert "const SPEECH_GESTURE_ECHO_ACTIVITY_GRACE_MS = 900;" in script
-    assert "const SYNTHETIC_GESTURES = {" in script
-    for gesture in ["nod", "bow", "shake", "surprise", "tilt", "sway"]:
-        assert f"{gesture}:" in script
-    assert "window.playSyntheticGesture = playSyntheticGesture;" in script
-    assert "window.scheduleSyntheticGestureDuringSpeech = scheduleSyntheticGestureDuringSpeech;" in script
-    assert "window.notifySyntheticGestureSpeechActivity = notifySyntheticGestureSpeechActivity;" in script
-    assert "function maybeScheduleSyntheticGestureEcho(nowMs)" in script
-    assert "playSyntheticGesture(currentSpeechGestureKey, { scale, clearPending: false })" in script
-    assert "window.setSyntheticGestureScale = setSyntheticGestureScale;" in script
-    assert "const IDLE_SYNTHETIC_GESTURE_FREQUENCIES = {" in script
-    assert "const IDLE_SYNTHETIC_GESTURES = [" in script
-    assert "function setIdleSyntheticGestureConfig(enabled, frequency)" in script
-    assert "function scheduleNextIdleSyntheticGesture()" in script
-    assert "window.setIdleSyntheticGestureConfig = setIdleSyntheticGestureConfig;" in script
-    assert "lastSyntheticSpeechActivityAt" in script
-    assert "window.stopSyntheticGesture = stopSyntheticGesture;" in script
-    assert "window.isSyntheticGestureActive = isSyntheticGestureActive;" in script
-    assert "durationMs / GESTURE_SPEED" in script
+assert.equal(context.playSyntheticGesture('tilt'), true);
+await advance(7);
+assert.ok(values.get('ParamAngleZ') < 0);
+context.stopSyntheticGesture();
+await advance(2);
+assert.equal(context.isSyntheticGestureActive(), false);
+assert.equal(values.get('ParamAngleZ'), 0);
+await advance(6);
+assert.equal(values.get('ParamAngleZ'), 0);
+character.dispose();
+""")
 
 
 def test_idle_synthetic_gestures_are_visible_but_settle_stays_subtle():
@@ -3993,23 +3838,45 @@ def test_script_guards_missing_model_parameters_for_mouth_pose():
     assert "ParamMouthPuckerWiden" in script
 
 
-def test_chat_script_caches_expression_mouth_bias_while_speaking():
-    script = _script_text()
-    assert "const MOUTH_POSE_SOURCE_RMS = 'rms';" in script
-    assert "function createEmptyMouthShapeState()" in script
-    assert "function createEmptyMouthReleaseFadeState()" in script
-    assert "const MOUTH_EXPRESSION_HOLD_MS =" in script
-    assert "const mouthExpressionState = {" in script
-    assert "function isMouthExpressionParam(paramId)" in script
-    assert "function cacheExpressionMouthValue(paramId, value, weight, blend = 'add')" in script
-    assert "function resetExpressionMouthCache()" in script
-    assert "function resetMouthShapeState(shapeState)" in script
-    assert "function shouldHoldExpressionMouthParams(nowMs = performance.now())" in script
-    assert "return (nowMs - lastSpeechAt) < MOUTH_EXPRESSION_HOLD_MS;" in script
-    assert "if (isMouthExpressionParam(param.id)) {" in script
-    assert "cacheExpressionMouthValue(param.id, param.value, weight, param.blend);" in script
-    assert "if (shouldHoldExpressionMouthParams()) {" in script
-    assert "resetExpressionMouthCache();" in script
+def _run_mouth_expression_case(case):
+    run_character(r"""
+const character = context.createCharacter({...host, kind: 'pc'}, canvas);
+const expression = {ParamMouthOpenY: 0.8, ParamJawOpen: 0.6, ParamMouthForm: 0.6,
+    ParamMouthFunnel: 0.4, ParamMouthPuckerWiden: -0.5, ParamTongue: 0.1, ParamAccent: 0.7};
+const parameters = Object.entries(expression).map(([Id, Value]) => ({Id, Value, Blend: 'Overwrite'}));
+context.fetch = async () => ({ok: true, json: async () => ({Parameters: parameters})});
+await context.applyENEModelSettings({modelPath: host.assetUrl('model', snapshot.entry_asset_id),
+    availableEmotions: ['normal', 'bright']});
+await context.changeExpression('bright', {durationMs: 0});
+const render = () => listeners.get('model:beforeModelUpdate')();
+render();
+""" + case + "\ncharacter.dispose();")
+
+
+def test_expression_holds_the_spoken_mouth_shape_then_gradually_restores_it():
+    _run_mouth_expression_case(r"""
+const form = () => values.get('ParamMouthForm');
+const resting = form();
+context.applyMouthPose({source: 'viseme', form: -0.8, tongue: 0.6});
+const speaking = form();
+assert.ok(speaking < resting);
+now += 50;
+values.delete('ParamAccent');
+render();
+assert.equal(form(), speaking);
+assert.equal(values.get('ParamAccent'), expression.ParamAccent);
+
+now += 60;
+render();
+now += 80;
+render();
+assert.ok(speaking < form() && form() < resting);
+assert.ok(expression.ParamTongue < values.get('ParamTongue') && values.get('ParamTongue') < 0.6);
+now += 300;
+render();
+assert.equal(form(), resting);
+assert.equal(values.get('ParamTongue'), expression.ParamTongue);
+""")
 
 
 def test_chat_script_uses_rms_only_legacy_path_when_pose_source_is_rms():
@@ -4026,37 +3893,31 @@ def test_chat_script_uses_rms_only_legacy_path_when_pose_source_is_rms():
     assert "return;" in script
 
 
-def test_chat_script_blends_expression_bias_only_for_viseme_style_pose():
-    script = _script_text()
-    assert "const mouthExpressionState = {" in script
-    assert "const MOUTH_SHAPE_RELEASE_FADE_MS = 180;" in script
-    assert "lastVisemeShape: createEmptyMouthShapeState()," in script
-    assert "releaseFade: createEmptyMouthReleaseFadeState()," in script
-    assert "function buildReleaseFadeShapeValues(fadeFrom, expressionState, fadeProgress)" in script
-    assert "function buildVisemeBlendedMouthPose(pose, expressionState)" in script
-    assert "function applyMouthShapeValues(shapeValues)" in script
-    assert "function isMouthExpressionParam(paramId)" in script
-    assert "function cacheExpressionMouthValue(paramId, value, weight, blend = 'add')" in script
-    assert "function resetExpressionMouthCache()" in script
-    assert "function shouldHoldExpressionMouthParams(nowMs = performance.now())" in script
-    assert "function beginMouthExpressionReleaseFade(nowMs = performance.now())" in script
-    assert "function updateMouthExpressionReleaseFade(coreModel, nowMs = performance.now())" in script
-    assert "resetExpressionMouthCache();" in script
-    assert "if (isMouthExpressionParam(param.id)) {" in script
-    assert "cacheExpressionMouthValue(param.id, param.value, weight, param.blend);" in script
-    assert "if (shouldHoldExpressionMouthParams()) {" in script
-    assert "updateMouthExpressionReleaseFade(coreModel, nowMs);" in script
-    assert "open: normalizeMouthPoseNumber(Math.max(open, expressionState.open * 0.35))," in script
-    assert "jaw: normalizeMouthPoseNumber(Math.max(jaw, expressionState.jaw * 0.25))," in script
-    assert "form: normalizeMouthPoseNumber((expressionState.form * 0.7) + (form * 0.6))," in script
-    assert "funnel: normalizeMouthPoseNumber((expressionState.funnel * 0.75) + (funnel * 0.55))," in script
-    assert "puckerWiden: normalizeMouthPoseNumber((expressionState.puckerWiden * 0.75) + (puckerWiden * 0.55))," in script
-    assert "tongue: Math.abs(tongue) > 0.0001 ? tongue : 0," in script
-    assert "mouthExpressionState.lastVisemeShape = {" in script
-    assert "const fadeProgress = Math.min((nowMs - mouthExpressionState.releaseFade.startedAt) / MOUTH_SHAPE_RELEASE_FADE_MS, 1);" in script
-    assert "const fadeWeight = 1 - fadeProgress;" in script
-    assert "mouthExpressionState.source = MOUTH_POSE_SOURCE_RMS;" in script
-    assert "applyMouthShapeValues(shapeValues);" in script
+def test_viseme_blends_expression_and_rms_clears_articulation():
+    _run_mouth_expression_case(r"""
+const pose = {source: 'viseme', open: 0.05, jaw: 0.05, form: -0.6,
+    funnel: -0.5, pucker_widen: 0.3, tongue: 0.7};
+const channels = ['ParamMouthOpenY', 'ParamJawOpen', 'ParamMouthForm',
+    'ParamMouthFunnel', 'ParamMouthPuckerWiden', 'ParamTongue'];
+const read = () => channels.map(id => values.get(id));
+context.applyMouthPose(pose);
+const blended = read();
+await context.changeExpression('normal', {durationMs: 0});
+render();
+context.applyMouthPose(pose);
+const neutral = read();
+for (const index of [0, 1, 2, 3]) {
+    assert.ok(neutral[index] < blended[index] && blended[index] < expression[channels[index]]);
+}
+assert.ok(expression.ParamMouthPuckerWiden < blended[4] && blended[4] < neutral[4]);
+assert.equal(blended[5], pose.tongue);
+assert.equal(neutral[5], pose.tongue);
+
+await context.changeExpression('bright', {durationMs: 0});
+render();
+context.applyMouthPose({...pose, source: 'rms'});
+assert.deepEqual(read(), [pose.open, 0, 0, 0, 0, 0]);
+""")
 
 
 def test_message_attachment_image_bubble_styles_support_hover_delete_and_deleted_placeholder():

@@ -1,4 +1,11 @@
+import base64
+import json
+from io import BytesIO
+
+from PIL import Image
+
 from src.core.bridge import WebBridge
+from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 
 
 JS_CALLABLE_BRIDGE_METHODS = {
@@ -39,6 +46,39 @@ def test_attachment_send_slot_is_exposed_to_qwebchannel():
     meta = bridge.metaObject()
 
     assert meta.indexOfMethod(b"send_to_ai_with_attachments(QString,QString)") >= 0
+
+
+def test_attachment_preview_and_send_recover_after_invalid_preview_and_unavailable_client(bridge):
+    image = BytesIO()
+    Image.new("RGB", (4, 3)).save(image, format="PNG")
+    data_url = "data:image/png;base64," + base64.b64encode(image.getvalue()).decode("ascii")
+    attachment = {"id": "tile-1", "name": "tile.png", "type": "image/png", "dataUrl": data_url}
+    payload = json.dumps([attachment])
+    previews = []
+    bridge.attachment_preview_ready.connect(lambda raw: previews.append(json.loads(raw)))
+    bridge.preview_attachments("{")
+    bridge.preview_attachments(payload)
+    invalid, recovered = previews
+    assert invalid == []
+    item, = recovered
+    assert (item["id"], item["status"], item["width"], item["height"]) == ("tile-1", "ready", 4, 3)
+    assert item["tokenEstimate"] > 0
+
+    notices = []
+    bridge.message_received.connect(lambda text, *_: notices.append(text))
+    client, bridge.llm_client = bridge.llm_client, None
+    message = "합성 타일의 색상표"
+    bridge.send_to_ai_with_attachments(message, payload)
+    assert len(notices) == 1 and notices[0]
+    assert json.loads(bridge.get_companion_chat_state())["messages"] == []
+
+    bridge.llm_client = client
+    admission = bridge.send_to_ai_with_attachments(message, payload)
+    assert admission.state == "accepted"
+    record, = json.loads(bridge.get_companion_chat_state())["messages"]
+    assert (record["id"], record["text"]) == (admission.message_id, message)
+    sent, = record["attachments"]
+    assert {key: sent[key] for key in attachment} == attachment
 
 
 def test_manual_summary_slot_is_exposed_to_qwebchannel():
