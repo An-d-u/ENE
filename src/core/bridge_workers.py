@@ -559,9 +559,15 @@ class AIWorker(QThread):
                 response_payload = loop.run_until_complete(self._run_diary_flow())
             # 이미지가 있으면 멀티모달로 처리
             elif self.images or self.screen_frame is not None:
-                self._ensure_image_input_supported()
-                send_images = (self.llm_client.send_screen_question if self.screen_frame is not None
-                               else self.llm_client.send_message_with_images)
+                client = self.llm_client
+                if self.screen_frame is not None:
+                    screen_input = getattr(client, "supports_screen_input", getattr(client, "supports_image_input", True))
+                    if screen_input is False or getattr(client, "screen_model_supported", True) is False:
+                        raise _UnsupportedImageInputError()
+                    send_images = client.send_screen_question
+                else:
+                    self._ensure_image_input_supported()
+                    send_images = client.send_message_with_images
                 response_payload = loop.run_until_complete(
                     send_images(
                         self.message,

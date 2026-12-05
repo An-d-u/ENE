@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 from PyQt6.QtTest import QSignalSpy
 import pytest
+from src.ai.llm_provider import LLMProviderConfig, create_llm_client
 from src.core.companion.extension_protocol import ExtensionContext
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission, mobile_message  # noqa: F401
@@ -59,7 +60,8 @@ def test_phone_frame_only_once_and_lens_change_revokes_before_read(handoff, admi
     bridge, desktop_captures, calls = handoff
     _, _, context, _ = admission
     setup_cameras(bridge)
-    enable_camera(bridge, context)
+    bridge.llm_client = create_llm_client(LLMProviderConfig(provider="custom_api", model_name="synthetic-future"))
+    assert enable_camera(bridge, context)["available"]
     fields = mobile_message(bridge).fields
     camera_question = message(bridge, context, "camera_question", generation=1,
         request_id=fields["request_id"], text=fields["text"], frame={"upload_id": sample_id(102)})
