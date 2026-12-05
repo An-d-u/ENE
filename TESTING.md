@@ -18,6 +18,7 @@ if ($LASTEXITCODE -ne 0) { throw "커버리지 기준 미달: $LASTEXITCODE" }
 Windows와 Linux 모두 한 번의 테스트 실행으로 전체 `src`를 측정한다. 첫 보고서는 오디오, 전역 단축키, 브리지 등 이전에 빠진 24파일의 미실행 문장도 보여 준다. 두 번째 보고서는 같은 측정값에 `.github/coverage-legacy.ini`를 적용해 기존 범위의 80% 기준을 검사한다. 두 운영체제의 전체 커버리지가 80% 이상인지 확인한 뒤에는 전체 범위로 기준을 옮긴다.
 
 웹 UI 동작 테스트를 로컬에서 실행하려면 `node` 명령이 PATH에 있어야 한다.
+Ubuntu에서 Qt 위젯과 멀티미디어 모듈을 불러오려면 `sudo apt-get install -y libegl1 libpulse0 libva-drm2`를 실행한다.
 
 ## 의존성 환경 검증
 
