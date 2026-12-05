@@ -767,8 +767,7 @@ class ChatFlowBridgeMixin:
              "text": str(item[1]), "timestamp": str(item[2]) if len(item) > 2 else ""}
             for index, item in enumerate(structured_entries) if isinstance(item, (list, tuple)) and len(item) >= 2
         ]
-        if turns > 0:
-            entries = entries[-(turns * 2):]
+        entries = entries[-(turns * 2):] if turns > 0 else []
 
         resolved_language = (
             language

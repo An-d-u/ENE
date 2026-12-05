@@ -231,6 +231,8 @@
   "memory.detail.type": "유형",
   "memory.detail.confidence": "신뢰도",
   "memory.detail.migration": "마이그레이션",
+  "memory.detail.entities": "관련 항목",
+  "memory.detail.importance_reason": "중요한 이유",
   "memory.detail.important": "중요 여부",
   "memory.detail.embedding": "임베딩 상태",
   "memory.tuning.title": "기억 검색 설정",

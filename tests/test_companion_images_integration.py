@@ -9,7 +9,7 @@ from src.core.companion.network import Endpoint
 from src.core.companion.storage import RegistrationStore
 from src.core.companion.tls_identity import TrustAnchor, utc_now
 from tests.companion_helpers import LoopbackClient, NoDiscovery, sample_id
-from tests.test_companion_bridge_transcript import bridge as synthetic_bridge  # noqa: F401
+from tests.bridge_fixtures import bridge as synthetic_bridge  # noqa: F401
 from tests.test_companion_dialog import qt_app as synthetic_qt_app, spin  # noqa: F401
 from tests.test_companion_media_http import media_connection
 from tests.test_companion_media_integration import matching

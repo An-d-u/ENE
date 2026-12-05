@@ -12,7 +12,6 @@ from src.core.local_time import LocalTimeContext
 from src.core.life_session_tracker import InactiveStartCandidate
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission, connect, mobile_message  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 
 
 def enable_preparation(bridge):

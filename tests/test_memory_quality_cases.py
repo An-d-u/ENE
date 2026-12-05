@@ -38,12 +38,23 @@ def test_quality_cases_have_fixed_evidence_and_review_contract(filename, count, 
             assert case["gate"] == "observe"
 
 
-def test_additional_topic_switch_and_manifest_are_readable_and_complete():
+def test_additional_case_retrieves_the_new_subject_after_a_topic_switch():
+    from src.ai.experience_memory import build_experience_query
+
     additional = json.loads((ROOT / "additional.json").read_text(encoding="utf-8"))
-    case = additional[0]
-    messages = case["sessions"][0]["messages"]
-    assert messages[0]["text"] == "수정 구슬을 살펴보자."
-    assert messages[1]["text"] == "다른 이야기로 넘어가자. 이번에는 종이 터널에 대해 얘기하자."
+    case = next(case for case in additional if case["id"] == "new-topic-switch-1")
+    turns = [dict(turn, turn_id=turn["id"]) for session in case["sessions"] for turn in session["messages"]]
+    subjects = {turn["turn_id"]: turn["text"] for turn in turns if turn["role"] == "user"}
+    assert any("구슬" in text for text in subjects.values())
+
+    frame = build_experience_query(case["query"], turns)
+    evidence = [subjects[ref] for ref in frame.evidence_turn_ids]
+    assert any("터널" in text for text in evidence)
+    assert all("구슬" not in text for text in evidence)
+    assert "터널" in frame.expanded_query and "구슬" not in frame.expanded_query
+
+
+def test_quality_manifest_covers_every_case_and_keeps_the_approved_repetitions():
     for filename in ["cases.json", "holdout.json", "additional.json"]:
         source = (ROOT / filename).read_text(encoding="utf-8")
         assert "??" not in source and "\ufffd" not in source
@@ -52,3 +63,4 @@ def test_additional_topic_switch_and_manifest_are_readable_and_complete():
     manifest = json.loads((ROOT / "approval_manifest.json").read_text(encoding="utf-8"))
     assert set(manifest) == {case["id"] for case in cases}
     assert Counter(manifest.values()) == {1: 39, 3: 10}
+    assert manifest["new-topic-switch-1"] == 3

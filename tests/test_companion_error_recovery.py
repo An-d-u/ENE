@@ -7,7 +7,6 @@ import pytest
 
 from src.ai.http_llm_common import _CommonMixin
 from tests.test_companion_admission import admission  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_companion_edit_reroll import command, state
 
 

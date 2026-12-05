@@ -16,7 +16,7 @@ from src.core.companion.storage import RegistrationStore
 from src.core.companion.tls_identity import TrustAnchor, utc_now
 from src.core.screen_frame import ScreenFrame, jpeg_bytes
 from tests.companion_helpers import LoopbackClient, NoDiscovery, sample_id
-from tests.test_companion_bridge_transcript import FakeWorker, bridge  # noqa: F401
+from tests.bridge_fixtures import FakeWorker
 from tests.test_companion_dialog import qt_app, spin  # noqa: F401
 from tests.test_companion_input_uploads import picture
 from tests.test_companion_media_http import media_connection

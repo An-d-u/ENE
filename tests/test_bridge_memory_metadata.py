@@ -2,8 +2,11 @@ import asyncio
 import json
 import sys
 import types
+from unittest.mock import AsyncMock
 
 import pytest
+from PyQt6.QtCore import QThread
+from PyQt6.QtTest import QSignalSpy
 
 google_module = types.ModuleType("google")
 genai_module = types.ModuleType("google.genai")
@@ -12,8 +15,11 @@ google_module.genai = genai_module
 sys.modules.setdefault("google", google_module)
 sys.modules.setdefault("google.genai", genai_module)
 
-from src.core.bridge import WebBridge  # noqa: E402
+from src.ai.knowledge_map import KnowledgeMapManager  # noqa: E402
 from src.ai.knowledge_map_types import TopicMemoryHint  # noqa: E402
+from src.ai.memory import MemoryManager  # noqa: E402
+from src.ai.memory_context_builder import build_memory_context  # noqa: E402
+from src.core.bridge import WebBridge  # noqa: E402
 
 
 class _DummyMemoryManager:
@@ -109,9 +115,11 @@ class _ReviewLLMClient:
 class _TopicReviewLLMClient:
     def __init__(self):
         self.calls = []
+        self.threads = []
 
     async def summarize_conversation(self, messages):
         self.calls.append(list(messages))
+        self.threads.append(QThread.currentThread())
         call_number = len(self.calls)
         return (
             f"topic summary {call_number}",
@@ -219,114 +227,111 @@ def _build_pending_review(messages=None, *, topic_hints=None):
     }
 
 
-def test_normalize_summary_result_accepts_topic_hints_and_legacy_tuples():
-    dummy = type("BridgeDummy", (), {})()
+@pytest.fixture
+def summary_bridge(bridge, tmp_path):
+    bridge.set_memory_manager(
+        MemoryManager(tmp_path / "memories.json"),
+        bridge.llm_client,
+        knowledge_map_manager=KnowledgeMapManager(tmp_path / "topics.json"),
+    )
+    return bridge
+
+
+def _send_turn(bridge, question="가상 조립판을 펼칩니다.", answer="조립판을 표시했습니다."):
+    bridge.send_to_ai(question)
+    bridge.worker.reply(answer)
+
+
+def _review_payload(reviews, index=0):
+    if len(reviews) <= index:
+        assert reviews.wait(5000), "요약 검토 화면에 후보가 전달되어야 한다"
+    assert len(reviews) == index + 1
+    return json.loads(reviews[index][0])
+
+
+def _assert_nothing_saved(tmp_path):
+    assert MemoryManager(tmp_path / "memories.json").memories == []
+    assert KnowledgeMapManager(tmp_path / "topics.json").load().topics == []
+
+
+@pytest.mark.parametrize("field_count", [2, 3, 4, 5])
+def test_manual_review_accepts_legacy_and_current_summary_formats(summary_bridge, field_count):
+    summary = "가상 조립판의 부품 분류"
+    user_facts = ["[goal] 가상 부품을 분류한다."]
+    ene_facts = ["[speaking_style] 부품 이름을 먼저 말한다."]
+    metadata = {"memory_type": "task"}
     hint = TopicMemoryHint(
-        keyword="Project Normalize",
-        subject="tuple support",
+        keyword="가상 조립판",
+        subject="부품 분류",
         type="status_flow",
         state="active",
-        text="Project Normalize tuple support is ready.",
+        text="원형 부품을 분류하고 있다.",
     )
-
-    assert WebBridge._normalize_summary_result(
-        dummy,
-        ("summary", ["user fact"], ["assistant fact"], {"memory_type": "task"}, [hint]),
-    ) == ("summary", ["user fact"], ["assistant fact"], {"memory_type": "task"}, [hint.to_dict()])
-    assert WebBridge._normalize_summary_result(
-        dummy,
-        ("summary", ["user fact"], ["assistant fact"], {"memory_type": "task"}),
-    ) == ("summary", ["user fact"], ["assistant fact"], {"memory_type": "task"}, [])
-    assert WebBridge._normalize_summary_result(
-        dummy,
-        ("summary", ["user fact"], {"memory_type": "task"}),
-    ) == ("summary", ["user fact"], [], {"memory_type": "task"}, [])
-    assert WebBridge._normalize_summary_result(dummy, ("summary", ["user fact"])) == (
-        "summary",
-        ["user fact"],
-        [],
-        {},
-        [],
+    callback_results = {
+        2: (summary, user_facts),
+        3: (summary, user_facts, metadata),
+        4: (summary, user_facts, ene_facts, metadata),
+        5: (summary, user_facts, ene_facts, metadata, [hint]),
+    }
+    summary_bridge.llm_client.summarize_conversation = AsyncMock(
+        return_value=callback_results[field_count]
     )
+    reviews = QSignalSpy(summary_bridge.summary_review_ready)
+    _send_turn(summary_bridge)
+
+    summary_bridge.summarize_now()
+    payload = _review_payload(reviews)
+
+    assert payload["summary"] == summary
+    assert payload["user_facts"] == user_facts
+    assert payload["ene_facts"] == (ene_facts if field_count >= 4 else [])
+    assert payload["memory_meta"] == (metadata if field_count >= 3 else {})
+    assert payload["topic_hints"] == ([hint.to_dict()] if field_count == 5 else [])
 
 
-def test_auto_summarize_prepares_structured_review_without_saving():
-    dummy = type("BridgeDummy", (), {})()
-    dummy.conversation_buffer = [
-        ("user", "hello", "2026-04-14 20:00"),
-        ("assistant", "hi", "2026-04-14 20:01"),
-        ("user", "remember this", "2026-04-14 20:02"),
+def test_auto_summary_compatibility_call_keeps_original_turns_until_approval(summary_bridge, tmp_path):
+    bridge = summary_bridge
+    messages = [
+        ("user", "가상 격자를 펼칩니다.", "2031-04-14 20:00"),
+        ("assistant", "네 칸을 표시했습니다.", "2031-04-14 20:01"),
+        ("user", "왼쪽 칸은 비워 둡니다.", "2031-04-14 20:02"),
     ]
-    dummy.memory_manager = _DummyMemoryManager()
-    dummy.llm_client = _DummyLLMClient()
-    dummy.user_profile = None
-    dummy.ene_profile = None
-    dummy.summary_notice = _DummySignal()
-    dummy.summary_review_ready = _DummySignal()
-    dummy._create_memory_conversation_id = lambda messages: "conv-test-1"
-    dummy._normalize_summary_result = lambda result: WebBridge._normalize_summary_result(dummy, result)
-    dummy._build_summary_storage_payload = lambda messages: WebBridge._build_summary_storage_payload(dummy, messages)
-    dummy._emit_summary_review = lambda: WebBridge._emit_summary_review(dummy)
+    bridge.conversation_buffer = list(messages)
+    bridge.set_llm_client(_DummyLLMClient())
+    reviews = QSignalSpy(bridge.summary_review_ready)
+    finished = QSignalSpy(bridge.summary_review_finished)
 
-    asyncio.run(WebBridge._auto_summarize(dummy))
+    # 기존 비동기 호출자도 자동 요약을 먼저 검토할 수 있어야 한다.
+    asyncio.run(bridge._auto_summarize())
+    payload = _review_payload(reviews)
+    _assert_nothing_saved(tmp_path)
+    assert bridge.conversation_buffer == messages
 
-    assert dummy.memory_manager.calls == []
-    assert dummy._pending_summary_review["origin"] == "auto"
-    assert dummy._pending_summary_review["completion_action"] == "continue"
-    assert dummy._pending_summary_review["original_messages"] == [
-        {
-            "role": "user",
-            "text": "hello",
-            "timestamp": "2026-04-14 20:00",
-            "conversation_id": "conv-test-1",
-            "turn_index": 0,
-        },
-        {
-            "role": "assistant",
-            "text": "hi",
-            "timestamp": "2026-04-14 20:01",
-            "conversation_id": "conv-test-1",
-            "turn_index": 1,
-        },
-        {
-            "role": "user",
-            "text": "remember this",
-            "timestamp": "2026-04-14 20:02",
-            "conversation_id": "conv-test-1",
-            "turn_index": 2,
-        },
+    bridge.approve_summary_review(json.dumps(payload))
+    assert list(finished) == [["auto", "saved"]]
+    entry, = MemoryManager(tmp_path / "memories.json").memories
+    assert entry.conversation_id
+    assert {item.conversation_id for item in entry.original_messages} == {entry.conversation_id}
+    assert [(item.turn_index, item.role, item.text, item.timestamp) for item in entry.original_messages] == [
+        (index, *message) for index, message in enumerate(messages)
     ]
 
 
-def test_prepare_summary_review_emits_review_payload_without_saving():
-    dummy = type("BridgeDummy", (), {})()
-    dummy.worker = None
-    dummy.conversation_buffer = [
-        ("user", "hello", "2026-04-14 20:00"),
-        ("assistant", "hi", "2026-04-14 20:01"),
-    ]
-    dummy.memory_manager = _DummyMemoryManager()
-    dummy.llm_client = _ReviewLLMClient()
-    dummy.user_profile = None
-    dummy.ene_profile = None
-    dummy.summary_notice = _DummySignal()
-    dummy.summary_review_ready = _DummySignal()
-    dummy._create_memory_conversation_id = lambda messages: "conv-review-1"
-    dummy._prepare_summary_review = lambda: WebBridge._prepare_summary_review(dummy)
-    dummy._normalize_summary_result = lambda result: WebBridge._normalize_summary_result(dummy, result)
-    dummy._build_summary_storage_payload = lambda messages: WebBridge._build_summary_storage_payload(dummy, messages)
-    dummy._emit_summary_review = lambda: WebBridge._emit_summary_review(dummy)
+def test_prepare_summary_review_emits_review_payload_without_saving(summary_bridge, tmp_path):
+    summary_bridge.set_llm_client(_ReviewLLMClient())
+    reviews = QSignalSpy(summary_bridge.summary_review_ready)
+    _send_turn(summary_bridge)
+    messages = list(summary_bridge.conversation_buffer)
 
-    asyncio.run(WebBridge._prepare_summary_review(dummy))
+    summary_bridge.summarize_now()
 
-    assert dummy.memory_manager.calls == []
-    assert len(dummy.summary_review_ready.emitted) == 1
-    payload = json.loads(dummy.summary_review_ready.emitted[0][0])
+    payload = _review_payload(reviews)
+    _assert_nothing_saved(tmp_path)
     assert payload["summary"] == "요약 후보 1"
     assert payload["user_facts"] == ["[goal] 사용자 정보 1"]
     assert payload["ene_facts"] == ["[speaking_style] 에네 정보 1"]
     assert payload["memory_meta"]["memory_type"] == "task"
-    assert dummy.conversation_buffer
+    assert summary_bridge.conversation_buffer == messages
 
 
 def test_manual_summarize_starts_review_worker_without_preparing_inline():
@@ -483,92 +488,63 @@ def test_cancel_summary_review_emits_origin_aware_outcome():
     assert dummy.summary_review_finished.emitted == [("auto", "cancelled")]
 
 
-def test_manual_summarize_review_payload_includes_topic_hints_without_saving():
-    dummy = type("BridgeDummy", (), {})()
-    dummy.conversation_buffer = [
-        ("user", "neutral input", "2026-04-14 20:00"),
-        ("assistant", "neutral reply", "2026-04-14 20:01"),
-    ]
-    dummy.memory_manager = _DummyMemoryManager()
-    dummy.llm_client = _TopicReviewLLMClient()
-    dummy.summary_review_ready = _DummySignal()
-    dummy._create_memory_conversation_id = lambda messages: "conv-topic-review"
-    dummy._normalize_summary_result = lambda result: WebBridge._normalize_summary_result(dummy, result)
-    dummy._build_summary_storage_payload = lambda messages: WebBridge._build_summary_storage_payload(dummy, messages)
-    dummy._emit_summary_review = lambda: WebBridge._emit_summary_review(dummy)
+def test_manual_review_publishes_topic_hints_and_saves_them_on_approval(summary_bridge, tmp_path):
+    summary_bridge.set_llm_client(_TopicReviewLLMClient())
+    reviews = QSignalSpy(summary_bridge.summary_review_ready)
+    finished = QSignalSpy(summary_bridge.summary_review_finished)
+    _send_turn(summary_bridge)
 
-    asyncio.run(WebBridge._prepare_summary_review(dummy))
+    summary_bridge.summarize_now()
 
-    assert dummy.memory_manager.calls == []
-    assert dummy.memory_manager.topic_calls == []
-    assert len(dummy.summary_review_ready.emitted) == 1
-    payload = json.loads(dummy.summary_review_ready.emitted[0][0])
-    assert [hint["keyword"] for hint in payload["topic_hints"]] == ["Project Topic 1", "Project Dict 1"]
+    payload = _review_payload(reviews)
+    keywords = [hint["keyword"] for hint in payload["topic_hints"]]
+    assert keywords == ["Project Topic 1", "Project Dict 1"]
     assert "ignored" not in payload["topic_hints"][1]
-    assert dummy._pending_summary_review["topic_hints"] == payload["topic_hints"]
+    _assert_nothing_saved(tmp_path)
+
+    summary_bridge.approve_summary_review(json.dumps(payload))
+    assert list(finished) == [["manual", "saved"]]
+    stored_topics = KnowledgeMapManager(tmp_path / "topics.json").load().topics
+    assert {topic.keyword for topic in stored_topics} == set(keywords)
 
 
-def test_prepare_summary_review_passes_loaded_topic_memory_context_side_buffer():
-    dummy = types.SimpleNamespace()
-    dummy.conversation_buffer = [
-        ("user", "Project Atlas update", "2026-04-14 20:00"),
-        ("assistant", "Noted.", "2026-04-14 20:01"),
-    ]
-    dummy._loaded_topic_memory_context_buffer = [
-        {
-            "conversation_index": 0,
-            "context": (
-                "- keyword: Project Atlas\n"
-                "  subject: release checklist\n"
-                "  type: status_flow\n"
-                "  state: active\n"
-                "  text: Release checklist is in progress."
-            ),
-        }
-    ]
-    dummy.memory_manager = _DummyMemoryManager()
-    dummy.llm_client = _ReviewLLMClient()
-    dummy.summary_review_ready = _DummySignal()
-    dummy._normalize_summary_result = lambda result: WebBridge._normalize_summary_result(dummy, result)
-    dummy._build_summary_storage_payload = lambda messages: WebBridge._build_summary_storage_payload(dummy, messages)
-    dummy._emit_summary_review = lambda: WebBridge._emit_summary_review(dummy)
+def test_manual_review_passes_the_topic_context_loaded_for_a_reply(summary_bridge):
+    client = _ReviewLLMClient()
+    summary_bridge.set_llm_client(client)
+    topics = summary_bridge.knowledge_map_manager
+    clue = "가상 조립판의 테두리는 남색이다."
+    topics.merge_hints_direct([{
+        "keyword": "가상 조립판", "subject": "테두리", "type": "status_flow",
+        "state": "active", "text": clue,
+    }], source_memory_id="synthetic-board")
+    query = "가상 조립판"
+    expected = asyncio.run(topics.async_build_context_block(query, top_k=2))
+    assert clue in expected
+    reviews = QSignalSpy(summary_bridge.summary_review_ready)
 
-    asyncio.run(WebBridge._prepare_summary_review(dummy))
+    summary_bridge.send_to_ai(query)
+    assert expected in asyncio.run(build_memory_context(client, query))
+    summary_bridge.worker.reply("남색 테두리를 표시했습니다.")
+    summary_bridge.summarize_now()
 
-    assert dummy.llm_client.loaded_topic_context_calls == [
-        (
-            "- keyword: Project Atlas\n"
-            "  subject: release checklist\n"
-            "  type: status_flow\n"
-            "  state: active\n"
-            "  text: Release checklist is in progress."
-        )
-    ]
+    _review_payload(reviews)
+    assert client.loaded_topic_context_calls == [expected]
 
 
-def test_auto_summarize_exposes_topic_hints_for_review_without_saving():
-    dummy = type("BridgeDummy", (), {})()
-    dummy.conversation_buffer = [
-        ("user", "neutral input", "2026-04-14 20:00"),
-        ("assistant", "neutral reply", "2026-04-14 20:01"),
-    ]
-    dummy.memory_manager = _DummyMemoryManager()
-    dummy.llm_client = _TopicAutoLLMClient()
-    dummy.user_profile = None
-    dummy.ene_profile = None
-    dummy.summary_notice = _DummySignal()
-    dummy.summary_review_ready = _DummySignal()
-    dummy._create_memory_conversation_id = lambda messages: "conv-auto-topic"
-    dummy._normalize_summary_result = lambda result: WebBridge._normalize_summary_result(dummy, result)
-    dummy._build_summary_storage_payload = lambda messages: WebBridge._build_summary_storage_payload(dummy, messages)
-    dummy._emit_summary_review = lambda: WebBridge._emit_summary_review(dummy)
+def test_auto_summarize_exposes_topic_hints_for_review_without_saving(summary_bridge, tmp_path):
+    summary_bridge.set_llm_client(_TopicAutoLLMClient())
+    summary_bridge.set_summarize_threshold(2)
+    reviews = QSignalSpy(summary_bridge.summary_review_ready)
+    finished = QSignalSpy(summary_bridge.summary_review_finished)
 
-    asyncio.run(WebBridge._auto_summarize(dummy))
+    _send_turn(summary_bridge)
 
-    assert dummy.memory_manager.calls == []
-    assert dummy.memory_manager.topic_calls == []
-    assert dummy._pending_summary_review["summary"] == "auto topic summary"
-    assert dummy._pending_summary_review["topic_hints"][0]["keyword"] == "Project Auto"
+    payload = _review_payload(reviews)
+    assert payload["summary"] == "auto topic summary"
+    assert [hint["keyword"] for hint in payload["topic_hints"]] == ["Project Auto"]
+    _assert_nothing_saved(tmp_path)
+    summary_bridge.cancel_summary_review()
+    assert list(finished) == [["auto", "cancelled"]]
 
 
 def test_approve_summary_review_persists_edited_summary_and_selected_facts():
@@ -1502,76 +1478,32 @@ def test_complete_conversation_clear_resets_state_and_watermark():
     assert dummy.next_auto_summary_count == 4
 
 
-def test_regenerate_summary_review_starts_worker_without_saving():
-    dummy = type("BridgeDummy", (), {})()
-    dummy.memory_manager = _DummyMemoryManager()
-    dummy.llm_client = _ReviewLLMClient()
-    dummy.summary_notice = _DummySignal()
-    dummy.summary_review_ready = _DummySignal()
-    dummy._pending_summary_review = {
-        "messages": [("user", "hello", "2026-04-14 20:00")],
-        "original_messages": [],
-        "source_timestamp": "2026-04-14 20:00",
-        "summary": "이전 요약",
-        "user_facts": [],
-        "ene_facts": [],
-        "memory_meta": {},
-        "origin": "auto",
-        "completion_action": "continue",
-    }
-    dummy._normalize_summary_result = lambda result: WebBridge._normalize_summary_result(dummy, result)
-    dummy._emit_summary_review = lambda: WebBridge._emit_summary_review(dummy)
-    dummy.started = []
-    dummy._start_summary_review_worker = (
-        lambda messages, success_notice=None, origin="manual", completion_action="continue": (
-            dummy.started.append(
-                (list(messages), success_notice, origin, completion_action)
-            )
-        )
-    )
+def test_regenerate_auto_review_replaces_topics_from_the_original_turns_on_a_worker(summary_bridge, tmp_path):
+    client = _TopicReviewLLMClient()
+    summary_bridge.set_llm_client(client)
+    summary_bridge.set_summarize_threshold(2)
+    reviews = QSignalSpy(summary_bridge.summary_review_ready)
+    notices = QSignalSpy(summary_bridge.summary_notice)
+    finished = QSignalSpy(summary_bridge.summary_review_finished)
 
-    WebBridge.regenerate_summary_review(dummy)
+    _send_turn(summary_bridge)
+    original = _review_payload(reviews)
+    assert original["summary"] == "topic summary 1"
+    assert [hint["keyword"] for hint in original["topic_hints"]] == ["Project Topic 1", "Project Dict 1"]
+    messages = list(summary_bridge.conversation_buffer)
+    # 첫 후보를 만든 작업자가 끝난 뒤 같은 검토에서 재생성을 요청한다.
+    assert client.threads[0].wait(5000)
+    _send_turn(summary_bridge, "가상 판의 색을 정합니다.", "청록색 칸을 표시했습니다.")
 
-    assert dummy.memory_manager.calls == []
-    assert dummy.llm_client.calls == []
-    assert dummy.started == [
-        (
-            [("user", "hello", "2026-04-14 20:00")],
-            "요약을 다시 만들었어요.",
-            "auto",
-            "continue",
-        )
-    ]
+    summary_bridge.regenerate_summary_review()
+    updated = _review_payload(reviews, 1)
 
-
-def test_summary_review_prepared_updates_topic_hints_payload_without_saving():
-    dummy = type("BridgeDummy", (), {})()
-    dummy.memory_manager = _DummyMemoryManager()
-    dummy.llm_client = _TopicReviewLLMClient()
-    dummy.summary_notice = _DummySignal()
-    dummy.summary_review_ready = _DummySignal()
-    dummy._pending_summary_review = {
-        "messages": [("user", "neutral input", "2026-04-14 20:00")],
-        "original_messages": [],
-        "source_timestamp": "2026-04-14 20:00",
-        "summary": "old summary",
-        "user_facts": [],
-        "ene_facts": [],
-        "memory_meta": {},
-        "topic_hints": [],
-    }
-    dummy._normalize_summary_result = lambda result: WebBridge._normalize_summary_result(dummy, result)
-    dummy._emit_summary_review = lambda: WebBridge._emit_summary_review(dummy)
-
-    pending = asyncio.run(WebBridge._build_summary_review_state(dummy, dummy._pending_summary_review["messages"]))
-    WebBridge._on_summary_review_prepared(dummy, pending)
-
-    assert dummy.memory_manager.calls == []
-    assert dummy.memory_manager.topic_calls == []
-    assert dummy._pending_summary_review["summary"] == "topic summary 1"
-    assert [hint["keyword"] for hint in dummy._pending_summary_review["topic_hints"]] == [
-        "Project Topic 1",
-        "Project Dict 1",
-    ]
-    payload = json.loads(dummy.summary_review_ready.emitted[0][0])
-    assert [hint["keyword"] for hint in payload["topic_hints"]] == ["Project Topic 1", "Project Dict 1"]
+    assert updated["summary"] == "topic summary 2"
+    assert [hint["keyword"] for hint in updated["topic_hints"]] == ["Project Topic 2", "Project Dict 2"]
+    assert client.calls == [messages, messages]
+    assert all(thread != QThread.currentThread() for thread in client.threads)
+    assert ["요약을 다시 만들었어요.", "info"] in list(notices)
+    _assert_nothing_saved(tmp_path)
+    summary_bridge.cancel_summary_review()
+    assert list(finished) == [["auto", "cancelled"]]
+    assert len(summary_bridge.conversation_buffer) == 4

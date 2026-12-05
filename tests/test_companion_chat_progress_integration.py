@@ -8,7 +8,7 @@ import pytest
 from src.core.companion.protocol import decode_message, encode_message
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission, mobile_message  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge, bridge as synthetic_bridge  # noqa: F401
+from tests.bridge_fixtures import bridge as synthetic_bridge  # noqa: F401
 from tests.test_companion_edit_reroll import command, completed_pair
 from tests.test_companion_tts_routing import routed_bridge, stream_reply, wire  # noqa: F401
 

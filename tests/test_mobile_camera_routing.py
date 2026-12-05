@@ -7,7 +7,6 @@ import pytest
 from src.core.companion.extension_protocol import ExtensionContext
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission, mobile_message  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_screen_input_handoff import handoff, pc  # noqa: F401
 from tests.test_screen_share import capture  # noqa: F401
 

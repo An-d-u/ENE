@@ -231,6 +231,8 @@
   "memory.detail.type": "種類",
   "memory.detail.confidence": "信頼度",
   "memory.detail.migration": "移行状態",
+  "memory.detail.entities": "エンティティ",
+  "memory.detail.importance_reason": "重要理由",
   "memory.detail.important": "重要度",
   "memory.detail.embedding": "埋め込み状態",
   "memory.tuning.title": "メモリ検索設定",

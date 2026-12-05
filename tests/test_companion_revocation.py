@@ -16,7 +16,6 @@ from tests.test_companion_adapter import (
     send_message,
 )  # noqa: F401
 from tests.test_companion_admission import admission, connect, mobile_message  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 
 
 def test_disable_completes_network_wait_without_processing_qt_queue(qt_app):

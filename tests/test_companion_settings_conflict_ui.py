@@ -7,7 +7,7 @@ import pytest
 
 from src.core.companion.character_bridge import CompanionCharacterBridge
 from src.ui.settings_dialog_values import SettingsDialogValuesMixin
-from tests.test_companion_bridge_transcript import bridge as synthetic_bridge  # noqa: F401
+from tests.bridge_fixtures import bridge as synthetic_bridge  # noqa: F401
 from tests.test_companion_character_settings_storage import settings  # noqa: F401
 from tests.test_companion_character_state import CATALOG, state_with_bundle
 from tests.companion_helpers import sample_id

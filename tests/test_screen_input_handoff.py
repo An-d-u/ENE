@@ -10,7 +10,6 @@ from src.core import global_ptt
 from src.core.screen_frame import SCREEN_UNAVAILABLE_HINT, ScreenFrame
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission, mobile_message  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_companion_edit_reroll import command
 from tests.test_companion_pc_ui import run_case, run_pc_entry_case
 

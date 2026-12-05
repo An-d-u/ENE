@@ -3,9 +3,11 @@
 from google import genai as _google_genai  # noqa: F401
 import pytest
 
+from tests.bridge_fixtures import bridge, offline_chat_bridge  # noqa: F401
+
 
 @pytest.fixture(scope="session", autouse=True)
-def _shared_qt_application():
+def qt_application():
     """실제 앱처럼 Qt 앱 객체를 하나만 소유해 시험 사이의 파괴·재생성을 막는다."""
     import os
     from PyQt6.QtCore import Qt

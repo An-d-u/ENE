@@ -11,7 +11,7 @@ from tests.companion_helpers import sample_id
 from tests.test_companion_audio_buffer import wav
 from tests.test_companion_gateway import harness
 from tests.test_companion_media_http import media_connection
-from tests.test_companion_bridge_transcript import bridge as synthetic_bridge  # noqa: F401
+from tests.bridge_fixtures import bridge as synthetic_bridge  # noqa: F401
 
 
 @pytest.fixture

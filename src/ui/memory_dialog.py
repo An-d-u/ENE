@@ -106,6 +106,7 @@ class MemoryDialog(QDialog):
         self._show_only_important = False
         self._sort_descending = True
         self._item_frames: dict[str, QFrame] = {}
+        self._detail_labels: dict[str, QLabel] = {}
         self._loading_settings = False
         self._source_filter_value = "all"
         self._type_filter_value = "all"
@@ -145,6 +146,8 @@ class MemoryDialog(QDialog):
         """현재 언어 설정에 맞춰 메모리 관리 UI 문구를 다시 적용한다."""
         t = self._translate
         self.setWindowTitle(t("memory.window.title"))
+        for translation_key, label in self._detail_labels.items():
+            label.setText(t(translation_key))
         self.search_input.setPlaceholderText(t("memory.search.placeholder"))
         self.important_filter_btn.setText(t("memory.filter.important_only"))
         self.sort_button.setText(self._sort_button_text())
@@ -580,25 +583,25 @@ class MemoryDialog(QDialog):
             details.hide()
             layout.addWidget(self.detail_toggle, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(details)
-        time_row, self.inspector_time_value = self._key_value_row(t("memory.detail.time"))
+        time_row, self.inspector_time_value = self._key_value_row("memory.detail.time")
         fields.addWidget(time_row)
-        source_row, self.inspector_source_value = self._key_value_row(t("memory.detail.source_count"))
+        source_row, self.inspector_source_value = self._key_value_row("memory.detail.source_count")
         fields.addWidget(source_row)
-        memory_source_row, self.inspector_memory_source_value = self._key_value_row(t("memory.detail.source"))
+        memory_source_row, self.inspector_memory_source_value = self._key_value_row("memory.detail.source")
         fields.addWidget(memory_source_row)
-        memory_type_row, self.inspector_memory_type_value = self._key_value_row(t("memory.detail.type"))
+        memory_type_row, self.inspector_memory_type_value = self._key_value_row("memory.detail.type")
         fields.addWidget(memory_type_row)
-        confidence_row, self.inspector_confidence_value = self._key_value_row(t("memory.detail.confidence"))
+        confidence_row, self.inspector_confidence_value = self._key_value_row("memory.detail.confidence")
         fields.addWidget(confidence_row)
-        migration_row, self.inspector_migration_value = self._key_value_row(t("memory.detail.migration"))
+        migration_row, self.inspector_migration_value = self._key_value_row("memory.detail.migration")
         fields.addWidget(migration_row)
-        entities_row, self.inspector_entities_value = self._key_value_row(t("memory.detail.entities"))
+        entities_row, self.inspector_entities_value = self._key_value_row("memory.detail.entities")
         fields.addWidget(entities_row)
-        importance_reason_row, self.inspector_importance_reason_value = self._key_value_row(t("memory.detail.importance_reason"))
+        importance_reason_row, self.inspector_importance_reason_value = self._key_value_row("memory.detail.importance_reason")
         fields.addWidget(importance_reason_row)
-        important_row, self.inspector_important_value = self._key_value_row(t("memory.detail.important"))
+        important_row, self.inspector_important_value = self._key_value_row("memory.detail.important")
         fields.addWidget(important_row)
-        embedding_row, self.inspector_embedding_value = self._key_value_row(t("memory.detail.embedding"))
+        embedding_row, self.inspector_embedding_value = self._key_value_row("memory.detail.embedding")
         fields.addWidget(embedding_row)
 
         action_row = QHBoxLayout()
@@ -766,13 +769,14 @@ class MemoryDialog(QDialog):
         label.setObjectName(object_name)
         return label
 
-    def _key_value_row(self, key_text: str) -> tuple[QWidget, QLabel]:
+    def _key_value_row(self, translation_key: str) -> tuple[QWidget, QLabel]:
         widget = QWidget()
         layout = QHBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
 
-        key = QLabel(key_text)
+        key = QLabel(self._translate(translation_key))
+        self._detail_labels[translation_key] = key
         key.setObjectName("KeyValueLabel")
         layout.addWidget(key)
         layout.addStretch()

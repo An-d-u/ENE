@@ -9,7 +9,6 @@ import pytest
 from src.core.companion.protocol import decode_message, encode_message
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission, mobile_message  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_companion_edit_reroll import completed_pair, state, command
 from tests.test_companion_error_recovery import fail_worker, prepare_failure
 

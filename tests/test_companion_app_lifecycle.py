@@ -18,7 +18,6 @@ from src.core.companion.network import Endpoint
 from tests.companion_helpers import NoDiscovery
 from src.core.companion.tls_identity import TrustAnchor, utc_now
 from src.core.settings import Settings
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_companion_dialog import qt_app, spin  # noqa: F401
 from tests.test_life_record_app_lifecycle import _shutdown_app
 from tests.companion_helpers import LoopbackClient, sample_id

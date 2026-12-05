@@ -7,7 +7,6 @@ import pytest
 
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission, mobile_message  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 
 
 def state(bridge):

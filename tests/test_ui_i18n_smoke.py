@@ -1,5 +1,4 @@
 import json
-import re
 import sys
 import types
 from contextlib import contextmanager
@@ -7,9 +6,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PyQt6.QtCore import QDate, QEvent, Qt
-from PyQt6.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGroupBox, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTabWidget, QWidget
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QDate, QEvent, Qt, pyqtSignal
+from PyQt6.QtQml import QJSEngine
+from PyQt6.QtTest import QSignalSpy, QTest
+from PyQt6.QtWidgets import (
+    QApplication, QCalendarWidget, QCheckBox, QComboBox, QFrame, QGroupBox, QLabel,
+    QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+    QTableView, QTabWidget, QWidget,
+)
 
 from src.core.i18n import configure_i18n
 from src.core.tray_icon import TrayIcon
@@ -21,6 +25,7 @@ from src.ui.profile_dialog import ProfileDialog
 from src.ui.topic_memory_mindmap import TopicMemoryMindmapPanel
 
 
+_BUNDLED_LOCALES = Path(__file__).resolve().parents[1] / "src" / "locales"
 _QAPP = None
 QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
 
@@ -243,15 +248,6 @@ class _DummyGoalBridge:
         self.calls.append(("cancel_goal_item", goal_id, reason))
 
 
-def _write_locales(locales_dir, en_data, ja_data, ko_data=None):
-    (locales_dir / "en.json").write_text(json.dumps(en_data, ensure_ascii=False), encoding="utf-8-sig")
-    (locales_dir / "ja.json").write_text(json.dumps(ja_data, ensure_ascii=False), encoding="utf-8-sig")
-    (locales_dir / "ko.json").write_text(
-        json.dumps(ko_data or {}, ensure_ascii=False),
-        encoding="utf-8-sig",
-    )
-
-
 def _load_app_class():
     stubbed_modules = {
         "src.ui.settings_dialog": {"SettingsDialog": type("SettingsDialog", (), {})},
@@ -273,18 +269,6 @@ def _load_app_class():
             else:
                 sys.modules[module_name] = previous
     return ENEApplication
-
-
-def _read_web_runtime_script_text(assets_root: Path) -> str:
-    html = (assets_root / "index.html").read_text(encoding="utf-8-sig")
-    script_paths = re.findall(r'<script src="([^"]+\.js)"></script>', html)
-    runtime_paths = [
-        path for path in script_paths
-        if not path.startswith("lib/") and not path.startswith("qrc:")
-    ]
-    if runtime_paths:
-        return "\n".join((assets_root / path).read_text(encoding="utf-8-sig") for path in runtime_paths)
-    return (assets_root / "script.js").read_text(encoding="utf-8-sig")
 
 
 def test_topic_memory_mindmap_panel_renders_topics_and_filters_locally():
@@ -548,52 +532,25 @@ def _stub_prompt_module():
             sys.modules["src.ai.prompt"] = previous_prompt_module
 
 
-def test_tts_output_device_items_prioritize_default_and_mark_current():
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
+@pytest.mark.parametrize("selected, expected", [
+    ("usb", [("", "시스템 기본 장치"), ("speaker", "Studio speaker (기본)"),
+             ("usb", "USB DAC (현재 사용 중)")]),
+    ("", [("", "시스템 기본 장치 (현재 사용 중)"), ("speaker", "Studio speaker (기본)"), ("usb", "USB DAC")]),
+    ("missing", [("", "시스템 기본 장치"), ("speaker", "Studio speaker (기본)"), ("usb", "USB DAC"),
+                 ("missing", "저장된 장치 (현재 없음, 현재 사용 중): missing")]),
+])
+def test_saved_and_available_output_devices_are_selectable(open_localized_settings, monkeypatch, selected, expected):
+    from src.core.audio_player import AudioPlayer
 
-        items = SettingsDialog._build_tts_output_device_items(
-            [
-                {"id": "usb", "name": "USB DAC", "is_default": False},
-                {"id": "speaker", "name": "Speakers", "is_default": True},
-                {"id": "hdmi", "name": "HDMI", "is_default": False},
-            ],
-            "hdmi",
-        )
-
-        assert items == [
-            ("시스템 기본 장치", ""),
-            ("Speakers (기본)", "speaker"),
-            ("HDMI (현재 사용 중)", "hdmi"),
-            ("USB DAC", "usb"),
-        ]
-
-
-def test_tts_output_device_items_mark_system_default_as_current_when_unset():
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-
-        items = SettingsDialog._build_tts_output_device_items(
-            [{"id": "speaker", "name": "Speakers", "is_default": True}],
-            "",
-        )
-
-        assert items == [
-            ("시스템 기본 장치 (현재 사용 중)", ""),
-            ("Speakers (기본)", "speaker"),
-        ]
-
-
-def test_tts_output_device_items_keep_missing_saved_device_visible():
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-
-        items = SettingsDialog._build_tts_output_device_items(
-            [{"id": "speaker", "name": "Speakers", "is_default": True}],
-            "missing-device",
-        )
-
-        assert items[-1] == ("저장된 장치 (현재 없음, 현재 사용 중): missing-device", "missing-device")
+    monkeypatch.setattr(AudioPlayer, "list_output_devices", lambda: [
+        {"id": "usb", "name": "USB DAC", "is_default": False},
+        {"id": "speaker", "name": "Studio speaker", "is_default": True},
+    ])
+    dialog = open_localized_settings(tts_output_device_id=selected)
+    dialog.focus_section("tts")
+    devices, = [combo for combo in _visible_widgets(dialog, QComboBox) if combo.findData("speaker") >= 0]
+    assert [(devices.itemData(i), devices.itemText(i)) for i in range(devices.count())] == expected
+    assert devices.currentData() == selected
 
 
 def test_settings_dialog_read_text_file_uses_app_paths_bridge(tmp_path, monkeypatch):
@@ -635,120 +592,142 @@ def test_settings_dialog_write_text_file_uses_app_paths_bridge(tmp_path, monkeyp
         assert calls == [(runtime_path, "a\nb", "utf-8")]
 
 
-def test_settings_dialog_translates_metadata_in_english():
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="en", locales_dir=locales_dir, system_locale="ko_KR")
+@pytest.fixture(autouse=True)
+def isolated_ui_paths(tmp_path, monkeypatch):
+    """사용자 저장소, 오디오 장치 및 외부 프롬프트를 합성 데이터로 격리한다."""
+    for variable in ("ENE_USER_DATA_DIR", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME"):
+        monkeypatch.setenv(variable, str(tmp_path / variable))
 
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
+    from src.ai import prompt_config
+    from src.core.audio_player import AudioPlayer
+    from src.ui import settings_dialog
 
+    monkeypatch.setattr(AudioPlayer, "list_output_devices", lambda: [
+        {"id": "speaker", "name": "Studio speaker", "is_default": True}
+    ])
+    monkeypatch.setattr(prompt_config, "load_prompt_config", lambda: {
+        "base_system_prompt": "", "sub_prompt_body": "", "emotions": [], "emotion_guides": {},
+    })
+    monkeypatch.setattr(prompt_config, "load_life_world_prompt", lambda: "")
+    if settings_dialog.tiktoken is not None:
+        monkeypatch.setattr(settings_dialog.tiktoken, "get_encoding", lambda _name: None)
+
+
+@pytest.fixture
+def open_localized_settings():
+    from src.ui.settings_dialog import SettingsDialog
+
+    configure_i18n(language="ko", locales_dir=_BUNDLED_LOCALES, system_locale="ko_KR")
+    dialogs = []
+
+    def open_dialog(*, memory_manager=None, **settings):
         dialog = SettingsDialog(
             {
-                "ui_language": "en",
-                "llm_provider": "gemini",
-                "tts_provider": "gpt_sovits_http",
-                "enable_tts": True,
-            }
+                "ui_language": "ko", "enable_tts": True, "llm_provider": "gemini",
+                "tts_provider": "gpt_sovits_http", **settings,
+            },
+            memory_manager=memory_manager,
+            bridge=SimpleNamespace(ene_profile=_DummyEneProfile(), parent=lambda: None),
         )
+        dialogs.append(dialog)
+        dialog.show()
+        return dialog
 
-        gemini_index = dialog.llm_provider_combo.findData("gemini")
-        browser_tts_index = dialog.tts_provider_combo.findData("browser_speech")
-
-        assert dialog.windowTitle() == "ENE Settings"
-        assert dialog._theme_preset_frames["light"].toolTip() == (
-            "Balanced bright neutral palette for both settings and chat surfaces. · Currently selected"
-        )
-        assert dialog._theme_variant_titles["light_classic"].text() == "Clean Blue"
-        assert dialog._theme_variant_frames["light_classic"].toolTip() == (
-            "Balanced bright neutral palette for everyday use. · Click to apply"
-        )
-        assert dialog.llm_provider_combo.itemText(gemini_index) == "Google Gemini API"
-        assert dialog.tts_provider_combo.itemText(browser_tts_index) == "Browser Speech"
-        assert dialog.tts_provider_hint_label.text() == "Local or remote GPT-SoVITS server that uses reference audio and prompt text."
-
-        dialog.close()
-
-
-def _collect_widget_texts(root):
-    texts = []
-    for label in root.findChildren(QLabel):
-        texts.append(label.text())
-    for button in root.findChildren(QPushButton):
-        texts.extend([button.text(), button.toolTip()])
-    for group in root.findChildren(QGroupBox):
-        texts.append(group.title())
-    for check in root.findChildren(QCheckBox):
-        texts.append(check.text())
-    for combo in root.findChildren(QComboBox):
-        texts.append(combo.placeholderText())
-        for index in range(combo.count()):
-            texts.append(combo.itemText(index))
-    for line_edit in root.findChildren(QLineEdit):
-        texts.append(line_edit.placeholderText())
-        texts.append(line_edit.text())
-    for plain_text in root.findChildren(QPlainTextEdit):
-        texts.append(plain_text.placeholderText())
-    for spin_box in root.findChildren(QSpinBox):
-        texts.extend([spin_box.text(), spin_box.suffix(), spin_box.specialValueText()])
-    for double_spin_box in root.findChildren(QDoubleSpinBox):
-        texts.extend([double_spin_box.text(), double_spin_box.suffix(), double_spin_box.specialValueText()])
-    return [text for text in texts if text]
-
-
-def test_settings_dialog_translates_known_korean_leftovers_in_english_and_japanese(monkeypatch):
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    leftover_texts = [
-        "재생",
-        "합성 파라미터",
-        "출력 장치:",
-        "볼륨:",
-        "속도:",
-        "자르기:",
-        "시스템 기본 장치",
-        "현재 사용 중",
-        "기본)",
-        "cut0 - 자르지 않음",
-        "cut1 - 네 문장씩",
-        "cut2 - 50자씩",
-        "cut3 - 중국어 마침표",
-        "cut4 - 영어 마침표",
-        "cut5 - 문장부호 기준",
-        "체크 파일당 최대 글자 수:",
-        "체크 파일 전체 최대 글자 수:",
-        " 자",
-        "프롬프트 Markdown 로드 완료",
-        "프롬프트 Markdown 저장 완료",
-    ]
-
-    monkeypatch.setattr(
-        "src.ui.settings_dialog_tts.AudioPlayer.list_output_devices",
-        lambda: [{"id": "speaker", "name": "Speakers", "is_default": True}],
-    )
-
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-
-        for language in ("en", "ja"):
-            configure_i18n(language=language, locales_dir=locales_dir, system_locale="ko_KR")
-            dialog = SettingsDialog(
-                {
-                    "ui_language": language,
-                    "llm_provider": "gemini",
-                    "tts_provider": "gpt_sovits_http",
-                    "enable_tts": True,
-                }
-            )
-            for index in range(dialog.content_stack.count()):
-                dialog.content_stack.setCurrentIndex(index)
-            dialog._refresh_tts_output_devices("")
-
-            text_blob = "\n".join(_collect_widget_texts(dialog))
-            for leftover in leftover_texts:
-                assert leftover not in text_blob
-
+    yield open_dialog
+    for dialog in dialogs:
+        if dialog.isVisible():
             dialog.close()
+        dialog.deleteLater()
+
+
+def _visible_widgets(root, widget_type):
+    return [widget for widget in root.findChildren(widget_type) if widget.isVisible()]
+
+
+def _visible_control(root, widget_type, text):
+    matches = [
+        widget for widget in _visible_widgets(root, widget_type)
+        if text in (widget.text(), widget.accessibleName())
+    ]
+    assert len(matches) == 1, f"화면에서 {text!r} 컨트롤 {len(matches)}개를 찾았습니다."
+    return matches[0]
+
+
+def _labeled_combo(root, label):
+    combo = _visible_control(root, QLabel, label).buddy()
+    assert isinstance(combo, QComboBox) and combo.isEnabled()
+    return combo
+
+
+def _select_visible_tab(root, title):
+    choices = [
+        (tabs, i) for tabs in _visible_widgets(root, QTabWidget)
+        for i in range(tabs.count()) if tabs.tabText(i) == title
+    ]
+    assert len(choices) == 1, f"화면에서 {title!r} 탭 {len(choices)}개를 찾았습니다."
+    tabs, index = choices[0]
+    tabs.setCurrentIndex(index)
+    return tabs
+
+
+def test_settings_dialog_translates_metadata_in_english(open_localized_settings):
+    dialog = open_localized_settings(ui_language="en")
+    assert dialog.windowTitle() == "ENE Settings"
+    dialog.focus_section("theme")
+    light = _visible_control(dialog, QPushButton, "Light")
+    assert light.isChecked() and "Currently selected" in light.toolTip()
+    palette = _visible_control(dialog, QPushButton, "Clean Blue")
+    assert "bright neutral palette" in palette.toolTip()
+    palette.click()
+    assert palette.isChecked()
+
+    dialog.focus_section("llm")
+    assert any(combo.currentText() == "Google Gemini API" for combo in _visible_widgets(dialog, QComboBox))
+    assert "API key for the selected provider" in [w.placeholderText() for w in _visible_widgets(dialog, QLineEdit)]
+    dialog.focus_section("model")
+    assert any(
+        edit.placeholderText().startswith("e.g.") and edit.placeholderText().endswith(".model3.json")
+        for edit in _visible_widgets(dialog, QLineEdit)
+    )
+    dialog.focus_section("tts")
+    provider = _labeled_combo(dialog, "Provider:")
+    assert provider.findText("Browser Speech") >= 0
+    assert any("GPT-SoVITS" in label.text() and "reference audio" in label.text()
+               for label in _visible_widgets(dialog, QLabel))
+
+
+@pytest.mark.parametrize(
+    "language, playback, sampling, split_label, splits, current_device, notes, limits, suffix, prompt_status",
+    [
+        ("en", "Playback", "Synthesis parameters", "Split:",
+         ("No split", "four sentences", "50 characters", "Chinese period", "English period", "Punctuation"),
+         "System default device (current)", "Goals & notes",
+         ("Max characters per checked file:", "Max total checked-file characters:"), " chars", "Prompt Markdown loaded"),
+        ("ja", "再生", "合成パラメータ", "分割:",
+         ("分割しない", "4文ごと", "50文字ごと", "中国語の句点", "英語のピリオド", "句読点"),
+         "システム既定のデバイス (使用中)", "目標・ノート",
+         ("チェック済みファイルごとの最大文字数:", "チェック済みファイル全体の最大文字数:"), " 文字", "プロンプト Markdown 読み込み完了"),
+    ],
+)
+def test_voice_note_and_prompt_sections_show_selected_language(
+    open_localized_settings, language, playback, sampling, split_label, splits, current_device, notes, limits, suffix, prompt_status,
+):
+    dialog = open_localized_settings(ui_language=language)
+    dialog.focus_section("tts")
+    assert {playback, sampling} <= {group.title() for group in _visible_widgets(dialog, QGroupBox)}
+    split = _labeled_combo(dialog, split_label)
+    for index, meaning in enumerate(splits):
+        option = split.findData(f"cut{index}")
+        assert option >= 0 and meaning in split.itemText(option)
+    devices, = [combo for combo in _visible_widgets(dialog, QComboBox) if combo.findData("speaker") >= 0]
+    assert devices.currentText() == current_device
+    dialog.focus_section("behavior")
+    _select_visible_tab(dialog, notes)
+    for label in limits:
+        assert _visible_control(dialog, QLabel, label).buddy().suffix() == suffix
+    dialog.focus_section("prompt")
+    QApplication.processEvents()
+    assert prompt_status in {label.text() for label in _visible_widgets(dialog, QLabel)}
 
 
 def test_settings_dialog_default_size_fits_available_screen():
@@ -1310,126 +1289,71 @@ def test_settings_dialog_does_not_apply_openai_gpt_5_6_policy_to_custom_api(monk
             dialog.close()
 
 
-def test_settings_dialog_retranslates_openai_reasoning_controls(monkeypatch):
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-    expected_by_language = {
-        "ko": (
-            "추론 강도:",
-            ["사용 안 함", "낮음", "보통", "높음", "매우 높음", "최대"],
-            "GPT-5.6에서는 Temperature와 Top P를 전송하지 않고 추론 강도를 사용합니다.",
-        ),
-        "en": (
-            "Reasoning Effort:",
-            ["None", "Low", "Medium", "High", "Extra High", "Maximum"],
-            "GPT-5.6 does not send Temperature or Top P and uses Reasoning Effort instead.",
-        ),
-        "ja": (
-            "推論強度:",
-            ["なし", "低", "中", "高", "非常に高い", "最大"],
-            "GPT-5.6ではTemperatureとTop Pを送信せず、推論強度を使用します。",
-        ),
-    }
-
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-
-        monkeypatch.setattr(SettingsDialog, "_load_prompt_configuration", lambda self: None)
-        dialog = SettingsDialog(
-            {
-                "ui_language": "ko",
-                "llm_provider": "openai",
-                "llm_models": {"openai": "gpt-5.6-sol"},
-                "tts_provider": "gpt_sovits_http",
-            }
-        )
-
-        try:
-            for language, (label, options, hint) in expected_by_language.items():
-                language_index = dialog.ui_language_combo.findData(language)
-                dialog.ui_language_combo.setCurrentIndex(language_index)
-
-                assert dialog.llm_reasoning_effort_label.text() == label
-                assert [
-                    dialog.llm_reasoning_effort_combo.itemText(index)
-                    for index in range(dialog.llm_reasoning_effort_combo.count())
-                ] == options
-                assert dialog.llm_gpt_5_6_hint.text() == hint
-        finally:
-            dialog.close()
+def test_settings_dialog_retranslates_openai_reasoning_controls(open_localized_settings):
+    dialog = open_localized_settings(llm_provider="openai", llm_models={"openai": "gpt-5.6-sol"})
+    selectors = (
+        ("한국어", "UI 언어:", "추론 강도:", ["사용 안 함", "낮음", "보통", "높음", "매우 높음", "최대"], "추론 강도"),
+        ("영어", "UI 언어:", "Reasoning Effort:", ["None", "Low", "Medium", "High", "Extra High", "Maximum"], "Reasoning Effort"),
+        ("Japanese", "UI language:", "推論強度:", ["なし", "低", "中", "高", "非常に高い", "最大"], "推論強度"),
+    )
+    for choice, language_label, reasoning_label, levels, hint in selectors:
+        dialog.focus_section("window")
+        _labeled_combo(dialog, language_label).setCurrentText(choice)
+        dialog.focus_section("llm")
+        reasoning = _labeled_combo(dialog, reasoning_label)
+        assert [reasoning.itemText(index) for index in range(reasoning.count())] == levels
+        assert any(all(part in label.text() for part in ("Temperature", "Top P", hint))
+                   for label in _visible_widgets(dialog, QLabel))
 
 
-def test_openai_reasoning_translation_keys_match_across_locales():
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    model_groups = {
-        language: json.loads((locales_dir / f"{language}.json").read_text(encoding="utf-8-sig"))["settings"][
-            "llm"
-        ]["model_group"]
-        for language in ("ko", "en", "ja")
-    }
+@pytest.mark.parametrize(
+    ("choice", "language", "enabled", "lipsync", "voice_input", "input_label", "japanese", "save"),
+    [
+        ("한국어", "ko", True, "viseme 립싱크", "음성 입력 (PTT)", "입력 언어:", "일본어", "변경사항 저장"),
+        ("영어", "en", False, "Viseme Lip Sync", "Voice input (PTT)", "Input language:", "Japanese", "Save Changes"),
+        ("일본어", "ja", True, "ビセム リップシンク", "音声入力 (PTT)", "入力言語:", "日本語", "変更を保存"),
+    ],
+)
+def test_settings_dialog_saves_language_and_voice_choices(
+    open_localized_settings, choice, language, enabled, lipsync, voice_input, input_label, japanese, save,
+):
+    from src.core.settings import Settings
 
-    assert {tuple(model_group["reasoning_effort"]) for model_group in model_groups.values()} == {
-        ("label", "options")
-    }
-    assert {tuple(model_group["reasoning_effort"]["options"]) for model_group in model_groups.values()} == {
-        ("none", "low", "medium", "high", "xhigh", "max")
-    }
-    assert all(isinstance(model_group["gpt_5_6_hint"], str) for model_group in model_groups.values())
+    store = Settings()
+    def persist(values, _baseline):
+        store.update(values)
+        store.save()
+        return {"status": "accepted"}
 
+    dialog = open_localized_settings(viseme_lipsync_enabled=enabled, stt_language="en")
+    dialog.set_save_handler(persist)
+    changes = QSignalSpy(dialog.settings_changed)
+    cancelled = QSignalSpy(dialog.settings_cancelled)
+    _labeled_combo(dialog, "UI 언어:").setCurrentText(choice)
+    dialog.focus_section("tts")
+    toggle = _visible_control(dialog, QCheckBox, lipsync)
+    assert toggle.isChecked() == enabled
+    if language == "ko":
+        assert _visible_control(dialog, QCheckBox, "TTS 활성화").isChecked()
+    toggle.click()
+    _select_visible_tab(dialog, voice_input)
+    microphone = _labeled_combo(dialog, input_label)
+    assert microphone.currentData() == "en"
+    assert {microphone.itemData(i) for i in range(microphone.count())} == {"ko", "en", "ja"}
+    microphone.setCurrentText(japanese)
+    assert not changes
+    _visible_control(dialog, QPushButton, save).click()
 
-def test_settings_dialog_loads_and_saves_viseme_lipsync_toggle(monkeypatch):
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-
-        monkeypatch.setattr(SettingsDialog, "_load_prompt_configuration", lambda self: None)
-
-        dialog = SettingsDialog(
-            {
-                "ui_language": "ko",
-                "llm_provider": "gemini",
-                "tts_provider": "gpt_sovits_http",
-                "enable_tts": True,
-                "viseme_lipsync_enabled": True,
-            }
-        )
-
-        assert dialog.viseme_lipsync_enabled_check.isChecked() is True
-
-        dialog.viseme_lipsync_enabled_check.setChecked(False)
-        values = dialog._get_current_values()
-        assert values["viseme_lipsync_enabled"] is False
-
-        dialog.close()
-
-
-def test_settings_dialog_initializes_viseme_lipsync_toggle_unchecked_when_disabled(monkeypatch):
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-
-        monkeypatch.setattr(SettingsDialog, "_load_prompt_configuration", lambda self: None)
-
-        dialog = SettingsDialog(
-            {
-                "ui_language": "ko",
-                "llm_provider": "gemini",
-                "tts_provider": "gpt_sovits_http",
-                "enable_tts": True,
-                "viseme_lipsync_enabled": False,
-            }
-        )
-
-        assert dialog.viseme_lipsync_enabled_check.isChecked() is False
-
-        dialog.close()
+    assert len(changes) == 1 and not cancelled and not dialog.isVisible()
+    expected = {"ui_language": language, "stt_language": "ja", "viseme_lipsync_enabled": not enabled}
+    reloaded = Settings()
+    assert {key: changes[0][0][key] for key in expected} == expected
+    assert {key: reloaded.get(key) for key in expected} == expected
+    reopened = open_localized_settings(**reloaded.config)
+    reopened.focus_section("tts")
+    assert _visible_control(reopened, QCheckBox, lipsync).isChecked() == (not enabled)
+    _select_visible_tab(reopened, voice_input)
+    assert _labeled_combo(reopened, input_label).currentText() == japanese
 
 
 def test_settings_dialog_loads_saves_and_disables_goal_controls(monkeypatch):
@@ -1621,212 +1545,18 @@ def test_settings_dialog_renders_goal_items_and_calls_bridge_handlers(monkeypatc
         dialog.close()
 
 
-def test_settings_dialog_translates_viseme_lipsync_toggle_label_in_english(monkeypatch):
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="en", locales_dir=locales_dir, system_locale="ko_KR")
-
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-
-        monkeypatch.setattr(SettingsDialog, "_load_prompt_configuration", lambda self: None)
-
-        dialog = SettingsDialog(
-            {
-                "ui_language": "en",
-                "llm_provider": "gemini",
-                "tts_provider": "gpt_sovits_http",
-                "enable_tts": True,
-            }
-        )
-
-        assert dialog.viseme_lipsync_enabled_check.text() == "Viseme Lip Sync"
-
-        dialog.close()
-
-
-def test_settings_dialog_translates_viseme_lipsync_toggle_label_in_korean(monkeypatch):
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-
-        monkeypatch.setattr(SettingsDialog, "_load_prompt_configuration", lambda self: None)
-
-        dialog = SettingsDialog(
-            {
-                "ui_language": "ko",
-                "llm_provider": "gemini",
-                "tts_provider": "gpt_sovits_http",
-                "enable_tts": True,
-            }
-        )
-
-        assert dialog.viseme_lipsync_enabled_check.text() == "viseme 립싱크"
-
-        dialog.close()
-
-
-def test_korean_locale_includes_viseme_lipsync_key():
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    ko_locale = json.loads((locales_dir / "ko.json").read_text(encoding="utf-8-sig"))
-
-    assert ko_locale["settings"]["tts"]["overview"]["viseme_lipsync"] == "viseme 립싱크"
-
-
-def test_korean_locale_uses_general_tts_enable_label():
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    ko_locale = json.loads((locales_dir / "ko.json").read_text(encoding="utf-8-sig"))
-
-    assert ko_locale["settings"]["tts"]["overview"]["enable"] == "TTS 활성화"
-    assert "일본어 응답" not in ko_locale["settings"]["tts"]["overview"]["enable"]
-
-
-def test_life_record_settings_describe_summary_anchored_timing():
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    expected = {
-        "ko": {
-            "label": "세션 종료 후 최소 시간:",
-            "hint_parts": (
-                "승인·저장된 요약",
-                "세션이 종료된 시점부터",
-                "첫 일반 메시지",
-            ),
-        },
-        "en": {
-            "label": "Minimum time after session end:",
-            "hint_parts": (
-                "approved, saved summary",
-                "from the end of a session",
-                "first normal message",
-            ),
-        },
-        "ja": {
-            "label": "セッション終了後の最小時間:",
-            "hint_parts": (
-                "承認・保存された要約",
-                "セッションが終了した時点から",
-                "最初の通常メッセージ",
-            ),
-        },
-    }
-
-    for language, language_expected in expected.items():
-        locale = json.loads(
-            (locales_dir / f"{language}.json").read_text(encoding="utf-8-sig")
-        )
-        life_records = locale["settings"]["behavior"]["life_records"]
-        assert life_records["min_inactive"]["label"] == language_expected["label"]
-        assert all(part in life_records["hint"] for part in language_expected["hint_parts"])
-
-
-def test_settings_dialog_translates_viseme_lipsync_toggle_label_in_japanese(monkeypatch):
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="ja", locales_dir=locales_dir, system_locale="ko_KR")
-
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-
-        monkeypatch.setattr(SettingsDialog, "_load_prompt_configuration", lambda self: None)
-
-        dialog = SettingsDialog(
-            {
-                "ui_language": "ja",
-                "llm_provider": "gemini",
-                "tts_provider": "gpt_sovits_http",
-                "enable_tts": True,
-            }
-        )
-
-        assert dialog.viseme_lipsync_enabled_check.text() == "ビセム リップシンク"
-
-        dialog.close()
-
-
-def test_settings_dialog_exposes_language_selector_and_translated_static_strings(monkeypatch):
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="en", locales_dir=locales_dir, system_locale="ko_KR")
-
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-        monkeypatch.setattr(SettingsDialog, "_load_prompt_configuration", lambda self: None)
-
-        dialog = SettingsDialog(
-            {
-                "ui_language": "en",
-                "llm_provider": "gemini",
-                "tts_provider": "gpt_sovits_http",
-                "enable_tts": True,
-            }
-        )
-
-        dialog._ensure_lazy_tab_loaded("prompt")
-        dialog._ensure_lazy_tab_loaded("memory")
-        dialog._ensure_lazy_tab_loaded("topic_memory")
-
-        assert dialog.ui_language_combo.currentData() == "en"
-        assert [dialog.ui_language_combo.itemData(index) for index in range(dialog.ui_language_combo.count())] == [
-            "auto",
-            "ko",
-            "en",
-            "ja",
-        ]
-        assert dialog.ptt_language_combo.currentData() == "ko"
-        assert [dialog.ptt_language_combo.itemData(index) for index in range(dialog.ptt_language_combo.count())] == [
-            "ko",
-            "en",
-            "ja",
-        ]
-        assert dialog.ui_language_combo.itemText(0) == "System default"
-        assert dialog.ptt_language_combo.itemText(0) == "Korean"
-        assert dialog._get_current_values()["ui_language"] == "en"
-        assert dialog._get_current_values()["stt_language"] == "ko"
-        assert dialog.content_header_title.text() == "Window Settings"
-        assert dialog.content_header_meta.text() == "Window position, size, and language."
-        assert {"General", "Emotion List and Usage Guide"}.issubset(
-            {group.title() for group in dialog.findChildren(QGroupBox)}
-        )
-        assert {button.text() for button in dialog.findChildren(QPushButton)} >= {
-            "Cancel",
-            "Save Changes",
-            "New Emotion",
-            "Apply to List",
-            "Reload",
-        }
-        assert dialog.llm_api_key_edit.placeholderText() == "API key for the selected provider"
-        assert dialog.model_json_path_edit.placeholderText() == "e.g. assets/live2d_models/hiyori/runtime/hiyori_pro_t11.model3.json"
-        assert dialog.emotion_name_input.placeholderText() == "Emotion key (e.g. shy)"
-        assert dialog.memory_search_recent_turns_spin.suffix() == " turns"
-        assert dialog.memory_search_recent_turns_spin.specialValueText() == "Current message only"
-        assert "Emotion List and Usage Guide" in {group.title() for group in dialog.findChildren(QGroupBox)}
-        assert {"Memory Search Range", "Memory", "Topic Memory"}.issubset(
-            {label.text() for label in dialog.findChildren(QLabel)}
-        )
-        assert "memory" in set(dialog._lazy_tab_index_to_id.values())
-        assert "topic_memory" not in set(dialog._lazy_tab_index_to_id.values())
-        assert dialog._base_prompt_token_label.text().startswith("BASE_SYSTEM_PROMPT tokens:")
-        assert "characters:" in dialog._base_prompt_token_label.text()
-
-        warnings = []
-
-        def fake_warning(parent, title, text):
-            warnings.append((title, text))
-
-        monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox.warning", fake_warning)
-        dialog._theme_color_edits["theme_accent_color"].setText("#12")
-        dialog._save_settings()
-
-        assert warnings == [
-            (
-                "Theme color check",
-                "Every theme color must use a 6-digit HEX code in `#RRGGBB` format.",
-            )
-        ]
-        dialog.close()
+@pytest.mark.parametrize(("language", "tab", "label", "meaning"), [
+    ("ko", "감지·기록", "세션 종료 후 최소 시간:", ("승인·저장된 요약", "세션이 종료된 시점부터", "첫 일반 메시지")),
+    ("en", "Detection & logs", "Minimum time after session end:",
+     ("approved, saved summary", "from the end of a session", "first normal message")),
+    ("ja", "検知・記録", "セッション終了後の最小時間:", ("承認・保存された要約", "セッションが終了した時点から", "最初の通常メッセージ")),
+])
+def test_life_record_settings_describe_summary_anchored_timing(open_localized_settings, language, tab, label, meaning):
+    dialog = open_localized_settings(ui_language=language)
+    dialog.focus_section("behavior")
+    _select_visible_tab(dialog, tab)
+    assert isinstance(_visible_control(dialog, QLabel, label).buddy(), QSpinBox)
+    assert any(all(part in text.text() for part in meaning) for text in _visible_widgets(dialog, QLabel))
 
 
 def test_settings_dialog_exposes_web_search_controls_and_saves_tavily_key(monkeypatch):
@@ -1874,34 +1604,6 @@ def test_settings_dialog_exposes_web_search_controls_and_saves_tavily_key(monkey
         assert values["web_search_api_keys"]["tavily"] == "updated-tavily-key"
         assert values["web_search_max_results"] == 6
         assert values["web_search_timeout_sec"] == 22
-
-        dialog.close()
-
-
-def test_settings_dialog_ptt_language_selection_is_saved_to_stt_language():
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
-
-        dialog = SettingsDialog(
-            {
-                "ui_language": "ko",
-                "llm_provider": "gemini",
-                "tts_provider": "gpt_sovits_http",
-                "enable_tts": True,
-                "stt_language": "en",
-            }
-        )
-
-        assert dialog.ptt_language_combo.currentData() == "en"
-
-        dialog.ptt_language_combo.setCurrentIndex(dialog.ptt_language_combo.findData("ja"))
-
-        current_values = dialog._get_current_values()
-        assert current_values["stt_language"] == "ja"
 
         dialog.close()
 
@@ -2667,267 +2369,165 @@ def test_settings_dialog_exposes_ene_thought_context_controls_and_saves_values()
         dialog.close()
 
 
-def test_settings_dialog_language_preview_restores_original_runtime_on_cancel():
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
+def test_settings_dialog_cancels_language_preview_without_saving(open_localized_settings):
     from src.core.i18n import tr
 
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
+    dialog = open_localized_settings()
+    changes = QSignalSpy(dialog.settings_changed)
+    previews = QSignalSpy(dialog.settings_preview)
+    cancelled = QSignalSpy(dialog.settings_cancelled)
+    committed = []
+    dialog.set_save_handler(lambda values, _: committed.append(values) or {"status": "accepted"})
+    selector = _labeled_combo(dialog, "UI 언어:")
+    assert selector.currentText() == "한국어"
+    assert {selector.itemData(i) for i in range(selector.count())} == {"auto", "ko", "en", "ja"}
+    selector.setCurrentText("영어")
 
-        dialog = SettingsDialog(
-            {
-                "ui_language": "ko",
-                "llm_provider": "gemini",
-                "tts_provider": "gpt_sovits_http",
-                "enable_tts": True,
-            },
-            bridge=SimpleNamespace(ene_profile=_DummyEneProfile(), parent=lambda: None),
-        )
+    assert dialog.windowTitle() == "ENE Settings"
+    assert selector.findText("System default") >= 0
+    assert previews and previews[-1][0]["ui_language"] == "en"
+    assert not changes and not committed
+    assert tr("settings.window.title") == "ENE 설정"
+    assert {"Window Settings", "Window position, size, and language."} <= {
+        label.text() for label in _visible_widgets(dialog, QLabel)
+    }
+    assert "General" in {group.title() for group in _visible_widgets(dialog, QGroupBox)}
+    dialog.focus_section("tts")
+    _select_visible_tab(dialog, "Voice input (PTT)")
+    assert _visible_control(dialog, QPushButton, "Set Hotkey").isEnabled()
 
-        assert dialog.content_header_title.text() == "창 설정"
-        assert tr("settings.window.title") == "ENE 설정"
-        popup = dialog._ensure_theme_picker_popup()
-        assert popup.title_label.text() == "색상 선택"
-
-        dialog.ui_language_combo.setCurrentIndex(dialog.ui_language_combo.findData("en"))
-
-        assert dialog.content_header_title.text() == "Window Settings"
-        assert dialog.global_ptt_hotkey_set_button.text() == "Set Hotkey"
-        assert popup.title_label.text() == "Color selection"
-        assert tr("settings.window.title") == "ENE 설정"
-
-        dialog._cancel_settings()
-
-        assert tr("settings.window.title") == "ENE 설정"
+    _visible_control(dialog, QPushButton, "Cancel").click()
+    assert len(cancelled) == 1 and not changes and not committed
+    assert not dialog.isVisible()
+    assert tr("settings.window.title") == "ENE 설정"
+    assert open_localized_settings().windowTitle() == "ENE 설정"
 
 
-def test_settings_dialog_retranslates_prompt_and_profile_lazy_tabs_in_japanese_preview(monkeypatch):
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
+def test_settings_dialog_validates_color_in_english_editor(open_localized_settings):
+    dialog = open_localized_settings(ui_language="en")
+    dialog.focus_section("theme")
+    _visible_control(dialog, QPushButton, "Adjust colors").click()
+    editor = QApplication.activeModalWidget()
+    assert editor and editor.windowTitle() == "Adjust colors"
+    _visible_control(editor, QPushButton, "Accent color").click()
+    picker = QApplication.activePopupWidget()
+    assert picker and "Accent color" in {label.text() for label in _visible_widgets(picker, QLabel)}
+    picker.close()
+    field = next(edit for edit in _visible_widgets(editor, QLineEdit) if edit.isEnabled())
+    original = field.text()
+    apply = _visible_control(editor, QPushButton, "Apply")
+    field.setText("#12")
+    assert not apply.isEnabled()
+    assert any("#RRGGBB" in label.text() and "6-digit" in label.text()
+               for label in _visible_widgets(editor, QLabel))
+    field.setText(original)
+    assert apply.isEnabled()
+    _visible_control(editor, QPushButton, "Cancel").click()
 
-    from src.core.i18n import tr
 
-    with _stub_prompt_module():
-        from src.ui.settings_dialog import SettingsDialog
+def test_settings_dialog_retranslates_open_and_newly_visited_sections(open_localized_settings):
+    dialog = open_localized_settings()
+    dialog.focus_section("profile")
+    QApplication.processEvents()
+    assert "항목 이름" in {edit.placeholderText() for edit in _visible_widgets(dialog, QLineEdit)}
+    assert {"기본 설정", "학습 정보"} <= {group.title() for group in _visible_widgets(dialog, QGroupBox)}
+    dialog.focus_section("window")
+    _labeled_combo(dialog, "UI 언어:").setCurrentText("일본어")
+    assert _labeled_combo(dialog, "UI 言語:").findText("システムの既定値") >= 0
 
-        monkeypatch.setattr(SettingsDialog, "_load_prompt_configuration", lambda self: None)
+    dialog.focus_section("profile")
+    tabs = _select_visible_tab(dialog, "ユーザー/ENE記憶")
+    assert {tabs.tabText(i) for i in range(tabs.count())} == {
+        "長期記憶", "トピック記憶", "ユーザー/ENE記憶", "一緒に過ごした時間",
+    }
+    assert "項目名" in {edit.placeholderText() for edit in _visible_widgets(dialog, QLineEdit)}
+    assert {"基本情報", "好みと苦手", "基本設定", "学習情報"} <= {
+        group.title() for group in _visible_widgets(dialog, QGroupBox)
+    }
+    assert {"メモリ管理", "user_profile.json 読み込み完了", "新しい項目"} <= {
+        label.text() for label in _visible_widgets(dialog, QLabel)
+    }
+    _visible_control(dialog, QPushButton, "整理案を作成")
+    _select_visible_tab(dialog, "長期記憶")
+    assert "メモリ検索範囲" in {label.text() for label in _visible_widgets(dialog, QLabel)}
+    assert any(spin.specialValueText() == "現在のメッセージのみ" and spin.suffix() == " ターン"
+               for spin in _visible_widgets(dialog, QSpinBox))
 
-        dialog = SettingsDialog(
-            {
-                "ui_language": "ko",
-                "llm_provider": "gemini",
-                "tts_provider": "gpt_sovits_http",
-                "enable_tts": True,
-            },
-            bridge=SimpleNamespace(ene_profile=_DummyEneProfile(), parent=lambda: None),
-        )
+    dialog.focus_section("prompt")
+    QApplication.processEvents()
+    assert "感情キー (例: shy)" in {edit.placeholderText() for edit in _visible_widgets(dialog, QLineEdit)}
+    assert "感情一覧と使用ガイド" in {group.title() for group in _visible_widgets(dialog, QGroupBox)}
+    assert "プロンプト Markdown 読み込み完了" in {label.text() for label in _visible_widgets(dialog, QLabel)}
+    assert {"再読み込み", "保存"} <= {button.text() for button in _visible_widgets(dialog, QPushButton)}
+    dialog.focus_section("window")
+    _labeled_combo(dialog, "UI 言語:").setCurrentText("英語")
+    dialog.focus_section("prompt")
+    assert {"New Emotion", "Apply to List", "Reload"} <= {
+        button.text() for button in _visible_widgets(dialog, QPushButton)
+    }
+    assert any("BASE_SYSTEM_PROMPT" in label.text() and "characters:" in label.text()
+               for label in _visible_widgets(dialog, QLabel))
 
-        dialog._ensure_lazy_tab_loaded("profile")
-        dialog._ensure_lazy_tab_loaded("ene_profile")
-        dialog._ensure_lazy_tab_loaded("prompt")
-        dialog._ensure_lazy_tab_loaded("memory")
 
-        assert dialog.basic_info_key_input.placeholderText() == "항목 이름"
-        assert dialog.emotion_name_input.placeholderText() == "감정 키 (예: shy)"
-        assert dialog._prompt_status_label.text() == "로드 대기"
-        assert dialog._profile_status_label.text() == "user_profile.json 로드 완료"
-        assert dialog.fact_timestamp_label.text() == "신규 항목"
-        assert dialog._embedded_ene_profile_panel is not None
-        assert dialog._embedded_ene_profile_panel.core_group.title() == "기본 설정"
-        assert dialog._embedded_ene_profile_panel.fact_group.title() == "학습 정보"
-        assert not hasattr(dialog._embedded_memory_panel, "ene_profile_btn")
-        assert tr("settings.window.title") == "ENE 설정"
+def test_embedded_memory_details_follow_settings_language_preview(open_localized_settings):
+    dialog = open_localized_settings(memory_manager=_DummyMemoryManager([]))
+    dialog.focus_section("memory")
+    QApplication.processEvents()
+    _select_visible_tab(dialog, "장기 기억")
+    _visible_control(dialog, QPushButton, "선택된 기억").click()
+    assert {"관련 항목", "중요한 이유"} <= {label.text() for label in _visible_widgets(dialog, QLabel)}
+    dialog.focus_section("window")
+    _labeled_combo(dialog, "UI 언어:").setCurrentText("일본어")
+    dialog.focus_section("memory")
+    assert {"エンティティ", "重要理由"} <= {label.text() for label in _visible_widgets(dialog, QLabel)}
 
-        dialog.ui_language_combo.setCurrentIndex(dialog.ui_language_combo.findData("ja"))
 
-        memory_index = next(
-            index for index, tab_id in dialog._lazy_tab_index_to_id.items() if tab_id == "memory"
-        )
-        dialog._set_section_index(memory_index)
+def test_calendar_dialog_translates_visible_strings_and_confirmations(monkeypatch):
+    configure_i18n(language="ja", locales_dir=_BUNDLED_LOCALES)
+    manager = _DummyCalendarManager()
+    dialog = CalendarDialog(manager)
+    dialog.show()
+    try:
+        assert dialog.windowTitle() == "ENE カレンダー"
+        assert {"日付を選択してください", "予定:"} <= {label.text() for label in _visible_widgets(dialog, QLabel)}
+        assert _visible_control(dialog, QPushButton, "閉じる").isEnabled()
+        calendar = dialog.findChild(QCalendarWidget)
+        grid = calendar.findChild(QTableView)
 
-        memory_tabs = dialog.findChild(QTabWidget, "memoryManagementTabs")
-        assert memory_tabs is not None
-        assert [memory_tabs.tabText(index) for index in range(memory_tabs.count())] == [
-            "長期記憶",
-            "トピック記憶",
-            "ユーザー/ENE記憶",
-            "一緒に過ごした時間",
-        ]
-        assert dialog.content_header_title.text() == "メモリ管理"
-        assert dialog.ui_language_combo.itemText(0) == "システムの既定値"
-        assert dialog.basic_info_key_input.placeholderText() == "項目名"
-        assert dialog.emotion_name_input.placeholderText() == "感情キー (例: shy)"
-        assert dialog._prompt_status_label.text() == "読み込み待機"
-        assert dialog._profile_status_label.text() == "user_profile.json 読み込み完了"
-        assert dialog.fact_timestamp_label.text() == "新しい項目"
-        assert dialog.fact_category_combo.itemText(0) == "基本情報"
-        assert dialog._embedded_ene_profile_panel.core_group.title() == "基本設定"
-        assert dialog._embedded_ene_profile_panel.fact_group.title() == "学習情報"
-        assert dialog.memory_search_recent_turns_spin.suffix() == " ターン"
-        assert dialog.memory_search_recent_turns_spin.specialValueText() == "現在のメッセージのみ"
-        assert {"基本情報", "好みと苦手", "感情一覧と使用ガイド", "基本設定", "学習情報"}.issubset(
-            {group.title() for group in dialog.findChildren(QGroupBox)}
-        )
-        assert "メモリ検索範囲" in {label.text() for label in dialog.findChildren(QLabel)}
-        assert {"再読み込み", "保存", "整理案を作成"}.issubset(
-            {button.text() for button in dialog.findChildren(QPushButton)}
-        )
-        assert tr("settings.window.title") == "ENE 설정"
+        def click_date(day):
+            calendar.setSelectedDate(QDate(2026, 3, day))
+            QTest.mouseClick(grid.viewport(), Qt.MouseButton.LeftButton, pos=grid.visualRect(grid.currentIndex()).center())
 
+        click_date(24)
+        texts = {label.text().strip() for label in _visible_widgets(dialog, QLabel)}
+        assert {"2026/03/24", "💬 3回 | 🖐 1回", "出典: AI抽出", "出典: ユーザー作成"} <= texts
+        questions = []
+        def decline(_parent, title, text, _buttons, default):
+            questions.append((title, text, default))
+            return QMessageBox.StandardButton.No
+
+        monkeypatch.setattr(QMessageBox, "question", decline)
+        events = dialog.findChild(QListWidget)
+        events.itemWidget(events.item(0)).findChild(QPushButton).click()
+        assert questions == [("予定を削除", "この予定を削除しますか？", QMessageBox.StandardButton.No)]
+        assert not manager.deleted_event_ids and events.count() == 2
+        click_date(25)
+        assert events.count() == 1 and events.item(0).text() == "予定はありません"
+    finally:
         dialog.close()
 
 
-def test_calendar_dialog_translates_visible_strings_and_confirmations(tmp_path, monkeypatch):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir()
-    _write_locales(
-        locales_dir,
-        en_data={
-            "calendar.window.title": "ENE Calendar",
-            "calendar.date.placeholder": "Select a date",
-            "calendar.date.format": "yyyy-MM-dd",
-            "calendar.events.label": "Events:",
-            "calendar.activity.summary": "💬 {conversation_count} chats | 🖐 {head_pat_count} pats",
-            "calendar.empty": "No events scheduled",
-            "calendar.close": "Close",
-            "calendar.delete.title": "Delete event",
-            "calendar.delete.body": "Delete this event?",
-            "calendar.source.label": "Source: {source}",
-            "calendar.source.ai_extracted": "AI extracted",
-            "calendar.source.user": "User created",
-            "calendar.source.manual": "Manual",
-        },
-        ja_data={
-            "calendar.window.title": "ENE カレンダー",
-            "calendar.date.placeholder": "日付を選択してください",
-            "calendar.date.format": "yyyy/MM/dd",
-            "calendar.events.label": "予定:",
-            "calendar.activity.summary": "💬 {conversation_count}回 | 🖐 {head_pat_count}回",
-            "calendar.empty": "予定はありません",
-            "calendar.close": "閉じる",
-            "calendar.delete.title": "予定を削除",
-            "calendar.delete.body": "この予定を削除しますか？",
-            "calendar.source.label": "出典: {source}",
-            "calendar.source.ai_extracted": "AI抽出",
-            "calendar.source.user": "ユーザー作成",
-            "calendar.source.manual": "手動入力",
-        },
-    )
-    configure_i18n(language="ja", locales_dir=locales_dir, system_locale="en_US")
-
-    dialog = CalendarDialog(_DummyCalendarManager())
-
-    assert dialog.windowTitle() == "ENE カレンダー"
-    assert dialog.date_label.text() == "日付を選択してください"
-    assert "閉じる" in {button.text() for button in dialog.findChildren(QPushButton)}
-    assert "予定:" in {label.text() for label in dialog.findChildren(QLabel)}
-
-    dialog._on_date_selected(QDate(2026, 3, 24))
-
-    assert dialog.date_label.text() == "2026/03/24"
-    assert dialog.activity_label.text() == "💬 3回 | 🖐 1回"
-
-    all_row_texts = []
-    for index in range(dialog.event_list.count()):
-        row = dialog.event_list.itemWidget(dialog.event_list.item(index))
-        all_row_texts.extend(label.text().strip() for label in row.findChildren(QLabel))
-    assert "出典: AI抽出" in all_row_texts
-    assert "出典: ユーザー作成" in all_row_texts
-
-    dialog._on_date_selected(QDate(2026, 3, 25))
-    assert dialog.event_list.item(0).text() == "予定はありません"
-
-    questions = []
-
-    def fake_question(parent, title, text, buttons, default_button):
-        questions.append((title, text))
-        return QMessageBox.StandardButton.No
-
-    monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox.question", fake_question)
-    dialog._on_event_deleted("event-1")
-
-    assert questions == [("予定を削除", "この予定を削除しますか？")]
-    dialog.close()
-
-
-def test_profile_dialog_translates_sections_fields_and_empty_state(tmp_path, monkeypatch):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir()
-    _write_locales(
-        locales_dir,
-        en_data={
-            "profile.window.title": "Profile Manager",
-            "profile.stats.summary": "Basic info {basic_count} | Extracted info {fact_count} | Preferences {preference_count}",
-            "profile.button.delete": "🗑️ Delete",
-            "profile.button.refresh": "🔄 Refresh",
-            "profile.button.close": "Close",
-            "profile.empty": "No profile information saved.",
-            "profile.section.basic": "📋 Basic Info",
-            "profile.section.preferences": "❤️ Preferences",
-            "profile.section.extracted": "🤖 Extracted Info",
-            "profile.field.name": "Name",
-            "profile.field.gender": "Gender",
-            "profile.field.birthday": "Birthday",
-            "profile.field.occupation": "Occupation",
-            "profile.field.major": "Major",
-            "profile.field.location": "Location",
-            "profile.preference.like": "Like: {value}",
-            "profile.preference.dislike": "Dislike: {value}",
-            "profile.category.basic": "Basic",
-            "profile.category.preference": "Preference",
-            "profile.category.goal": "Goal",
-            "profile.category.habit": "Habit",
-            "profile.source.label": "Source: {source}",
-            "profile.source.conversation": "Conversation",
-            "profile.source.conversation_summary": "Conversation summary",
-            "profile.delete.title": "Delete confirmation",
-            "profile.delete.body": "Delete the selected profile entry?",
-        },
-        ja_data={
-            "profile.window.title": "プロフィール管理",
-            "profile.stats.summary": "基本情報 {basic_count}件 | 抽出情報 {fact_count}件 | 好み {preference_count}件",
-            "profile.button.delete": "🗑️ 削除",
-            "profile.button.refresh": "🔄 更新",
-            "profile.button.close": "閉じる",
-            "profile.empty": "登録されたプロフィール情報はありません。",
-            "profile.section.basic": "📋 基本情報",
-            "profile.section.preferences": "❤️ 趣味・好み",
-            "profile.section.extracted": "🤖 抽出情報",
-            "profile.field.name": "名前",
-            "profile.field.gender": "性別",
-            "profile.field.birthday": "誕生日",
-            "profile.field.occupation": "職業",
-            "profile.field.major": "専攻",
-            "profile.field.location": "居住地",
-            "profile.preference.like": "好き: {value}",
-            "profile.preference.dislike": "苦手: {value}",
-            "profile.category.basic": "基本情報",
-            "profile.category.preference": "好み",
-            "profile.category.goal": "目標",
-            "profile.category.habit": "習慣",
-            "profile.source.label": "出典: {source}",
-            "profile.source.conversation": "会話",
-            "profile.source.conversation_summary": "会話の要約",
-            "profile.delete.title": "削除の確認",
-            "profile.delete.body": "選択したプロフィール情報を削除しますか？",
-        },
-    )
-    configure_i18n(language="ja", locales_dir=locales_dir, system_locale="en_US")
+def test_profile_dialog_translates_sections_fields_and_empty_state(monkeypatch):
+    configure_i18n(language="ja", locales_dir=_BUNDLED_LOCALES, system_locale="en_US")
 
     profile = _DummyUserProfile(
         basic_info={
-            "name": "Yuna",
-            "gender": "女性",
-            "birthday": "1998-03-24",
-            "occupation": "開発者",
-            "major": "デザイン",
-            "location": "Seoul",
+            "name": "sample-name",
+            "gender": "sample-gender",
+            "birthday": "sample-date",
+            "occupation": "sample-role",
+            "major": "sample-field",
+            "location": "sample-place",
         },
         preferences={"likes": ["Jazz"], "dislikes": []},
         facts=[
@@ -2946,6 +2546,7 @@ def test_profile_dialog_translates_sections_fields_and_empty_state(tmp_path, mon
         ],
     )
     dialog = ProfileDialog(profile)
+    dialog.show()
 
     assert dialog.windowTitle() == "プロフィール管理"
     assert dialog.stats_label.text() == "基本情報 6件 | 抽出情報 2件 | 好み 1件"
@@ -2955,10 +2556,10 @@ def test_profile_dialog_translates_sections_fields_and_empty_state(tmp_path, mon
     assert "📋 基本情報" in item_texts
     assert "❤️ 趣味・好み" in item_texts
     assert "🤖 抽出情報" in item_texts
-    assert "  • 名前: Yuna" in item_texts
-    assert "  • 性別: 女性" in item_texts
-    assert "  • 職業: 開発者" in item_texts
-    assert "  • 居住地: Seoul" in item_texts
+    assert "  • 名前: sample-name" in item_texts
+    assert "  • 性別: sample-gender" in item_texts
+    assert "  • 職業: sample-role" in item_texts
+    assert "  • 居住地: sample-place" in item_texts
 
     fact_widget = dialog.profile_list.itemWidget(dialog.profile_list.item(dialog.profile_list.count() - 1))
     recent_fact_widget = dialog.profile_list.itemWidget(dialog.profile_list.item(dialog.profile_list.count() - 2))
@@ -2978,7 +2579,7 @@ def test_profile_dialog_translates_sections_fields_and_empty_state(tmp_path, mon
         return QMessageBox.StandardButton.No
 
     monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox.question", fake_question)
-    dialog._delete_fact()
+    _visible_control(dialog, QPushButton, "🗑️ 削除").click()
 
     assert questions == [("削除の確認", "選択したプロフィール情報を削除しますか？")]
     dialog.close()
@@ -3004,58 +2605,22 @@ def test_profile_dialog_translates_sections_fields_and_empty_state(tmp_path, mon
     dislikes_only_dialog.close()
 
 
-def test_ene_profile_dialog_translates_sections_and_controls(tmp_path):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir()
-    _write_locales(
-        locales_dir,
-        en_data={
-            "ene_profile.window.title": "ENE Profile Manager",
-            "ene_profile.stats.summary": "Core {core_count} | Learned {fact_count}",
-            "ene_profile.button.close": "Close",
-            "ene_profile.button.refresh": "Refresh",
-            "ene_profile.button.save": "Save",
-            "ene_profile.section.core": "Core Profile",
-            "ene_profile.section.facts": "Learned Facts",
-            "ene_profile.core.identity": "Identity",
-            "ene_profile.core.speaking_style": "Speaking Style",
-            "ene_profile.core.relationship_tone": "Relationship Tone",
-            "ene_profile.category.speaking_style": "Speaking Style",
-            "ene_profile.origin.auto": "Auto",
-            "ene_profile.source.label": "Source: {source}",
-        },
-        ja_data={
-            "ene_profile.window.title": "エネ情報管理",
-            "ene_profile.stats.summary": "基本設定 {core_count}件 | 学習情報 {fact_count}件",
-            "ene_profile.button.close": "閉じる",
-            "ene_profile.button.refresh": "更新",
-            "ene_profile.button.save": "保存",
-            "ene_profile.section.core": "基本設定",
-            "ene_profile.section.facts": "学習情報",
-            "ene_profile.core.identity": "自己定義",
-            "ene_profile.core.speaking_style": "話し方",
-            "ene_profile.core.relationship_tone": "関係トーン",
-            "ene_profile.category.speaking_style": "話し方",
-            "ene_profile.origin.auto": "自動",
-            "ene_profile.source.label": "出典: {source}",
-        },
-    )
-    configure_i18n(language="ja", locales_dir=locales_dir, system_locale="en_US")
+def test_ene_profile_dialog_translates_sections_and_controls():
+    configure_i18n(language="ja", locales_dir=_BUNDLED_LOCALES, system_locale="en_US")
 
     from src.ui.ene_profile_dialog import EneProfileDialog
 
     profile = _DummyEneProfile(
         core_profile={
-            "identity": ["에네는 차분한 데스크톱 동반자다."],
-            "speaking_style": ["짧고 단정한 문장을 선호한다."],
-            "relationship_tone": ["사용자를 다정하게 챙긴다."],
+            "identity": ["예시 속성 A"],
+            "speaking_style": ["예시 속성 B"],
+            "relationship_tone": ["예시 속성 C"],
         },
         facts=[
             SimpleNamespace(
                 timestamp="2026-03-24T09:30:00",
                 category="speaking_style",
-                content="짧고 단정한 말투를 유지한다.",
+                content="예시 항목 D",
                 source="대화 요약 (2026-03-24 09:30)",
                 origin="auto",
                 auto_update=True,
@@ -3136,256 +2701,8 @@ def test_memory_dialog_keeps_explicit_falsy_topic_memory_manager():
     dialog.close()
 
 
-def test_memory_dialog_translates_visible_strings_states_and_profile_warnings(tmp_path, monkeypatch):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir()
-    _write_locales(
-        locales_dir,
-        en_data={
-            "memory.window.title": "ENE Memory Manager",
-            "memory.window.subtitle": "Manage summaries, search parameters, and saved memories in one place.",
-            "memory.tabs.long_term": "Long-term memory",
-            "memory.tabs.topic_map": "Topic memory map",
-            "memory.topic_map.search.placeholder": "Filter topic memories",
-            "memory.topic_map.state.all": "All states",
-            "memory.topic_map.refresh": "Refresh map",
-            "memory.topic_map.summary": "{topics} topics · {clues} clues",
-            "memory.topic_map.root.label": "Topic memory",
-            "memory.topic_map.clue.fallback": "Clue",
-            "memory.topic_map.empty.title": "No topic selected",
-            "memory.topic_map.empty.body": "Select a topic or clue in the map.",
-            "memory.topic_map.unavailable.title": "Topic memory unavailable",
-            "memory.topic_map.unavailable.body": "The topic memory manager is not initialized.",
-            "memory.topic_map.error.title": "Failed to load topic memory",
-            "memory.topic_map.error.body": "Failed to read saved topic memory: {error}",
-            "memory.topic_map.detail.aliases": "Aliases",
-            "memory.topic_map.detail.retrieval_terms": "Retrieval terms",
-            "memory.topic_map.detail.state": "State",
-            "memory.topic_map.detail.type": "Type",
-            "memory.topic_map.detail.confidence": "Confidence",
-            "memory.topic_map.detail.source": "Source memory",
-            "memory.topic_map.detail.history": "History",
-            "memory.metric.total.label": "Total memories",
-            "memory.metric.total.detail": "All stored memories",
-            "memory.metric.important.label": "Important memories",
-            "memory.metric.important.detail": "Items marked important",
-            "memory.metric.embedding.label": "Embedding coverage",
-            "memory.metric.embedding.detail": "{count} connected",
-            "memory.metric.threshold.label": "Auto summary threshold",
-            "memory.metric.threshold.detail": "Conversation unit",
-            "memory.search.placeholder": "Search titles, summaries, or tags",
-            "memory.filter.important_only": "Important only",
-            "memory.filter.source.prefix": "Source: {value}",
-            "memory.filter.source.all": "All",
-            "memory.filter.source.legacy": "Legacy",
-            "memory.filter.source.chat": "Chat",
-            "memory.filter.type.prefix": "Type: {value}",
-            "memory.filter.type.all": "All",
-            "memory.filter.type.preference": "Preference",
-            "memory.filter.type.fact": "Fact",
-            "memory.sort.newest": "Newest first",
-            "memory.sort.oldest": "Oldest first",
-            "memory.button.refresh": "Refresh",
-            "memory.button.rebuild_embeddings": "Rebuild embeddings",
-            "memory.chip.summary_tags": "Summary + tag search",
-            "memory.chip.retrieval_mix": "Important/similar/recent mix",
-            "memory.chip.auto_save": "Save immediately",
-            "memory.list.title": "Memory list",
-            "memory.list.latest_hint": "Showing newest memories first.",
-            "memory.list.visible_count": "Showing {count} items",
-            "memory.empty.title": "No memory selected",
-            "memory.empty.body": "Select a memory on the left to view details and actions here.",
-            "memory.inspector.title": "Selected memory",
-            "memory.detail.time": "Memory time",
-            "memory.detail.source_count": "Source messages",
-            "memory.detail.source": "Source",
-            "memory.detail.type": "Type",
-            "memory.detail.confidence": "Confidence",
-            "memory.detail.migration": "Migration",
-            "memory.detail.entities": "Entities",
-            "memory.detail.importance_reason": "Importance reason",
-            "memory.detail.important": "Importance",
-            "memory.detail.embedding": "Embedding",
-            "memory.button.mark_important": "Mark important",
-            "memory.button.unmark_important": "Unmark important",
-            "memory.button.delete": "Delete memory",
-            "memory.tuning.title": "Memory retrieval settings",
-            "memory.tuning.body": "Adjust the auto-summary threshold and retrieval parameters here.",
-            "memory.tuning.threshold.title": "Auto-summary after N messages",
-            "memory.tuning.threshold.body": "Run auto-summary when a conversation chunk exceeds this value.",
-            "memory.tuning.important.title": "Max important memories",
-            "memory.tuning.important.body": "Always review up to this many important memories first.",
-            "memory.tuning.similar.title": "Max similar memories",
-            "memory.tuning.similar.body": "Choose how many meaningfully similar memories to retrieve.",
-            "memory.tuning.recent.title": "Max recent memories",
-            "memory.tuning.recent.body": "Include this many recent memories regardless of similarity.",
-            "memory.tuning.similarity.title": "Minimum similarity",
-            "memory.tuning.similarity.body": "Exclude memories below this similarity threshold.",
-            "memory.tuning.note": "Values in this tab are saved immediately.",
-            "memory.unit.count": "{count}",
-            "memory.unit.items": "{count} items",
-            "memory.unit.messages": "{count} messages",
-            "memory.unit.count_suffix": "",
-            "memory.unit.percent_suffix": "%",
-            "memory.preview.empty": "No summary yet.",
-            "memory.summary.empty": "No summary",
-            "memory.badge.important": "Important",
-            "memory.badge.embedding": "Embedding",
-            "memory.badge.source.legacy": "Legacy",
-            "memory.badge.type.preference": "Preference",
-            "memory.value.important.true": "Keep",
-            "memory.value.important.false": "Regular",
-            "memory.value.embedding.true": "Connected",
-            "memory.value.embedding.false": "None",
-            "memory.value.source.legacy": "Legacy import",
-            "memory.value.type.preference": "Preference",
-            "memory.value.confidence.percent": "{percent}%",
-            "memory.value.migration.migrated": "Migrated",
-            "memory.value.migration.current": "Current schema",
-            "memory.value.entities.none": "None",
-            "memory.value.importance_reason.legacy_important": "Legacy important",
-            "memory.value.importance_reason.none": "None",
-            "memory.delete.title": "Delete confirmation",
-            "memory.delete.body": "Delete `{summary}`?",
-            "memory.profile.missing.title": "No profile",
-            "memory.profile.missing.body": "User profile is not initialized.",
-            "memory.profile.empty.title": "No profile data",
-            "memory.profile.empty.body": "No profile information is saved yet.\nChat to extract information automatically.",
-            "memory.ene_profile.missing.title": "No ENE profile",
-            "memory.ene_profile.missing.body": "ENE profile is not initialized.",
-            "memory.ene_profile.empty.title": "No ENE profile data",
-            "memory.ene_profile.empty.body": "No ENE information is saved yet.\nTalk more to let ENE build self-information.",
-            "memory.embedding.rebuild.complete.title": "Embedding rebuild complete",
-            "memory.embedding.rebuild.complete.body": "Updated {updated}, failed {failed}, skipped {skipped}.",
-            "memory.embedding.rebuild.failed.title": "Embedding rebuild failed",
-            "memory.embedding.rebuild.failed.body": "Embedding rebuild failed: {error}",
-            "memory.embedding.rebuild.prompt.title": "Embeddings need rebuilding",
-            "memory.embedding.rebuild.prompt.body": "Embedding settings changed to {provider}/{model}. Rebuild {count} saved memory and topic memory embeddings with the new settings now? This may call the embedding API.",
-        },
-        ja_data={
-            "memory.tabs.long_term": "長期メモリ",
-            "memory.tabs.topic_map": "トピック記憶マップ",
-            "memory.topic_map.search.placeholder": "トピック記憶を絞り込み",
-            "memory.topic_map.state.all": "すべての状態",
-            "memory.topic_map.refresh": "マップを更新",
-            "memory.topic_map.summary": "{topics}件のトピック · {clues}件の手がかり",
-            "memory.topic_map.root.label": "トピック記憶",
-            "memory.topic_map.clue.fallback": "手がかり",
-            "memory.topic_map.empty.title": "トピックが選択されていません",
-            "memory.topic_map.empty.body": "マップ内のトピックまたは手がかりを選択してください。",
-            "memory.topic_map.unavailable.title": "トピック記憶を利用できません",
-            "memory.topic_map.unavailable.body": "トピック記憶マネージャーが初期化されていません。",
-            "memory.topic_map.error.title": "トピック記憶の読み込みに失敗しました",
-            "memory.topic_map.error.body": "保存されたトピック記憶を読み込めませんでした: {error}",
-            "memory.topic_map.detail.aliases": "別名",
-            "memory.topic_map.detail.retrieval_terms": "検索語",
-            "memory.topic_map.detail.state": "状態",
-            "memory.topic_map.detail.type": "種類",
-            "memory.topic_map.detail.confidence": "信頼度",
-            "memory.topic_map.detail.source": "元のメモリ",
-            "memory.topic_map.detail.history": "履歴",
-            "memory.window.title": "ENE メモリ管理",
-            "memory.window.subtitle": "自動要約、検索パラメータ、保存済みメモリを1か所で管理します。",
-            "memory.metric.total.label": "総メモリ",
-            "memory.metric.total.detail": "保存された全メモリ",
-            "memory.metric.important.label": "重要メモリ",
-            "memory.metric.important.detail": "重要としてマークされた項目",
-            "memory.metric.embedding.label": "埋め込みカバレッジ",
-            "memory.metric.embedding.detail": "{count}件接続",
-            "memory.metric.threshold.label": "自動要約基準",
-            "memory.metric.threshold.detail": "会話単位",
-            "memory.search.placeholder": "メモリのタイトル、要約、タグを検索",
-            "memory.filter.important_only": "重要のみ",
-            "memory.filter.source.prefix": "由来: {value}",
-            "memory.filter.source.all": "すべて",
-            "memory.filter.source.legacy": "旧メモリ",
-            "memory.filter.source.chat": "会話",
-            "memory.filter.type.prefix": "種類: {value}",
-            "memory.filter.type.all": "すべて",
-            "memory.filter.type.preference": "好み",
-            "memory.filter.type.fact": "事実",
-            "memory.sort.newest": "新しい順",
-            "memory.sort.oldest": "古い順",
-            "memory.button.refresh": "更新",
-            "memory.button.rebuild_embeddings": "埋め込みを再生成",
-            "memory.chip.summary_tags": "要約 + タグ検索",
-            "memory.chip.retrieval_mix": "重要・類似・最近の組み合わせ",
-            "memory.chip.auto_save": "変更は即時保存",
-            "memory.list.title": "メモリ一覧",
-            "memory.list.latest_hint": "新しいメモリから表示します。",
-            "memory.list.visible_count": "{count}件を表示中",
-            "memory.empty.title": "選択されたメモリはありません",
-            "memory.empty.body": "左の一覧からメモリを選ぶと、詳細情報と管理アクションがここに表示されます。",
-            "memory.inspector.title": "選択中のメモリ",
-            "memory.detail.time": "メモリ時刻",
-            "memory.detail.source_count": "元メッセージ数",
-            "memory.detail.source": "由来",
-            "memory.detail.type": "種類",
-            "memory.detail.confidence": "信頼度",
-            "memory.detail.migration": "移行状態",
-            "memory.detail.entities": "エンティティ",
-            "memory.detail.importance_reason": "重要理由",
-            "memory.detail.important": "重要度",
-            "memory.detail.embedding": "埋め込み状態",
-            "memory.button.mark_important": "重要にする",
-            "memory.button.unmark_important": "重要を解除",
-            "memory.button.delete": "メモリを削除",
-            "memory.tuning.title": "メモリ検索設定",
-            "memory.tuning.body": "自動要約の基準と検索パラメータをこの領域でその場で調整します。",
-            "memory.tuning.threshold.title": "会話がN件以上で自動要約",
-            "memory.tuning.threshold.body": "メモリが蓄積した会話のまとまりがこの値を超えると自動要約を実行します。",
-            "memory.tuning.important.title": "最大重要メモリ数",
-            "memory.tuning.important.body": "回収時に常に優先確認する重要メモリの最大数です。",
-            "memory.tuning.similar.title": "最大類似メモリ数",
-            "memory.tuning.similar.body": "現在の入力と意味が近いメモリをいくつまで取得するかを決めます。",
-            "memory.tuning.recent.title": "最大最近メモリ数",
-            "memory.tuning.recent.body": "類似度とは別に最近の文脈をいくつまで補助として含めるかを決めます。",
-            "memory.tuning.similarity.title": "最小類似度",
-            "memory.tuning.similarity.body": "この値より低いメモリは類似候補から除外します。",
-            "memory.tuning.note": "このタブの値は変更後すぐに設定ファイルへ保存されます。",
-            "memory.unit.count": "{count}件",
-            "memory.unit.items": "{count}件",
-            "memory.unit.messages": "{count}件のメッセージ",
-            "memory.unit.count_suffix": "件",
-            "memory.unit.percent_suffix": "%",
-            "memory.preview.empty": "まだ要約はありません。",
-            "memory.summary.empty": "要約なし",
-            "memory.badge.important": "重要",
-            "memory.badge.embedding": "埋め込み",
-            "memory.badge.source.legacy": "旧メモリ",
-            "memory.badge.type.preference": "好み",
-            "memory.value.important.true": "保持対象",
-            "memory.value.important.false": "通常メモリ",
-            "memory.value.embedding.true": "接続済み",
-            "memory.value.embedding.false": "なし",
-            "memory.value.source.legacy": "旧データ",
-            "memory.value.type.preference": "好み",
-            "memory.value.confidence.percent": "{percent}%",
-            "memory.value.migration.migrated": "移行済み",
-            "memory.value.migration.current": "現行スキーマ",
-            "memory.value.entities.none": "なし",
-            "memory.value.importance_reason.legacy_important": "旧重要メモリ",
-            "memory.value.importance_reason.none": "なし",
-            "memory.delete.title": "削除の確認",
-            "memory.delete.body": "`{summary}` を削除しますか？",
-            "memory.profile.missing.title": "プロフィールなし",
-            "memory.profile.missing.body": "ユーザープロフィールが初期化されていません。",
-            "memory.profile.empty.title": "プロフィール情報なし",
-            "memory.profile.empty.body": "まだ保存されたプロフィール情報はありません。\n会話すると自動で情報が抽出されます。",
-            "memory.ene_profile.missing.title": "エネ情報なし",
-            "memory.ene_profile.missing.body": "エネプロフィールが初期化されていません。",
-            "memory.ene_profile.empty.title": "エネ情報なし",
-            "memory.ene_profile.empty.body": "まだ保存されたエネ情報はありません。\n会話を重ねると自動で自己情報が蓄積されます。",
-            "memory.embedding.rebuild.complete.title": "埋め込みの再生成が完了しました",
-            "memory.embedding.rebuild.complete.body": "更新 {updated} 件、失敗 {failed} 件、スキップ {skipped} 件です。",
-            "memory.embedding.rebuild.failed.title": "埋め込みの再生成に失敗しました",
-            "memory.embedding.rebuild.failed.body": "埋め込みの再生成に失敗しました: {error}",
-            "memory.embedding.rebuild.prompt.title": "埋め込みの再生成が必要です",
-            "memory.embedding.rebuild.prompt.body": "埋め込み設定が {provider}/{model} に変わりました。保存済みメモリとトピックメモリ {count} 件の埋め込みを新しい設定で再生成しますか？API 呼び出しが発生する場合があります。",
-        },
-    )
-    configure_i18n(language="ja", locales_dir=locales_dir, system_locale="en_US")
+def test_memory_dialog_translates_visible_strings_states_and_profile_warnings(monkeypatch):
+    configure_i18n(language="ja", locales_dir=_BUNDLED_LOCALES, system_locale="en_US")
 
     topic_manager = _DummyKnowledgeMapManager(
         [
@@ -3466,9 +2783,9 @@ def test_memory_dialog_translates_visible_strings_states_and_profile_warnings(tm
     dialog = MemoryDialog(manager, bridge=bridge)
 
     topic_panel = dialog.topic_memory_panel
-    assert dialog.tabs.tabText(0) == "長期メモリ"
+    assert dialog.tabs.tabText(0) == "長期記憶"
     assert dialog.tabs.tabText(1) == "トピック記憶マップ"
-    assert topic_panel.search_input.placeholderText() == "トピック記憶を絞り込み"
+    assert topic_panel.search_input.placeholderText() == "トピック、手がかり、検索語で絞り込み"
     assert topic_panel.state_filter.itemText(0) == "すべての状態"
     assert topic_panel.refresh_btn.text() == "マップを更新"
     assert topic_panel.summary_label.text() == "1件のトピック · 1件の手がかり"
@@ -3477,14 +2794,14 @@ def test_memory_dialog_translates_visible_strings_states_and_profile_warnings(tm
 
     topic_detail = topic_panel.detail_body.toPlainText()
     assert "別名: Atlas" in topic_detail
-    assert "検索語: roadmap" in topic_detail
+    assert "検索の手がかり: roadmap" in topic_detail
 
     topic_panel._select_node("clue:topic-1:clue-1")
     clue_detail = topic_panel.detail_body.toPlainText()
     assert "状態: active" in clue_detail
     assert "種類: status" in clue_detail
     assert "信頼度: 0.75" in clue_detail
-    assert "元のメモリ: memory-1" in clue_detail
+    assert "元の記憶: memory-1" in clue_detail
     assert "履歴" in clue_detail
 
     fallback_panel = TopicMemoryMindmapPanel(
@@ -3508,22 +2825,22 @@ def test_memory_dialog_translates_visible_strings_states_and_profile_warnings(tm
     )
     assert fallback_panel._graph.nodes["root"].label == "トピック記憶"
     assert fallback_panel._graph.nodes["clue:topic-fallback:clue-fallback"].label == "手がかり"
-    configure_i18n(language="en", locales_dir=locales_dir, system_locale="en_US")
+    configure_i18n(language="en", locales_dir=_BUNDLED_LOCALES, system_locale="en_US")
     fallback_panel.retranslate_ui()
     assert fallback_panel._graph.nodes["root"].label == "Topic memory"
     assert fallback_panel._graph.nodes["clue:topic-fallback:clue-fallback"].label == "Clue"
     fallback_panel.close()
-    configure_i18n(language="ja", locales_dir=locales_dir, system_locale="en_US")
+    configure_i18n(language="ja", locales_dir=_BUNDLED_LOCALES, system_locale="en_US")
 
     topic_panel.search_input.setText("missing")
     assert topic_panel.summary_label.text() == "0件のトピック · 0件の手がかり"
-    assert topic_panel.detail_title.text() == "トピックが選択されていません"
-    assert topic_panel.detail_body.toPlainText() == "マップ内のトピックまたは手がかりを選択してください。"
+    assert topic_panel.detail_title.text() == "選択されたトピック記憶はありません"
+    assert topic_panel.detail_body.toPlainText() == "マップでトピックや手がかりを選択すると詳細が表示されます。"
     topic_panel.search_input.clear()
 
     unavailable_panel = TopicMemoryMindmapPanel(None)
     unavailable_panel.refresh()
-    assert unavailable_panel.detail_title.text() == "トピック記憶を利用できません"
+    assert unavailable_panel.detail_title.text() == "トピック記憶を使用できません"
     assert unavailable_panel.detail_body.toPlainText() == "トピック記憶マネージャーが初期化されていません。"
     unavailable_panel.close()
 
@@ -3534,9 +2851,9 @@ def test_memory_dialog_translates_visible_strings_states_and_profile_warnings(tm
 
     error_panel = TopicMemoryMindmapPanel(FailingKnowledgeMapManager([]))
     error_panel.refresh()
-    assert error_panel.detail_title.text() == "トピック記憶の読み込みに失敗しました"
+    assert error_panel.detail_title.text() == "トピック記憶を読み込めませんでした"
     assert error_panel.detail_body.toPlainText() == (
-        "保存されたトピック記憶を読み込めませんでした: synthetic load failure"
+        "保存されたトピック記憶の読み取り中にエラーが発生しました: synthetic load failure"
     )
     error_panel.close()
 
@@ -3608,7 +2925,7 @@ def test_memory_dialog_translates_visible_strings_states_and_profile_warnings(tm
     assert dialog.inspector_entities_value.text() == "なし"
     assert dialog.inspector_importance_reason_value.text() == "なし"
 
-    dialog._toggle_sort_order()
+    dialog.sort_button.click()
     assert dialog.sort_button.text() == "古い順"
     dialog.source_filter_btn.click()
     dialog.type_filter_btn.click()
@@ -3636,7 +2953,7 @@ def test_memory_dialog_translates_visible_strings_states_and_profile_warnings(tm
     monkeypatch.setattr("src.ui.profile_dialog.ProfileDialog.exec", lambda self: opened_profile_dialogs.append(self))
     monkeypatch.setattr("src.ui.ene_profile_dialog.EneProfileDialog.exec", lambda self: opened_ene_profile_dialogs.append(self))
 
-    dialog._delete_memory()
+    dialog.delete_btn.click()
     delattr(dialog.bridge, "user_profile")
     dialog._show_profile_dialog()
     delattr(dialog.bridge, "ene_profile")
@@ -3733,76 +3050,23 @@ def test_memory_dialog_rebuild_embeddings_button_runs_memory_and_topic_managers(
     dialog.close()
 
 
-def test_memory_dialog_retranslates_rebuild_embeddings_button(tmp_path):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir()
-    _write_locales(
-        locales_dir,
-        en_data={
-            "memory.window.title": "ENE Memory Manager",
-            "memory.window.subtitle": "Manage memory.",
-            "memory.search.placeholder": "Search memories",
-            "memory.filter.important_only": "Important only",
-            "memory.sort.newest": "Newest first",
-            "memory.sort.oldest": "Oldest first",
-            "memory.button.refresh": "Refresh",
-            "memory.button.rebuild_embeddings": "Rebuild embeddings",
-            "memory.filter.source.prefix": "Source: {value}",
-            "memory.filter.source.all": "All",
-            "memory.filter.type.prefix": "Type: {value}",
-            "memory.filter.type.all": "All",
-            "memory.list.visible_count": "Showing {count} items",
-            "memory.empty.title": "No memory selected",
-            "memory.empty.body": "Select a memory.",
-            "memory.button.mark_important": "Mark important",
-            "memory.button.delete": "Delete memory",
-            "memory.metric.total.label": "Total memories",
-            "memory.metric.total.detail": "All stored memories",
-            "memory.metric.important.label": "Important memories",
-            "memory.metric.important.detail": "Items marked important",
-            "memory.metric.embedding.label": "Embedding coverage",
-            "memory.metric.embedding.detail": "{count} connected",
-            "memory.metric.threshold.label": "Auto summary threshold",
-            "memory.metric.threshold.detail": "Conversation unit",
-        },
-        ja_data={
-            "memory.window.title": "ENE メモリ管理",
-            "memory.window.subtitle": "メモリを管理します。",
-            "memory.search.placeholder": "メモリを検索",
-            "memory.filter.important_only": "重要のみ",
-            "memory.sort.newest": "新しい順",
-            "memory.sort.oldest": "古い順",
-            "memory.button.refresh": "更新",
-            "memory.button.rebuild_embeddings": "埋め込みを再生成",
-            "memory.filter.source.prefix": "由来: {value}",
-            "memory.filter.source.all": "すべて",
-            "memory.filter.type.prefix": "種類: {value}",
-            "memory.filter.type.all": "すべて",
-            "memory.list.visible_count": "{count}件を表示中",
-            "memory.empty.title": "選択されたメモリはありません",
-            "memory.empty.body": "メモリを選択してください。",
-            "memory.button.mark_important": "重要にする",
-            "memory.button.delete": "メモリを削除",
-            "memory.metric.total.label": "総メモリ",
-            "memory.metric.total.detail": "保存された全メモリ",
-            "memory.metric.important.label": "重要メモリ",
-            "memory.metric.important.detail": "重要としてマークされた項目",
-            "memory.metric.embedding.label": "埋め込みカバレッジ",
-            "memory.metric.embedding.detail": "{count}件接続",
-            "memory.metric.threshold.label": "自動要約基準",
-            "memory.metric.threshold.detail": "会話単位",
-        },
-    )
-    configure_i18n(language="en", locales_dir=locales_dir, system_locale="en_US")
+def test_memory_dialog_retranslates_detail_labels_and_rebuild_button(isolated_ui_paths):
+    configure_i18n(language="ko", locales_dir=_BUNDLED_LOCALES)
     dialog = MemoryDialog(_DummyMemoryManager([]))
-    assert dialog.rebuild_embeddings_btn.text() == "Rebuild embeddings"
-
-    configure_i18n(language="ja", locales_dir=locales_dir, system_locale="en_US")
-    dialog.retranslate_ui()
-
-    assert dialog.rebuild_embeddings_btn.text() == "埋め込みを再生成"
-    dialog.close()
+    dialog.show()
+    try:
+        for language, entities, reason, rebuild in (
+            ("ko", "관련 항목", "중요한 이유", "임베딩 재생성"),
+            ("en", "Entities", "Importance reason", "Rebuild embeddings"),
+            ("ja", "エンティティ", "重要理由", "埋め込みを再生成"),
+        ):
+            if language != "ko":
+                configure_i18n(language=language, locales_dir=_BUNDLED_LOCALES)
+                dialog.retranslate_ui()
+            assert {entities, reason} <= {label.text() for label in _visible_widgets(dialog, QLabel)}
+            assert _visible_control(dialog, QPushButton, rebuild).isEnabled()
+    finally:
+        dialog.close()
 
 
 def test_memory_dialog_rebuild_embeddings_reports_unexpected_failure(monkeypatch):
@@ -4068,107 +3332,26 @@ def test_obsidian_parse_error_fully_retranslates_after_language_switch(tmp_path)
     panel.close()
 
 
-def test_tray_icon_retranslates_menu_text_without_showing_system_tray(tmp_path):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir()
-    (locales_dir / "en.json").write_text(
-        """
-        {
-          "tray.tooltip": "ENE - AI Desktop Partner",
-          "tray.settings": "Settings",
-          "tray.ene_profile": "ENE Profile",
-          "tray.calendar": "Calendar",
-          "tray.drag_bar.hide": "Hide drag bar",
-          "tray.drag_bar.show": "Show drag bar",
-          "tray.mouse_tracking.disable": "Disable mouse tracking",
-          "tray.mouse_tracking.enable": "Enable mouse tracking",
-          "tray.quit": "Quit"
-        }
-        """.strip(),
-        encoding="utf-8-sig",
-    )
-    (locales_dir / "ja.json").write_text(
-        """
-        {
-          "tray.tooltip": "ENE - AIデスクトップパートナー",
-          "tray.settings": "設定",
-          "tray.ene_profile": "エネ情報",
-          "tray.calendar": "カレンダー",
-          "tray.drag_bar.hide": "ドラッグバーを隠す",
-          "tray.drag_bar.show": "ドラッグバーを表示",
-          "tray.mouse_tracking.disable": "マウストラッキングを無効化",
-          "tray.mouse_tracking.enable": "マウストラッキングを有効化",
-          "tray.quit": "終了"
-        }
-        """.strip(),
-        encoding="utf-8-sig",
-    )
-    (locales_dir / "ko.json").write_text("{}", encoding="utf-8-sig")
-    configure_i18n(language="ja", locales_dir=locales_dir, system_locale="en_US")
-
-    tray = TrayIcon(show_on_create=False)
-
+@pytest.mark.parametrize("enabled", [True, False])
+def test_tray_menu_tracks_language_and_current_action(enabled):
+    configure_i18n(language="en", locales_dir=_BUNDLED_LOCALES)
+    tray = TrayIcon(show_on_create=False, drag_bar_visible=enabled, mouse_tracking_enabled=enabled)
+    menu = tray.tray_icon.contextMenu()
+    assert {"Settings", "Calendar", "Quit"} <= {action.text() for action in menu.actions()}
+    configure_i18n(language="ja", locales_dir=_BUNDLED_LOCALES)
+    tray.retranslate_ui()
     assert tray.tray_icon.toolTip() == "ENE - AIデスクトップパートナー"
-    assert tray.settings_action.text() == "設定"
-    assert tray.ene_profile_action.text() == "エネ情報"
-    assert tray.calendar_action.text() == "カレンダー"
-    assert tray.toggle_bar_action.text() == "ドラッグバーを隠す"
-    assert tray.toggle_mouse_tracking_action.text() == "マウストラッキングを無効化"
-    assert tray.quit_action.text() == "終了"
-
-    tray.update_drag_bar_menu_text(is_visible=False)
-    tray.update_mouse_tracking_menu_text(is_enabled=False)
-
-    assert tray.toggle_bar_action.text() == "ドラッグバーを表示"
-    assert tray.toggle_mouse_tracking_action.text() == "マウストラッキングを有効化"
-    tray.tray_icon.hide()
-
-
-def test_tray_icon_uses_non_default_startup_state_for_initial_labels(tmp_path):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir()
-    (locales_dir / "en.json").write_text(
-        """
-        {
-          "tray.tooltip": "ENE - AI Desktop Partner",
-          "tray.settings": "Settings",
-          "tray.ene_profile": "ENE Profile",
-          "tray.calendar": "Calendar",
-          "tray.drag_bar.hide": "Hide drag bar",
-          "tray.drag_bar.show": "Show drag bar",
-          "tray.mouse_tracking.disable": "Disable mouse tracking",
-          "tray.mouse_tracking.enable": "Enable mouse tracking",
-          "tray.quit": "Quit"
-        }
-        """.strip(),
-        encoding="utf-8-sig",
-    )
-    (locales_dir / "ja.json").write_text(
-        """
-        {
-          "tray.tooltip": "ENE - AIデスクトップパートナー",
-          "tray.settings": "設定",
-          "tray.ene_profile": "エネ情報",
-          "tray.calendar": "カレンダー",
-          "tray.drag_bar.hide": "ドラッグバーを隠す",
-          "tray.drag_bar.show": "ドラッグバーを表示",
-          "tray.mouse_tracking.disable": "マウストラッキングを無効化",
-          "tray.mouse_tracking.enable": "マウストラッキングを有効化",
-          "tray.quit": "終了"
-        }
-        """.strip(),
-        encoding="utf-8-sig",
-    )
-    (locales_dir / "ko.json").write_text("{}", encoding="utf-8-sig")
-    configure_i18n(language="ja", locales_dir=locales_dir, system_locale="en_US")
-
-    tray = TrayIcon(show_on_create=False, drag_bar_visible=False, mouse_tracking_enabled=False)
-
-    assert tray.toggle_bar_action.text() == "ドラッグバーを表示"
-    assert tray.toggle_mouse_tracking_action.text() == "マウストラッキングを有効化"
-    tray.tray_icon.hide()
+    settings_requested = QSignalSpy(tray.settings_requested)
+    actions = {action.text(): action for action in menu.actions() if not action.isSeparator()}
+    assert {"設定", "エネ情報", "カレンダー", "終了"} <= actions.keys()
+    actions["設定"].trigger()
+    assert len(settings_requested) == 1
+    for current in (enabled, not enabled):
+        labels = {action.text() for action in menu.actions()}
+        assert ("ドラッグバーを隠す" if current else "ドラッグバーを表示") in labels
+        assert ("マウストラッキングを無効化" if current else "マウストラッキングを有効化") in labels
+        tray.update_drag_bar_menu_text(is_visible=not current)
+        tray.update_mouse_tracking_menu_text(is_enabled=not current)
 
 
 def test_app_runtime_language_change_retranslates_open_windows(tmp_path):
@@ -5041,240 +4224,111 @@ def test_show_ene_profile_dialog_routes_to_settings_tab():
     assert routed == ["ene_profile"]
 
 
-def test_overlay_window_syncs_chat_ui_strings_from_settings_override(tmp_path):
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir()
-    (locales_dir / "en.json").write_text(
-        """
-        {
-          "chat.loading": "Thinking...",
-          "chat.loading.searching": "Searching...",
-          "chat.input.placeholder": "Type a message...",
-          "chat.send": "Send",
-          "chat.actions.summary": "Summary",
-          "chat.actions.summary.title": "Conversation summary",
-          "chat.actions.note": "Note",
-          "chat.actions.note.title": "Open or close the Obsidian note panel",
-          "chat.actions.mood": "Mood",
-          "chat.actions.mood.title": "Mood status",
-          "chat.actions.promises": "Scheduled",
-          "chat.actions.promises.title": "Scheduled conversation promises",
-          "chat.actions.proactive": "Proactive",
-          "chat.actions.proactive.title": "Scheduled proactive conversations",
-          "chat.actions.live2dParameters.label": "Live2D",
-          "chat.actions.live2dParameters.title": "Live2D parameters",
-          "chat.actions.goals": "Goals",
-          "chat.actions.goals.title": "ENE goals",
-          "chat.promise.notice.saved": "Conversation promise saved.",
-          "chat.promise.panel.empty": "No scheduled conversation promises.",
-          "chat.promise.panel.soon": "Soon",
-          "chat.promise.panel.queued": "Right after the current reply",
-          "chat.promise.panel.in_minutes": "In {minutes} min",
-          "chat.promise.panel.overdue_minutes": "{minutes} min late",
-          "chat.proactive.panel.title": "Proactive",
-          "chat.proactive.panel.empty": "No scheduled proactive conversations.",
-          "chat.proactive.panel.soon": "Soon",
-          "chat.proactive.panel.queued": "Right after the current reply",
-          "chat.proactive.panel.in_minutes": "In {minutes} min",
-          "chat.proactive.panel.overdue_minutes": "{minutes} min late",
-          "chat.proactive.panel.close": "Close",
-          "chat.proactive.panel.remove": "Delete proactive conversation",
-          "chat.live2dParameters.title": "Live2D parameters",
-          "chat.live2dParameters.close": "Close Live2D parameter panel",
-          "chat.live2dParameters.warning": "For decoration controls. Avoid expression, eye, mouth, head, and body motion parameters because they may conflict with expressions, lip-sync, and head pats.",
-          "chat.live2dParameters.search": "Search parameters",
-          "chat.live2dParameters.all": "All",
-          "chat.live2dParameters.favorites": "Favorites",
-          "chat.live2dParameters.save": "Save",
-          "chat.live2dParameters.reset": "Reset",
-          "chat.live2dParameters.empty": "No parameters to show.",
-          "chat.live2dParameters.status_idle": "Parameter list has not loaded yet.",
-          "chat.live2dParameters.status_loading": "Loading parameter list.",
-          "chat.live2dParameters.status_unavailable": "This Live2D model does not expose readable parameters.",
-          "chat.live2dParameters.status_error": "Could not load parameter list.",
-          "chat.live2dParameters.toast_load_first": "Load the parameter list first.",
-          "chat.live2dParameters.toast_missing_model": "Select a model before saving.",
-          "chat.live2dParameters.toast_missing_bridge": "Save bridge is not available.",
-          "chat.live2dParameters.toast_save_success": "Live2D parameters saved.",
-          "chat.live2dParameters.toast_save_error": "Failed to save Live2D parameters.",
-          "chat.goals.label": "Goals",
-          "chat.goals.title": "ENE goals",
-          "chat.goals.empty": "No active goals yet.",
-          "chat.goals.short_term": "Short-term",
-          "chat.goals.long_term": "Long-term",
-          "chat.goals.close": "Close",
-          "chat.mood.label": "Mood: {label}",
-          "chat.mood.loading": "Loading",
-          "chat.mood.collapse": "Collapse",
-          "chat.mood.axis.valence": "Positive",
-          "chat.mood.axis.bond": "Bond",
-          "chat.mood.axis.energy": "Energy",
-          "chat.mood.axis.stress": "Stress",
-          "chat.mood.state.calm": "Calm",
-          "chat.mood.state.cheerful": "Cheerful",
-          "chat.mood.state.affectionate": "Affectionate",
-          "chat.mood.state.tired": "Tired",
-          "chat.mood.state.tense": "Tense",
-          "chat.mood.state.sensitive": "Sensitive",
-          "chat.mood.state.unknown": "Unknown",
-          "chat.mood.temporary.steady": "Steady",
-          "chat.mood.temporary.playful": "Playful",
-          "chat.mood.temporary.focused": "Focused",
-          "chat.mood.temporary.drained": "Drained",
-          "chat.mood.temporary.guarded": "Guarded",
-          "chat.mood.temporary.pout": "Pouty",
-          "chat.summary.confirm.title": "Manual summary",
-          "chat.summary.confirm.body": "Would you like to start a manual summary?",
-          "chat.summary.confirm.no": "No",
-          "chat.summary.confirm.yes": "Yes"
-        }
-        """.strip(),
-        encoding="utf-8-sig",
-    )
-    (locales_dir / "ja.json").write_text(
-        """
-        {
-          "chat.loading": "考え中...",
-          "chat.loading.searching": "検索中...",
-          "chat.input.placeholder": "メッセージを入力してください...",
-          "chat.send": "送信",
-          "chat.actions.summary": "要約",
-          "chat.actions.summary.title": "会話を要約",
-          "chat.actions.note": "ノート",
-          "chat.actions.note.title": "Obsidianノートパネルを開く / 閉じる",
-          "chat.actions.mood": "気分",
-          "chat.actions.mood.title": "気分の状態",
-          "chat.actions.promises": "予定",
-          "chat.actions.promises.title": "予定された会話の約束",
-          "chat.actions.proactive": "先回り",
-          "chat.actions.proactive.title": "予約された先回り会話",
-          "chat.actions.live2dParameters.label": "Live2D",
-          "chat.actions.live2dParameters.title": "Live2Dパラメータ",
-          "chat.actions.goals": "目標",
-          "chat.actions.goals.title": "エネの目標",
-          "chat.promise.notice.saved": "会話の約束を保存しました。",
-          "chat.promise.panel.empty": "予定された会話の約束はありません。",
-          "chat.promise.panel.soon": "まもなく",
-          "chat.promise.panel.queued": "現在の応答の直後",
-          "chat.promise.panel.in_minutes": "{minutes}分後",
-          "chat.promise.panel.overdue_minutes": "{minutes}分経過",
-          "chat.proactive.panel.title": "先回り",
-          "chat.proactive.panel.empty": "予約された先回り会話はありません。",
-          "chat.proactive.panel.soon": "まもなく",
-          "chat.proactive.panel.queued": "現在の応答の直後",
-          "chat.proactive.panel.in_minutes": "{minutes}分後",
-          "chat.proactive.panel.overdue_minutes": "{minutes}分経過",
-          "chat.proactive.panel.close": "閉じる",
-          "chat.proactive.panel.remove": "先回り会話を削除",
-          "chat.live2dParameters.title": "Live2Dパラメータ",
-          "chat.live2dParameters.close": "Live2Dパラメータパネルを閉じる",
-          "chat.live2dParameters.warning": "装飾調整用です。表情、目、口、頭、体の動きに関するパラメータは、表情、リップシンク、なで反応と競合する場合があるため、触らないことをおすすめします。",
-          "chat.live2dParameters.search": "パラメータを検索",
-          "chat.live2dParameters.all": "すべて",
-          "chat.live2dParameters.favorites": "お気に入り",
-          "chat.live2dParameters.save": "保存",
-          "chat.live2dParameters.reset": "リセット",
-          "chat.live2dParameters.empty": "表示するパラメータはありません。",
-          "chat.live2dParameters.status_idle": "パラメータ一覧はまだ読み込まれていません。",
-          "chat.live2dParameters.status_loading": "パラメータ一覧を読み込んでいます。",
-          "chat.live2dParameters.status_unavailable": "現在のLive2Dモデルではパラメータ一覧を読み取れません。",
-          "chat.live2dParameters.status_error": "パラメータ一覧を読み込めませんでした。",
-          "chat.live2dParameters.toast_load_first": "先にパラメータ一覧を読み込んでください。",
-          "chat.live2dParameters.toast_missing_model": "保存する前にモデルを選択してください。",
-          "chat.live2dParameters.toast_missing_bridge": "保存ブリッジを使用できません。",
-          "chat.live2dParameters.toast_save_success": "Live2Dパラメータを保存しました。",
-          "chat.live2dParameters.toast_save_error": "Live2Dパラメータの保存に失敗しました。",
-          "chat.goals.label": "目標",
-          "chat.goals.title": "エネの目標",
-          "chat.goals.empty": "進行中の目標はまだありません。",
-          "chat.goals.short_term": "短期",
-          "chat.goals.long_term": "長期",
-          "chat.goals.close": "閉じる",
-          "chat.mood.label": "気分: {label}",
-          "chat.mood.loading": "読み込み中",
-          "chat.mood.collapse": "折りたたむ",
-          "chat.mood.axis.valence": "ポジティブ",
-          "chat.mood.axis.bond": "親密",
-          "chat.mood.axis.energy": "活力",
-          "chat.mood.axis.stress": "緊張",
-          "chat.mood.state.calm": "落ち着き",
-          "chat.mood.state.cheerful": "晴れやか",
-          "chat.mood.state.affectionate": "愛情たっぷり",
-          "chat.mood.state.tired": "疲れ気味",
-          "chat.mood.state.tense": "警戒気味",
-          "chat.mood.state.sensitive": "敏感",
-          "chat.mood.state.unknown": "不明",
-          "chat.mood.temporary.steady": "安定",
-          "chat.mood.temporary.playful": "いたずら気分",
-          "chat.mood.temporary.focused": "集中中",
-          "chat.mood.temporary.drained": "ぐったり",
-          "chat.mood.temporary.guarded": "警戒中",
-          "chat.mood.temporary.pout": "ふてくされ",
-          "chat.summary.confirm.title": "手動要約",
-          "chat.summary.confirm.body": "手動要約を実行しますか？",
-          "chat.summary.confirm.no": "いいえ",
-          "chat.summary.confirm.yes": "はい"
-        }
-        """.strip(),
-        encoding="utf-8-sig",
-    )
-    (locales_dir / "ko.json").write_text("{}", encoding="utf-8-sig")
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
+class _OfflineWebView(QWidget):
+    """웹뷰 경계에서 전달받은 JS를 Qt 엔진에서 실행하고 공개 콜백의 인수를 기록한다."""
 
-    from src.core.overlay_window import OverlayWindow
+    loadStarted = pyqtSignal()
+    loadFinished = pyqtSignal(bool)
+    renderProcessTerminated = pyqtSignal()
 
-    captured = []
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.engine = QJSEngine(self)
+        self.errors = []
+        self.web_page = SimpleNamespace(
+            setBackgroundColor=lambda color: None,
+            setWebChannel=lambda channel: None,
+            runJavaScript=self.run_script,
+        )
+        self.run_script("""
+            var window = this, document = {body: {style: {}}, documentElement: {style: {}}};
+            var received = {};
+            for (const name of [
+                'applyENEUiStrings', 'applyENEModelSettings', 'setMouseTrackingEnabled',
+                'setMessageSplitConfig', 'setSyntheticGestureScale', 'setExpressiveMotionConfig',
+                'setIdleSyntheticGestureConfig', 'setGoalButtonEnabled', 'setMoodToggleButtonEnabled',
+                'setProactiveConversationButtonEnabled', 'setRerollButtonEnabled', 'setRecentEditButtonEnabled',
+                'setManualSummaryButtonEnabled', 'setObsidianNoteButtonEnabled', 'setTokenUsageBubbleEnabled'
+            ]) window[name] = (...args) => { received[name] = args; };
+            window.eneResponseMotion = {configure: value => { received.motion = [value]; }};
+        """)
 
-    class _FakePage:
-        def runJavaScript(self, code):
-            captured.append(code)
+    def run_script(self, source):
+        value = self.engine.evaluate(source)
+        if value.isError():
+            self.errors.append(value.toString())
+        return value
 
-    class _FakeWebView:
-        def __init__(self):
-            self._page = _FakePage()
+    def arguments(self, name):
+        assert not self.errors, self.errors
+        value = self.run_script(f"JSON.stringify(received[{json.dumps(name)}])")
+        assert value.isString(), f"웹뷰가 {name} 콜백을 받지 못했습니다."
+        return json.loads(value.toString())
 
-        def page(self):
-            return self._page
+    def page(self):
+        return self.web_page
 
-    overlay = OverlayWindow.__new__(OverlayWindow)
-    overlay.settings = _DummySettings({"ui_language": "ko"})
-    overlay.web_view = _FakeWebView()
-    overlay._page_loaded = True
+    def settings(self):
+        return SimpleNamespace(setAttribute=lambda attribute, enabled: None)
 
-    OverlayWindow._sync_ui_strings_to_js(overlay, {"ui_language": "ja"})
+    def setUrl(self, url):
+        assert url.isLocalFile()
 
-    assert captured
-    assert "メッセージを入力してください..." in captured[-1]
-    assert "送信" in captured[-1]
-    assert "考え中..." in captured[-1]
-    assert '"loadingSearching": "検索中..."' in captured[-1]
-    assert '"promises": {' in captured[-1]
-    assert '"proactive": {' in captured[-1]
-    assert '"goals": {' in captured[-1]
-    assert '"live2dParameters": {' in captured[-1]
-    assert '"label": "予定"' in captured[-1]
-    assert '"label": "先回り"' in captured[-1]
-    assert '"label": "Live2D"' in captured[-1]
-    assert '"proactivePanel": {' in captured[-1]
-    assert '"proactivePanel": {"title": "先回り"' in captured[-1]
-    assert '"remove": "先回り会話を削除"' in captured[-1]
-    assert '"live2dParameters": {"title": "Live2Dパラメータ"' in captured[-1]
-    assert '"close": "Live2Dパラメータパネルを閉じる"' in captured[-1]
-    assert '"search": "パラメータを検索"' in captured[-1]
-    assert '"favorites": "お気に入り"' in captured[-1]
-    assert '"warning": "装飾調整用です。表情、目、口、頭、体の動きに関するパラメータは、表情、リップシンク、なで反応と競合する場合があるため、触らないことをおすすめします。"' in captured[-1]
-    assert '"empty": "表示するパラメータはありません。"' in captured[-1]
-    assert '"toastSaveSuccess": "Live2Dパラメータを保存しました。"' in captured[-1]
-    assert '"goalPanel": {' in captured[-1]
-    assert '"goalPanel": {"label": "目標", "title": "エネの目標"' in captured[-1]
-    assert '"title": "エネの目標"' in captured[-1]
-    assert '"shortTerm": "短期"' in captured[-1]
-    assert '"saved": "会話の約束を保存しました。"' in captured[-1]
-    assert '"empty": "予定された会話の約束はありません。"' in captured[-1]
-    assert '"sensitive": "敏感"' in captured[-1]
-    assert '"tense": "警戒気味"' in captured[-1]
-    assert '"drained": "ぐったり"' in captured[-1]
-    assert '"lonely"' not in captured[-1]
+    def setZoomFactor(self, factor):
+        pass
+
+
+@pytest.fixture
+def offline_overlay(tmp_path, isolated_ui_paths, monkeypatch):
+    from src.core import overlay_window
+    from src.core.settings import Settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(overlay_window, "QWebEngineView", _OfflineWebView)
+    settings = Settings()
+    settings.update({"ui_language": "ko", "mouse_tracking_enabled": False, "enable_away_nudge": False})
+    configure_i18n(language="ko", locales_dir=_BUNDLED_LOCALES)
+    overlay = overlay_window.OverlayWindow(settings)
+    view = overlay.findChild(_OfflineWebView)
+    view.loadFinished.emit(True)
+    try:
+        yield overlay, view
+    finally:
+        overlay.close()
+        overlay.deleteLater()
+
+
+def test_overlay_previews_translated_chat_strings_and_restores_saved_language(offline_overlay):
+    overlay, view = offline_overlay
+    assert view.arguments("applyENEUiStrings")[0]["resolvedLanguage"] == "ko"
+    overlay.preview_settings({"ui_language": "ja"})
+    strings, = view.arguments("applyENEUiStrings")
+    assert strings["resolvedLanguage"] == "ja"
+    assert strings["input"]["placeholder"] == "メッセージを入力してください..."
+    assert (strings["send"], strings["loading"], strings["loadingSearching"]) == ("送信", "考え中...", "検索中...")
+    assert {name: strings["actions"][name]["label"] for name in ("promises", "proactive", "goals", "live2dParameters")} == {
+        "promises": "予定", "proactive": "先回り", "goals": "目標", "live2dParameters": "Live2D",
+    }
+    assert strings["proactivePanel"]["title"] == "先回り"
+    assert strings["proactivePanel"]["remove"] == "先回り会話を削除"
+    live2d = strings["live2dParameters"]
+    assert [live2d[key] for key in ("title", "close", "search", "favorites")] == [
+        "Live2Dパラメータ", "Live2Dパラメータパネルを閉じる", "パラメータを検索", "お気に入り",
+    ]
+    assert all(term in live2d["warning"] for term in ("表情", "リップシンク", "競合"))
+    assert live2d["empty"] == "表示するパラメータはありません。"
+    assert live2d["toastSaveSuccess"] == "Live2Dパラメータを保存しました。"
+    assert [strings["goalPanel"][key] for key in ("label", "title", "shortTerm")] == ["目標", "エネの目標", "短期"]
+    assert strings["promiseNotice"]["saved"] == "会話の約束を保存しました。"
+    assert strings["promisePanel"]["empty"] == "予定された会話の約束はありません。"
+    assert strings["mood"]["states"]["sensitive"] == "敏感"
+    assert strings["mood"]["states"]["tense"] == "警戒気味"
+    assert strings["mood"]["temporaryStates"]["drained"] == "ぐったり"
+    assert "lonely" not in strings["mood"]["states"]
+
+    overlay.restore_settings()
+    restored, = view.arguments("applyENEUiStrings")
+    assert restored["resolvedLanguage"] == "ko" and restored["send"] == "전송"
 
 
 def test_live2d_parameter_favorites_label_is_localized_in_bundled_locales():
@@ -5319,381 +4373,35 @@ def test_image_avatar_settings_locale_keys_exist_in_bundled_locales():
             resolve_key(locale_data, key)
 
 
-def test_chat_web_script_has_runtime_i18n_hooks():
-    assets_root = Path(__file__).resolve().parents[1] / "assets" / "web"
-    content = _read_web_runtime_script_text(assets_root)
-
-    assert "window.applyENEUiStrings = function applyENEUiStrings(config)" in content
-    assert "chatInput.placeholder = currentUiStrings.input.placeholder;" in content
-    assert "sendButton.textContent = currentUiStrings.send;" in content
-    assert "moodStatusLabel.textContent = formatMoodStatusText(label, temporaryState);" in content
-    assert "moodResetButton.textContent = currentUiStrings.mood.reset;" in content
-    assert "moodResetButton.setAttribute('aria-label', currentUiStrings.mood.reset);" in content
-    assert "moodPrimaryLabel.textContent = currentUiStrings.mood.primaryEmotion;" in content
-    assert "moodSecondaryLabel.textContent = currentUiStrings.mood.secondaryEmotion;" in content
-    assert "moodTrustLabel.textContent = currentUiStrings.mood.trust;" in content
-    assert "if (typeof rerenderMoodDetailsForLocale === 'function')" in content
-    assert "trustLevels: { low: '낮음', medium: '보통', high: '높음' }" in content
-    assert "trustLevels: { low: 'Low', medium: 'Medium', high: 'High' }" in content
-    assert "trustLevels: { low: '低い', medium: '普通', high: '高い' }" in content
-    assert "ko: {" in content and "en: {" in content and "ja: {" in content
-    assert "promiseRemindersButton.textContent = currentUiStrings.actions.promises.label;" in content
-    assert "proactiveConversationsButton.textContent = currentUiStrings.actions.proactive.label;" in content
-    assert "live2dParametersButton.textContent = currentUiStrings.actions.live2dParameters.label;" in content
-    assert "goalButton.textContent = currentUiStrings.actions.goals.label;" in content
-    assert "goalButton.setAttribute('aria-label', currentUiStrings.actions.goals.title);" in content
-    assert "label: goalPanel.label || DEFAULT_UI_STRINGS.goalPanel.label" in content
-    assert "title: live2dParameters.title || DEFAULT_UI_STRINGS.live2dParameters.title" in content
-    assert "close: live2dParameters.close || DEFAULT_UI_STRINGS.live2dParameters.close" in content
-    assert "live2dParametersCloseButton.title = currentUiStrings.live2dParameters.close;" in content
-    assert "live2dParametersSearch.setAttribute('aria-label', currentUiStrings.live2dParameters.search);" in content
-    assert "window.setProactiveConversationButtonEnabled = function setProactiveConversationButtonEnabled(enabled)" in content
-    assert "window.setProactiveConversationItems = function setProactiveConversationItems(items)" in content
-    assert "window.setGoalButtonEnabled = function setGoalButtonEnabled(enabled)" in content
-    assert "window.setGoalItems = function setGoalItems(value)" in content
-    assert "renderGoalPanel();" in content
-    assert "setGoalPanelOpen(false);\n        setPromiseRemindersPanelOpen(nextOpen);" in content
-    assert "setPromiseRemindersPanelOpen(false);\n        setGoalPanelOpen(!goalPanelOpen);" in content
-    assert "renderPromiseReminderPanel();" in content
-
-
-def test_overlay_window_syncs_message_split_settings_to_webview(tmp_path):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir(parents=True, exist_ok=True)
-    (locales_dir / "en.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ja.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ko.json").write_text("{}", encoding="utf-8-sig")
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    from src.core.overlay_window import OverlayWindow
-
-    captured = []
-
-    class _FakePage:
-        def runJavaScript(self, code):
-            captured.append(code)
-
-    class _FakeWebView:
-        def __init__(self):
-            self._page = _FakePage()
-
-        def page(self):
-            return self._page
-
-    overlay = OverlayWindow.__new__(OverlayWindow)
-    overlay.settings = _DummySettings({"message_split_enabled": False})
-    from src.core.companion.chat_display_bridge import CompanionChatDisplayBridge
-    from types import SimpleNamespace
-    display = CompanionChatDisplayBridge(SimpleNamespace(settings=overlay.settings))
-    overlay.bridge = SimpleNamespace(_ensure_companion_chat_display=lambda: display)
-    overlay.web_view = _FakeWebView()
-    overlay._page_loaded = True
-
-    OverlayWindow._sync_message_split_settings_to_js(overlay, {"message_split_enabled": True})
-
-    assert captured
-    assert 'window.eneMessageSplitConfig = {"enabled": true};' in captured[-1]
-    assert "window.setMessageSplitConfig(window.eneMessageSplitConfig);" in captured[-1]
-
-
-def test_overlay_window_syncs_synthetic_gesture_scale_to_webview(tmp_path):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir(parents=True, exist_ok=True)
-    (locales_dir / "en.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ja.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ko.json").write_text("{}", encoding="utf-8-sig")
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    from src.core.overlay_window import OverlayWindow
-
-    captured = []
-
-    class _FakePage:
-        def runJavaScript(self, code):
-            captured.append(code)
-
-    class _FakeWebView:
-        def __init__(self):
-            self._page = _FakePage()
-
-        def page(self):
-            return self._page
-
-    overlay = OverlayWindow.__new__(OverlayWindow)
-    overlay.settings = _DummySettings({"synthetic_gesture_scale": 1.0})
-    overlay.web_view = _FakeWebView()
-    overlay._page_loaded = True
-
+def test_overlay_previews_voice_motion_and_chat_display_settings(offline_overlay):
+    overlay, view = offline_overlay
     model = "samples/blue/avatar.model3.json"
-    OverlayWindow._sync_idle_motion_settings_to_js(overlay, {
-        "synthetic_gesture_scale": 1.7, "response_motion_mode": "accent",
-        "model_json_path": model, "response_gesture_repeat_limits": {model: 2},
-        "emotion_motion_overlap_percentages": {model: 60},
+    overlay.preview_settings({
+        "model_json_path": model, "response_motion_mode": "accent", "synthetic_gesture_scale": 1.7,
+        "response_gesture_repeat_limits": {model: 2}, "emotion_motion_overlap_percentages": {model: 60},
         "emotion_motion_overrides": {model: {"__proto__": "shy", "soft_smile": "none"}},
+        "enable_expressive_motion": True, "expressive_motion_strength": 1.4, "expressive_motion_speed": 0.8,
+        "expressive_motion_speech_boost": 0.0, "enable_expressive_pose_transitions": True,
+        "enable_idle_synthetic_gestures": True, "idle_synthetic_gesture_frequency": "high",
+        "message_split_enabled": True,
     })
-
-    assert any("window.setSyntheticGestureScale(1.700);" in code for code in captured)
-    motion = next(code for code in captured if "eneResponseMotion?.configure" in code)
-    encoded = motion.split("?.configure(JSON.parse(", 1)[1].removesuffix("));")
-    config = json.loads(json.loads(encoded))
-    assert (config["mode"], config["repeatLimit"]) == ("accent", 2)
-    assert config["overlapPercent"] == 60
-    assert config["emotionOverrides"] == {"__proto__": "shy", "soft_smile": "none"}
-
-
-def test_overlay_window_syncs_expressive_motion_settings_to_webview():
-    _get_qapp()
-    locales_dir = Path(__file__).resolve().parents[1] / "src" / "locales"
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    from src.core.overlay_window import OverlayWindow
-
-    captured = []
-
-    class _FakePage:
-        def runJavaScript(self, code):
-            captured.append(code)
-
-    class _FakeWebView:
-        def __init__(self):
-            self._page = _FakePage()
-
-        def page(self):
-            return self._page
-
-    overlay = OverlayWindow.__new__(OverlayWindow)
-    overlay.settings = _DummySettings({})
-    overlay.web_view = _FakeWebView()
-    overlay._page_loaded = True
-
-    OverlayWindow._sync_idle_motion_settings_to_js(
-        overlay,
-        {
-            "enable_expressive_motion": True,
-            "expressive_motion_strength": 1.4,
-            "expressive_motion_speed": 0.8,
-            "expressive_motion_speech_boost": 0.0,
-            "enable_expressive_pose_transitions": True,
-        },
-    )
-
-    assert any("window.setExpressiveMotionConfig(true, 1.400, 0.800, 0.000, true);" in code for code in captured)
+    assert view.arguments("setMessageSplitConfig") == [{"enabled": True}]
+    assert view.arguments("setSyntheticGestureScale") == [1.7]
+    assert view.arguments("setExpressiveMotionConfig") == [True, 1.4, 0.8, 0.0, True]
+    assert view.arguments("setIdleSyntheticGestureConfig") == [True, "high"]
+    motion, = view.arguments("motion")
+    assert (motion["mode"], motion["repeatLimit"], motion["overlapPercent"]) == ("accent", 2, 60)
+    assert motion["emotionOverrides"] == {"__proto__": "shy", "soft_smile": "none"}
 
 
-def test_overlay_window_syncs_idle_synthetic_gesture_settings_to_webview(tmp_path):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir(parents=True, exist_ok=True)
-    (locales_dir / "en.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ja.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ko.json").write_text("{}", encoding="utf-8-sig")
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    from src.core.overlay_window import OverlayWindow
-
-    captured = []
-
-    class _FakePage:
-        def runJavaScript(self, code):
-            captured.append(code)
-
-    class _FakeWebView:
-        def __init__(self):
-            self._page = _FakePage()
-
-        def page(self):
-            return self._page
-
-    overlay = OverlayWindow.__new__(OverlayWindow)
-    overlay.settings = _DummySettings({})
-    overlay.web_view = _FakeWebView()
-    overlay._page_loaded = True
-
-    OverlayWindow._sync_idle_motion_settings_to_js(
-        overlay,
-        {
-            "enable_idle_synthetic_gestures": True,
-            "idle_synthetic_gesture_frequency": "high",
-        },
-    )
-
-    assert any('window.setIdleSyntheticGestureConfig(true, "high");' in code for code in captured)
-
-
-def test_overlay_window_syncs_goal_button_visibility_to_webview(tmp_path):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir(parents=True, exist_ok=True)
-    (locales_dir / "en.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ja.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ko.json").write_text("{}", encoding="utf-8-sig")
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    from src.core.overlay_window import OverlayWindow
-
-    captured = []
-
-    class _FakePage:
-        def runJavaScript(self, code):
-            captured.append(code)
-
-    class _FakeWebView:
-        def __init__(self):
-            self._page = _FakePage()
-
-        def page(self):
-            return self._page
-
-    overlay = OverlayWindow.__new__(OverlayWindow)
-    overlay.settings = _DummySettings({"enable_ene_goals": True, "show_ene_goal_button": True})
-    overlay.web_view = _FakeWebView()
-    overlay._page_loaded = True
-
-    OverlayWindow._sync_goal_button_visibility_to_js(overlay, {"show_ene_goal_button": False})
-    OverlayWindow._sync_goal_button_visibility_to_js(
-        overlay,
-        {"enable_ene_goals": False, "show_ene_goal_button": True},
-    )
-    OverlayWindow._sync_goal_button_visibility_to_js(
-        overlay,
-        {"enable_ene_goals": True, "show_ene_goal_button": True},
-    )
-
-    assert captured == [
-        "window.setGoalButtonEnabled(false);",
-        "window.setGoalButtonEnabled(false);",
-        "window.setGoalButtonEnabled(true);",
-    ]
-
-
-def test_overlay_window_syncs_proactive_button_visibility_to_webview(tmp_path):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir(parents=True, exist_ok=True)
-    (locales_dir / "en.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ja.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ko.json").write_text("{}", encoding="utf-8-sig")
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    from src.core.overlay_window import OverlayWindow
-
-    captured = []
-
-    class _FakePage:
-        def runJavaScript(self, code):
-            captured.append(code)
-
-    class _FakeWebView:
-        def __init__(self):
-            self._page = _FakePage()
-
-        def page(self):
-            return self._page
-
-    overlay = OverlayWindow.__new__(OverlayWindow)
-    overlay.settings = _DummySettings({"enable_proactive_conversation": True})
-    overlay.web_view = _FakeWebView()
-    overlay._page_loaded = True
-
-    OverlayWindow._sync_proactive_conversation_button_visibility_to_js(
-        overlay,
-        {"enable_proactive_conversation": False},
-    )
-    OverlayWindow._sync_proactive_conversation_button_visibility_to_js(
-        overlay,
-        {"enable_proactive_conversation": True},
-    )
-
-    assert captured == [
-        "window.setProactiveConversationButtonEnabled(false);",
-        "window.setProactiveConversationButtonEnabled(true);",
-    ]
-
-
-def test_overlay_window_mood_button_depends_on_mood_system_not_response_analysis(tmp_path):
-    _get_qapp()
-    locales_dir = tmp_path / "locales"
-    locales_dir.mkdir(parents=True, exist_ok=True)
-    (locales_dir / "en.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ja.json").write_text("{}", encoding="utf-8-sig")
-    (locales_dir / "ko.json").write_text("{}", encoding="utf-8-sig")
-    configure_i18n(language="ko", locales_dir=locales_dir, system_locale="ko_KR")
-
-    from src.core.overlay_window import OverlayWindow
-
-    captured = []
-
-    class _FakePage:
-        def runJavaScript(self, code):
-            captured.append(code)
-
-    class _FakeWebView:
-        def __init__(self):
-            self._page = _FakePage()
-
-        def page(self):
-            return self._page
-
-    overlay = OverlayWindow.__new__(OverlayWindow)
-    overlay.settings = _DummySettings({"show_mood_toggle_button": True, "enable_mood_system": True})
-    overlay.web_view = _FakeWebView()
-    overlay._page_loaded = True
-
-    OverlayWindow._sync_mood_toggle_button_visibility_to_js(
-        overlay,
-        {"show_mood_toggle_button": True, "enable_mood_system": True, "enable_response_analysis": False},
-    )
-    OverlayWindow._sync_mood_toggle_button_visibility_to_js(
-        overlay,
-        {"show_mood_toggle_button": False, "enable_mood_system": True, "enable_response_analysis": True},
-    )
-    OverlayWindow._sync_mood_toggle_button_visibility_to_js(
-        overlay,
-        {"show_mood_toggle_button": True, "enable_mood_system": False, "enable_response_analysis": True},
-    )
-
-    assert captured == [
-        "window.setMoodToggleButtonEnabled(true);",
-        "window.setMoodToggleButtonEnabled(false);",
-        "window.setMoodToggleButtonEnabled(false);",
-    ]
-
-
-def test_chat_web_assets_translate_mood_axis_labels_and_center_floating_buttons():
-    assets_root = Path(__file__).resolve().parents[1] / "assets" / "web"
-    script_content = _read_web_runtime_script_text(assets_root)
-    html_content = (assets_root / "index.html").read_text(encoding="utf-8")
-    css_content = (assets_root / "style.css").read_text(encoding="utf-8")
-
-    assert 'id="proactive-conversations-floating-btn"' in html_content
-    assert 'id="proactive-conversations-panel"' in html_content
-    assert 'id="proactive-conversations-list"' in html_content
-    assert 'id="mood-meter-name-valence"' in html_content
-    assert 'id="mood-meter-name-bond"' in html_content
-    assert 'id="mood-meter-name-energy"' in html_content
-    assert 'id="mood-meter-name-stress"' in html_content
-    assert 'id="mood-detail-primary"' in html_content
-    assert 'id="mood-detail-secondary"' in html_content
-    assert 'id="mood-detail-trust"' in html_content
-    assert 'id="mood-state-reset-btn"' in html_content
-    assert 'aria-label="기분 상태 초기화"' in html_content
-    assert 'min-height: 44px' in html_content
-    assert 'id="goal-toggle-floating-btn"' in html_content
-    assert 'id="goal-status-panel"' in html_content
-    assert 'id="goal-status-list"' in html_content
-    assert "moodMeterNameValence.textContent = currentUiStrings.mood.axis.valence;" in script_content
-    assert "moodMeterNameBond.textContent = currentUiStrings.mood.axis.bond;" in script_content
-    assert "moodMeterNameEnergy.textContent = currentUiStrings.mood.axis.energy;" in script_content
-    assert "moodMeterNameStress.textContent = currentUiStrings.mood.axis.stress;" in script_content
-    assert "function applyMoodSnapshot(snapshot)" in script_content
-    assert "secondaryRow.classList.toggle('hidden', !secondaryEmotion);" in script_content
-    assert "setMoodMeterWidth(trustMeter, normalizeMoodAxis(trust));" in script_content
-    assert "window.confirm(strings.resetConfirm)" in script_content
-    assert "window.pyBridge.reset_mood_state(true" in script_content
-    assert "moodResetButton.disabled = true;" in script_content
-    assert "proactive-conversation-item" in css_content
-    assert "goal-status-item" in css_content
-    assert "justify-content: center;" in css_content
-    assert "text-align: center;" in css_content
+def test_overlay_action_buttons_follow_visible_and_enabled_preferences(offline_overlay):
+    overlay, view = offline_overlay
+    for feature, show, analysis in [(True, True, False), (True, False, True), (False, True, True)]:
+        overlay.preview_settings({
+            "enable_ene_goals": feature, "show_ene_goal_button": show,
+            "enable_proactive_conversation": feature, "enable_mood_system": feature,
+            "show_mood_toggle_button": show, "enable_response_analysis": analysis,
+        })
+        assert view.arguments("setGoalButtonEnabled") == [feature and show]
+        assert view.arguments("setProactiveConversationButtonEnabled") == [feature]
+        assert view.arguments("setMoodToggleButtonEnabled") == [feature and show]
