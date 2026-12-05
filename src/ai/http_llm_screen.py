@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext
 from dataclasses import replace
+from threading import Lock
+from time import monotonic
 from typing import Mapping
+from urllib.parse import quote
 
 import requests
 
@@ -31,6 +35,37 @@ _REQUEST_METHODS = {
     "anthropic": "_request_anthropic",
     "ollama": "_request_ollama",
 }
+
+# 등록된 공급자의 모델 조회는 해당 공급자의 원래 API에서만 수행한다.
+_CATALOG_ENDPOINTS = {
+    ("openrouter", "https://openrouter.ai/api/v1/chat/completions"): "https://openrouter.ai/api/v1/model/",
+    ("anthropic", "https://api.anthropic.com/v1/messages"): "https://api.anthropic.com/v1/models/",
+}
+
+
+def _catalog_screen_support(provider: str, url: str, headers: Mapping[str, str]) -> bool | None:
+    try:
+        response = requests.get(url, headers=headers, timeout=2, allow_redirects=False)
+        if response.status_code != 200:
+            return None
+        data = response.json()
+        if provider == "anthropic":
+            supported = data["capabilities"]["image_input"]["supported"]
+            return supported if isinstance(supported, bool) else None
+        architecture = data["data"]["architecture"]
+        if not isinstance(architecture, dict):
+            return None
+        known = []
+        for field, modality in (("input_modalities", "image"), ("output_modalities", "text")):
+            values = architecture.get(field)
+            if isinstance(values, list) and values and all(isinstance(value, str) for value in values):
+                known.append(modality in values)
+        if False in known:
+            return False
+        return True if len(known) == 2 else None
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        # 모델 정보는 선택 사항이다. 실제 생성 요청의 오류는 원래 경로에서 처리한다.
+        return None
 
 
 class _ObservationExpired(Exception):
@@ -91,8 +126,37 @@ def _prepare_screen_payload(
 
 class _ScreenClientMixin(_CommonMixin):
     @property
+    def supports_screen_transport(self) -> bool:
+        return self.wire_format in _REQUEST_METHODS
+
+    @property
     def supports_screen_input(self) -> bool:
-        return self.wire_format in _REQUEST_METHODS and getattr(self, "supports_image_input", True)
+        return self._allows_screen_input(lookup=False)
+
+    def _allows_screen_input(self, *, lookup: bool) -> bool:
+        enabled = getattr(self, "screen_model_supported", getattr(self, "supports_image_input", True))
+        if not self.supports_screen_transport or not enabled:
+            return False
+        catalog = _CATALOG_ENDPOINTS.get((self.provider_name, self.endpoint))
+        if catalog is None:
+            return True
+        model = self.model_name
+        parts = model.split("/", 1) if self.provider_name == "openrouter" else [model]
+        url = catalog + "/".join(quote(part, safe="") for part in parts)
+        # 자동 관찰과 질문은 조회를 공유하고, UI는 네트워크와 잠금을 기다리지 않는다.
+        guard = self.__dict__.setdefault("_screen_catalog_lock", Lock()) if lookup else nullcontext()
+        with guard:
+            cached = getattr(self, "_screen_catalog_result", None)
+            if cached and cached[0] == url and monotonic() < cached[2]:
+                return cached[1]
+            if not lookup:
+                return True
+            supported = _catalog_screen_support(self.provider_name, url, self._headers())
+            allowed = supported is not False
+            # 일시적 실패 시 화면 질문은 계속 허용하고 매 프레임마다 조회하지 않는다.
+            ttl = 60 if supported is None else 3600
+            self._screen_catalog_result = (url, allowed, monotonic() + ttl)
+            return allowed
 
     def _request_screen(self, descriptor: HTTPFinalRequestDescriptor, frame: ScreenFrame) -> str | ProviderResponse:
         request = getattr(self, _REQUEST_METHODS[self.wire_format])
@@ -155,7 +219,7 @@ class _ScreenClientMixin(_CommonMixin):
             progress_callback=progress_callback,
             include_life_record_context=include_life_record_context,
         )
-        if not self.supports_screen_input or screen_frame is None:
+        if screen_frame is None or not self._allows_screen_input(lookup=True):
             return self.send_message(
                 f"{enhanced}\n\n{SCREEN_UNAVAILABLE_HINT}", history_user_content=message,
                 request_device=request_device, mood_event_context=mood_event_context,
@@ -173,7 +237,7 @@ class _ScreenClientMixin(_CommonMixin):
 
     def observe_screen_once(self, prompt: str, screen_frame: ScreenFrame | None) -> str:
         """대화, 기억, 도구, 진단 상태를 조회하거나 갱신하지 않는 단발 관찰."""
-        if not self.supports_screen_input or screen_frame is None:
+        if screen_frame is None or not self._allows_screen_input(lookup=True):
             return ""
         mode = ResponseMode.LEGACY_TAGS
         context = LLMRequestContext(

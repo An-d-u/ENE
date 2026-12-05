@@ -3,6 +3,7 @@ import base64
 import copy
 from io import BytesIO
 import json
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,6 +14,9 @@ from src.ai.http_llm_clients import (
     AnthropicClient, CohereClient, GoogleCloudClient, MistralClient,
     OllamaClient, OpenAICompatibleClient, OpenAIResponseAPIClient,
 )
+from src.ai.llm_provider import LLMProviderConfig, create_llm_client
+from src.core.bridge_mixins.screen import ScreenBridgeMixin
+from src.core.bridge_workers import AIWorker
 from src.core.debug_logging import configure_debug_logging
 from src.core.screen_frame import SCREEN_UNAVAILABLE_HINT, ScreenFrame
 from tests.http_structured_fixtures import DummyHTTPResponse, legacy_final_reply, native_final_reply, structured_settings
@@ -71,9 +75,16 @@ def assert_current_image(wire, payload):
         assert payload["messages"][-1]["content"][-1]["image_url"]["url"] == "data:image/jpeg;base64," + ENCODED
 
 
-@pytest.mark.parametrize("cls", FORMATS)
-def test_screen_question_only_attaches_at_current_transmission(monkeypatch, cls):
-    client = make_client(cls)
+@pytest.mark.parametrize("api_format", ["openai_compatible", "openai_response_api", "google_cloud", "anthropic", "ollama"])
+def test_screen_question_only_attaches_at_current_transmission(monkeypatch, api_format):
+    client = create_llm_client(
+        LLMProviderConfig(provider="custom_api", model_name="synthetic-future", api_key="synthetic"),
+        settings=structured_settings(custom_api_format=api_format, custom_api_url="https://example.invalid/api",
+                                     ollama_image_input_enabled=True, structured_response_mode="legacy"),
+    )
+    bridge = ScreenBridgeMixin()
+    bridge.llm_client = client
+    assert json.loads(bridge.get_screen_share_state())["available"] is (sys.platform == "win32")
     client._history = [{"role": "user", "content": "합성 이전 질문"}]
     wire = []
     context = AsyncMock(return_value=QUESTION + " 합성 기억")
@@ -85,11 +96,15 @@ def test_screen_question_only_attaches_at_current_transmission(monkeypatch, cls)
         return response(client.wire_format, legacy_final_reply(ANSWER) + summary)
 
     monkeypatch.setattr(requests, "post", post)
-    result = asyncio.run(client.send_screen_question(
-        QUESTION, ScreenFrame(JPEG, lambda: True), latest_user_message="합성 최근 질문",
+    worker = AIWorker(
+        client, QUESTION, screen_frame=ScreenFrame(JPEG, lambda: True), latest_user_message="합성 최근 질문",
         include_life_record_context=True, request_device="pc",
-    ))
-    assert result[0] == ANSWER
+    )
+    replies, errors = [], []
+    worker.response_ready.connect(lambda text, *_: replies.append(text))
+    worker.error_occurred.connect(errors.append)
+    worker.run()
+    assert replies == [ANSWER] and not errors
     assert client.get_last_response_delivery_metadata().visual_summary.endswith("합성 도형은 원형이다.")
     assert context.await_args.kwargs["latest_user_message"] == "합성 최근 질문"
     assert context.await_args.kwargs["include_life_record_context"] is True
@@ -105,6 +120,12 @@ def test_screen_question_only_attaches_at_current_transmission(monkeypatch, cls)
     assert len(wire) == 2
     assert ENCODED not in str(wire[-1])
     assert "synthetic-response-id" not in str(wire[-1])
+
+    if api_format != "ollama":
+        attachment = AIWorker(client, QUESTION, images=[{"dataUrl": "data:image/jpeg;base64," + ENCODED}])
+        attachment.error_occurred.connect(errors.append)
+        attachment.run()
+        assert len(errors) == 1 and len(wire) == 2
 
 
 @pytest.mark.parametrize("cls", FORMATS)
@@ -235,3 +256,37 @@ def test_supported_wire_formats_also_obey_model_image_capability(cls):
 @pytest.mark.parametrize("cls", (CohereClient, MistralClient))
 def test_text_only_wire_formats_do_not_offer_screen(cls):
     assert not getattr(make_client(cls), "supports_screen_input", False)
+
+
+@pytest.mark.parametrize(("provider", "metadata", "allowed"), [
+    ("openrouter", {"data": {"architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}}}, True),
+    ("openrouter", {"data": {"architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}}}, False),
+    ("openrouter", {"data": {"architecture": {"input_modalities": ["image"], "output_modalities": ["audio"]}}}, False),
+    ("anthropic", {"capabilities": {"image_input": {"supported": False}}}, False),
+    ("anthropic", {}, True),
+    ("openrouter", None, True),
+])
+def test_screen_uses_provider_information_when_available(monkeypatch, provider, metadata, allowed):
+    queried, sent = [], []
+
+    def lookup(url, **kwargs):
+        queried.append(url)
+        if metadata is None:
+            raise requests.Timeout()
+        return DummyHTTPResponse(metadata)
+
+    monkeypatch.setattr(requests, "get", lookup)
+    model = "synthetic/future" if provider == "openrouter" else "synthetic-future"
+    client = create_llm_client(LLMProviderConfig(provider=provider, api_key="synthetic", model_name=model))
+
+    def post(url, **kwargs):
+        sent.append(kwargs["json"])
+        return response(client.wire_format, OBSERVATION)
+
+    monkeypatch.setattr(requests, "post", post)
+    for _ in range(2):
+        assert client.observe_screen_once(QUESTION, ScreenFrame(JPEG, lambda: True)) == (OBSERVATION if allowed else "")
+    assert len(queried) == 1
+    assert len(sent) == (2 if allowed else 0)
+    for payload in sent:
+        assert_current_image(client.wire_format, payload)

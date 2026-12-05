@@ -714,10 +714,14 @@ def create_llm_client(
             }
             client.supports_image_input = bool(client.llm_capabilities[LLMCapability.IMAGE_INPUT.value])
             if _BUILTIN_PROVIDER_BUILDERS.get(provider) is builder:
-                client.screen_model_supported = client.supports_image_input and (
-                    getattr(client, "wire_format", "") == "ollama"
-                    or supports_screen_model(provider, client.model_name)
+                # 수동 첨부와 별도로 선택한 서버의 화면 전송 기능을 사용한다.
+                wire_supports_screen = (
+                    client.wire_format != "ollama"
+                    and getattr(client, "supports_screen_transport", False)
                 )
+                client.screen_model_supported = (
+                    client.supports_image_input or wire_supports_screen
+                ) and supports_screen_model(provider, client.model_name)
         except Exception:
             pass
     return client

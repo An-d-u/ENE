@@ -4,6 +4,7 @@
 from datetime import datetime
 
 from ..ai.persona_names import korean_with_and_particle
+from ..ai.promise_reminder_manager import GENERIC_PROMISE_TITLE, normalize_promise_text
 
 
 def collect_promise_ids(items: list | None) -> list[str]:
@@ -23,11 +24,16 @@ def collect_promise_ids(items: list | None) -> list[str]:
 def promise_fire_signature(payload: dict | None) -> str:
     """같은 예약 발화인지 판별할 간단한 서명을 만든다."""
     data = payload or {}
-    title = str(data.get("title", "") or "").strip().lower()
+    title = normalize_promise_text(data.get("title", "")).lower()
     trigger_at = str(data.get("trigger_at", "") or "").strip()
     trigger_key = trigger_at[:16] if trigger_at else ""
     if not title or not trigger_key:
         return ""
+    excerpt = normalize_promise_text(data.get("source_excerpt", ""))
+    if excerpt:
+        return f"{title}|{trigger_key}|{excerpt}"
+    if title == GENERIC_PROMISE_TITLE:
+        return str(data.get("id") or "")
     return f"{title}|{trigger_key}"
 
 

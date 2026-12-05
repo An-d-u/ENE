@@ -7,7 +7,6 @@ import pytest
 
 from src.ai.http_llm_common import _CommonMixin
 from tests.test_companion_admission import admission  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_companion_edit_reroll import command, state
 
 
@@ -122,7 +121,7 @@ def test_repeated_failure_keeps_same_retry_target_and_original_input(admission, 
 
 @pytest.mark.parametrize("prior_success", [False, True])
 def test_failure_display_events_move_reroll_to_failed_turn(admission, prior_success):
-    from tests.test_chat_dom_runtime import run_dom_case
+    from tests.chat_dom import run_dom_case
 
     bridge, _, _, _ = admission
     if prior_success:
@@ -267,7 +266,7 @@ def test_successful_reply_retry_failure_never_leaves_extra_chat_bubbles(
     admission, kind, deferred_tts
 ):
     from tests.companion_helpers import sample_id
-    from tests.test_chat_dom_runtime import run_dom_case
+    from tests.chat_dom import run_dom_case
 
     bridge, _, _, _ = admission
     bridge.llm_client = _CommonMixin()

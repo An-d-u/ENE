@@ -2,9 +2,10 @@
 
 import json
 from pathlib import Path
-import subprocess
 
 import pytest
+
+from tests.node_cases import run_node_case
 
 
 WEB = Path(__file__).resolve().parents[1] / "assets/web"
@@ -24,10 +25,13 @@ SCRIPTS = [
 
 
 def run_character(case):
-    source = "\n".join((WEB / name).read_text(encoding="utf-8") for name in SCRIPTS)
     harness = r"""
 const vm = require('vm');
 const assert = require('assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const [web, ...assets] = caseOptions;
+const readAsset = name => fs.readFileSync(path.join(web, name), 'utf8');
 const listeners = new Map(), timers = new Map(), frames = new Map();
 const calls = [], inputs = [], values = new Map();
 const applications = [], resizes = [], hitPoints = [], mediaQueries = [];
@@ -95,7 +99,7 @@ const context = {
 Object.assign(context,target('window'));
 context.window=context;
 const ctx=vm.createContext(context);
-vm.runInContext(SOURCE,ctx);
+vm.runInContext(assets.map(readAsset).join('\n'),ctx);
 async function tick() { now+=50;const work=[...frames.values()];frames.clear();work.forEach(fn=>fn(now));await Promise.resolve(); }
 const snapshot={status:'ready',model_version:'a'.repeat(64),entry_asset_id:'b'.repeat(64),
     expression_ids:['normal','bright'],gesture_ids:['nod'],default_expression:'normal',
@@ -104,23 +108,10 @@ const host={emitInput:value=>inputs.push(value),assetUrl:(kind,id)=>'https://app
 async function main() {
 CASE
 }
-main().then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{console.error(error);process.exitCode=1;});
+main();
 """
-    pc_entry = (WEB / "script.js").read_text(encoding="utf-8")
-    script = harness.replace("SOURCE", json.dumps(source)).replace(
-        "CASE", case.replace("PC_ENTRY", json.dumps(pc_entry))
-        .replace("PHONE_ENTRY", json.dumps((WEB / "character/entry.js").read_text(encoding="utf-8")))
-    )
-    result = subprocess.run(
-        ["node"],
-        input=script,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=20,
-    )
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"ok": True}
+    case = case.replace("PC_ENTRY", "readAsset('script.js')").replace("PHONE_ENTRY", "readAsset('character/entry.js')")
+    return run_node_case(harness.replace("CASE", case), options=[str(WEB), *SCRIPTS])
 
 
 def test_phone_invalidation_preserves_prepared_model_and_cancels_late_expression():

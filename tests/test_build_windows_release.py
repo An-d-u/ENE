@@ -66,12 +66,13 @@ def test_collect_data_mappings_returns_only_release_safe_bundle_targets(tmp_path
     assert (project_root / "assets" / "ref_audio", "assets/ref_audio") not in mappings
 
 
-def test_release_mappings_include_life_ui_and_default_world_but_exclude_user_data(tmp_path):
+def test_release_mappings_include_life_assets_and_exclude_user_data_and_prototypes(tmp_path):
     from scripts.build_windows_release import collect_data_mappings
 
     project_root = tmp_path / "ENE"
     default_world = project_root / "prompts" / "defaults" / "life_world.md"
     life_panel = project_root / "assets" / "web" / "runtime_life_record_panel.js"
+    prototype = project_root / "docs" / "prototypes" / "synthetic_settings_preview.py"
     runtime_prompts = [
         project_root / "prompts" / name
         for name in (
@@ -86,6 +87,8 @@ def test_release_mappings_include_life_ui_and_default_world_but_exclude_user_dat
     default_world.write_text("# Synthetic village", encoding="utf-8")
     life_panel.parent.mkdir(parents=True)
     life_panel.write_text("// synthetic panel", encoding="utf-8")
+    prototype.parent.mkdir(parents=True)
+    prototype.write_text("# 합성 설정 화면 시안", encoding="utf-8")
     for runtime_prompt in runtime_prompts:
         runtime_prompt.write_text("# Runtime-only synthetic prompt", encoding="utf-8")
     mappings = collect_data_mappings(project_root)
@@ -101,6 +104,7 @@ def test_release_mappings_include_life_ui_and_default_world_but_exclude_user_dat
     assert ("prompts/defaults", "prompts/defaults") in normalized
     assert is_collected(default_world)
     assert is_collected(life_panel)
+    assert not is_collected(prototype)
     assert not any(is_collected(runtime_prompt) for runtime_prompt in runtime_prompts)
     assert all(target != "prompts" for _source, target in normalized)
     assert {

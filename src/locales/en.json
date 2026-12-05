@@ -231,6 +231,8 @@
   "memory.detail.type": "Type",
   "memory.detail.confidence": "Confidence",
   "memory.detail.migration": "Migration",
+  "memory.detail.entities": "Entities",
+  "memory.detail.importance_reason": "Importance reason",
   "memory.detail.important": "Importance",
   "memory.detail.embedding": "Embedding",
   "memory.tuning.title": "Memory retrieval settings",

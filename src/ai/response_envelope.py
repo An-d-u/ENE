@@ -553,7 +553,7 @@ def _normalize_response_tuple(
 
     normalized_reply = _normalize_string(payload[0], "reply", invalid_paths)
     reply = (
-        sanitize_visible_response_text(normalized_reply)
+        sanitize_visible_response_text(normalized_reply, requirements.allowed_emotions)
         if exact_objects
         else normalized_reply
     )

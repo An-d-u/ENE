@@ -13,6 +13,7 @@ from ...ai.chat_commands import parse_diary_command, parse_note_command
 from ...ai.analysis_prompt import is_schedule_recognition_enabled
 from ...ai.persona_names import role_label_for_prompt
 from ...ai.prompt_language import resolve_prompt_language
+from ...ai.response_cleanup import sanitize_visible_response_text
 from ...ai.response_protocol import (
     RESPONSE_ENVELOPE_SCHEMA_VERSION,
     ResponseDeliveryMetadata,
@@ -767,8 +768,7 @@ class ChatFlowBridgeMixin:
              "text": str(item[1]), "timestamp": str(item[2]) if len(item) > 2 else ""}
             for index, item in enumerate(structured_entries) if isinstance(item, (list, tuple)) and len(item) >= 2
         ]
-        if turns > 0:
-            entries = entries[-(turns * 2):]
+        entries = entries[-(turns * 2):] if turns > 0 else []
 
         resolved_language = (
             language
@@ -1500,7 +1500,7 @@ class ChatFlowBridgeMixin:
                     finally:
                         ChatFlowBridgeMixin._invoke_worker_finished_queue_drain(self)
             return
-        text = self._sanitize_visible_response_text(text)
+        text = sanitize_visible_response_text(text, ("normal", emotion))
         prepare_retry = getattr(self, "_prepare_companion_retry_response", None)
         if callable(prepare_retry):
             prepare_retry(request_ref)

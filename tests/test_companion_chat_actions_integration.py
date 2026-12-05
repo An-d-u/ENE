@@ -9,7 +9,7 @@ import pytest
 
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge, FakeWorker  # noqa: F401
+from tests.bridge_fixtures import FakeWorker
 from tests.test_companion_adapter import run_adapter
 from tests.test_companion_chat_actions import action
 from tests.test_companion_edit_reroll import completed_pair, state

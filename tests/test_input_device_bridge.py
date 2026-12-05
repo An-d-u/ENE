@@ -7,7 +7,7 @@ from src.core.bridge_workers import AIWorker
 from src.core.companion.requests import RequestRef
 from tests.test_bridge_request_pending import _DummyBridge, _DummyWorker
 from tests.test_companion_admission import admission, mobile_message  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge, FakeWorker  # noqa: F401
+from tests.bridge_fixtures import FakeWorker
 from tests.test_companion_edit_reroll import command
 from tests.companion_helpers import sample_id
 
@@ -151,7 +151,7 @@ def test_pc_then_mobile_retry_uses_new_setting(admission, monkeypatch, kind):
 
 
 def test_prepared_request_captures_setting_when_worker_starts(bridge, monkeypatch):
-    from tests.test_companion_bridge_transcript import prepare
+    from tests.bridge_fixtures import prepare
 
     captured = []
 

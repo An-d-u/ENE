@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 THOUGHT_TAG_ALIASES = (
     "subconscious",
@@ -200,7 +201,51 @@ _VISIBLE_RESPONSE_ANALYSIS_KEYS = (
 )
 
 
-def sanitize_visible_response_text(text: str) -> str:
+# 코드 펜스는 같은 문자로 시작 구분자 이상의 길이에서만 닫힌다.
+_MARKDOWN_CODE_OR_DEFINITION = re.compile(
+    r"^ {0,3}(?P<backticks>`{3,})[^`\n]*\n(?s:.*?)(?:^ {0,3}(?P=backticks)`*[ \t\r]*$|\Z)"
+    r"|^ {0,3}(?P<tildes>~{3,})[^\n]*\n(?s:.*?)(?:^ {0,3}(?P=tildes)~*[ \t\r]*$|\Z)"
+    r"|(?<![\\`])(?P<span>`+)(?!`)(?s:.*?)(?<!`)(?P=span)(?!`)"
+    r"|^ {0,3}\[(?P<definition>[^\[\]\n]+)\]:[ \t]*\S[^\n]*",
+    re.MULTILINE,
+)
+_MARKDOWN_LINK_LABEL = r"(?<!\\)\[(?:\\[^\n]|[^\[\]\\\n]|\[[^\[\]\n]*\])*\]"
+
+
+def extract_emotion_tags(text: str, allowed_emotions: Iterable[str]) -> tuple[str, str]:
+    """등록한 감정 표식만 분리하고 일반 대괄호와 마크다운 링크는 보존한다."""
+    if "[" not in text:
+        return text.strip(), "normal"
+    names = sorted({name for name in allowed_emotions if name}, key=len, reverse=True)
+    if not names:
+        return text.strip(), "normal"
+    patterns = [_MARKDOWN_CODE_OR_DEFINITION.pattern, _MARKDOWN_LINK_LABEL + r"(?=\()"]
+    # 실제 참조 정의가 있을 때만 [표시][참조]를 보호해 연속 감정 표식도 해석한다.
+    definitions = {
+        match["definition"] for match in _MARKDOWN_CODE_OR_DEFINITION.finditer(text)
+        if match["definition"]
+    }
+    if definitions:
+        references = "|".join(re.escape(label) for label in definitions)
+        reference = rf"\[(?:{references})\]"
+        patterns.extend((_MARKDOWN_LINK_LABEL + reference, r"(?<!\\)" + reference))
+    emotions = "|".join(re.escape(name) for name in names)
+    patterns.append(r"(?<!\\)\[(?P<emotion>" + emotions + r")\](?!:)")
+    first_emotion = ""
+
+    def replace(match: re.Match) -> str:
+        nonlocal first_emotion
+        if match["emotion"] is None:
+            return match[0]
+        if not first_emotion:
+            first_emotion = match["emotion"].lower()
+        return ""
+
+    cleaned = re.sub("|".join(patterns), replace, text, flags=re.IGNORECASE | re.MULTILINE)
+    return cleaned.strip(), first_emotion or "normal"
+
+
+def sanitize_visible_response_text(text: str, allowed_emotions: Iterable[str] = ("normal",)) -> str:
     """화면에 전달할 답변에서 숨김 추론과 레거시 제어 블록을 제거한다."""
     sanitized = strip_thinking_markers(text)
     sanitized = sanitize_reserved_control_blocks(sanitized)
@@ -230,8 +275,7 @@ def sanitize_visible_response_text(text: str) -> str:
         flags=re.IGNORECASE,
     )
     sanitized = re.sub(r"^\s*\n+", "", sanitized)
-    sanitized = re.sub(r"\[(\w+)\]", "", sanitized)
-    return sanitized.strip()
+    return extract_emotion_tags(sanitized, allowed_emotions)[0]
 
 
 def sanitize_visible_thought_text(text: str) -> str:

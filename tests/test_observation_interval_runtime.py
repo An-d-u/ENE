@@ -2,7 +2,6 @@
 from unittest.mock import Mock
 
 from src.core.screen_observation import ObservationSchedule
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_screen_observation_v1 import scene
 
 

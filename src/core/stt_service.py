@@ -233,7 +233,7 @@ def recording_limits(values):
             number = float(values.get(key, default))
             if not math.isfinite(number):
                 number = default
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             number = default
         return round(min(high, max(low, number)) * 1000)
     maximum = bounded("stt_max_record_sec", 30, 1, 30)

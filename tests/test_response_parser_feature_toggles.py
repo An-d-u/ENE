@@ -31,16 +31,30 @@ def test_parse_response_extracts_code_generated_event_tag():
 
 
 def test_legacy_emotion_tags_match_registered_expression_filenames_literally():
+    visible = "[참고-번호] 도면 [12]의 [JOY](#model)과 [unknown]"
     for name in ("기대-조금", "gentle smile", "look#1", "calm.v2+", "pose[2]"):
         result = parse_llm_response(
-            f"[참고-번호] 그림을 골랐어요. [{name.upper()}][joy][unknown] [gesture:nod]\n"
+            f"{visible} [{name.upper()}][joy] [gesture:nod]\n"
             "[tts]별도 낭독문[/tts]",
             requirements=make_requirements(
                 allowed_emotions=("normal", "joy", name), enable_gesture=True, tts_language="ja", require_tts_text=True,
             ),
         )
-        assert result[:3] == ("[참고-번호] 그림을 골랐어요.", name, "별도 낭독문")
+        assert result[:3] == (visible, name, "별도 낭독문")
         assert result[9] == "nod"
+
+
+def test_markdown_references_and_code_keep_registered_emotion_names():
+    visible = (
+        "[normal][도표]와 [색상][joy], 코드 `표식 [normal]`과 ``a ` [joy]``.\n\n"
+        "[도표]: #model\n[joy]: #colors\n\n"
+        "~~~~text\n[calm]: 예시에만 있는 참조\n~~~\n[spark]\n~~~~"
+    )
+    parsed = parse_llm_response(
+        f"{visible}\n[spark][calm]",
+        requirements=make_requirements(allowed_emotions=("normal", "joy", "spark", "calm")),
+    )
+    assert parsed[:3] == (visible, "spark", visible)
 
 
 def test_parse_response_strips_disabled_schedule_and_promise_tags_without_metadata():

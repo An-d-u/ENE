@@ -1,11 +1,27 @@
 # 일부 경량 단위 테스트가 SDK 부재 환경용 모듈 대역을 등록하므로,
 # 실제 의존성을 먼저 고정해 전체 수집 순서가 SDK 계약 테스트를 오염시키지 않게 한다.
+from tempfile import TemporaryDirectory
+
 from google import genai as _google_genai  # noqa: F401
 import pytest
 
+from tests.bridge_fixtures import bridge, offline_chat_bridge  # noqa: F401
+from tests.node_cases import close_node_worker
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    # 프롬프트 경로는 모듈을 불러올 때 결정되므로 테스트 수집 전에 격리한다.
+    user_data = TemporaryDirectory(prefix="ene-pytest-")
+    config.add_cleanup(user_data.cleanup)
+    env = pytest.MonkeyPatch()
+    env.setenv("ENE_USER_DATA_DIR", user_data.name)
+    config.add_cleanup(env.undo)
+    config.add_cleanup(close_node_worker)
+
 
 @pytest.fixture(scope="session", autouse=True)
-def _shared_qt_application():
+def qt_application():
     """실제 앱처럼 Qt 앱 객체를 하나만 소유해 시험 사이의 파괴·재생성을 막는다."""
     import os
     from PyQt6.QtCore import Qt
@@ -30,19 +46,6 @@ _HTTP_LLM_TEST_MODULES = {
     "test_life_record_http_format_parity",
     "test_response_capabilities",
 }
-
-
-@pytest.fixture(autouse=True)
-def _skip_store_python_prompt_sync_for_http_llm_tests(monkeypatch, request):
-    """HTTP LLM 테스트는 Store Python 프롬프트 동기화 비용을 검증 범위에서 제외한다."""
-    module_name = getattr(request.module, "__name__", "").rsplit(".", 1)[-1]
-    if module_name not in _HTTP_LLM_TEST_MODULES:
-        return
-
-    monkeypatch.setattr(
-        "src.ai.prompt_config._should_sync_store_python_prompt_dirs",
-        lambda: False,
-    )
 
 
 @pytest.fixture(autouse=True)

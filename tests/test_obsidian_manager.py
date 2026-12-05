@@ -1,4 +1,11 @@
+import json
+import os
+from pathlib import Path
+import shutil
 import subprocess
+import sys
+
+import pytest
 
 from src.ai.obsidian_manager import ObsidianManager
 from src.core.bridge_workers import ObsidianCheckedFilesWorker
@@ -136,37 +143,70 @@ def test_run_cli_windows_uses_powershell_fallback_without_shell_true(monkeypatch
     assert calls["powershell"] == 1
 
 
-def test_run_cli_windows_powershell_fallback_when_not_recognized(monkeypatch):
-    manager = ObsidianManager(settings=DummySettings(), obs_settings=DummyObsSettings())
+@pytest.mark.skipif(os.name != "nt", reason="Windows의 네이티브 CLI와 래퍼를 실행한다.")
+@pytest.mark.parametrize("route", ["exe", "cmd", "portable", "powershell", "mismatch", "standalone"])
+def test_markdown_reaches_selected_vault_intact(route, tmp_path, monkeypatch):
+    from src.ai.note_service import NoteCommand, NotePlan, NoteService
 
-    monkeypatch.setattr("src.ai.obsidian_manager.os.name", "nt")
-    monkeypatch.setattr("src.ai.obsidian_manager.shutil.which", lambda _: None)
-
-    class NotFoundCompleted:
-        returncode = 1
-        stdout = ""
-        stderr = "'obsidian' is not recognized as an internal or external command,"
-
-    class OkCompleted:
-        returncode = 0
-        stdout = "ok"
-        stderr = ""
-
-    captured = {"ps_called": False}
-
-    def fake_run(cmd, **kwargs):
-        if kwargs.get("shell") is False:
-            if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] == "powershell" and cmd[1] == "-Command":
-                captured["ps_called"] = True
-                return OkCompleted()
-            raise FileNotFoundError("not found")
-        return NotFoundCompleted()
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    completed = manager._run_cli(["files"])
-    assert completed.stdout == "ok"
-    assert captured["ps_called"] is True
+    vault = tmp_path / "합성 보관소"
+    vault.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ENE_NOTE_TEST_VAULT", str(vault))
+    monkeypatch.setenv("ENE_NOTE_TEST_PYTHON", sys.executable)
+    base = Path(sys.base_prefix)
+    if route in {"portable", "cmd", "mismatch"}:
+        native = "note-runner.exe" if route == "portable" else "Obsidian.com"
+        shutil.copyfile(base / "python.exe", tmp_path / native)
+    monkeypatch.setenv("PYTHONHOME", str(base))
+    if route == "mismatch":
+        monkeypatch.setenv("ENE_NOTE_TEST_OTHER", str(tmp_path))
+    shell_dir = Path(shutil.which("powershell")).parent
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (tmp_path, base, shell_dir))))
+    # 실제 자식에 도착한 쓰기 인자와 vault 선택을 기록한다.
+    probe = (
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "exe = Path(sys.executable).name.lower()\n"
+        "vault = Path.cwd() if exe in {'note-runner.exe', 'obsidian.com'} else Path(os.environ['ENE_NOTE_TEST_VAULT'])\n"
+        "if exe == 'obsidian.com' and os.getenv('ENE_NOTE_TEST_OTHER'): vault = Path(os.environ['ENE_NOTE_TEST_OTHER'])\n"
+        "if sys.argv[0] == 'vault': print(vault)\n"
+        "else: (vault / 'receipt.json').write_text(json.dumps(sys.argv), encoding='utf-8')\n"
+    )
+    for folder in (tmp_path, vault):
+        for command in ("vault", "append"):
+            (folder / command).write_text(probe, encoding="utf-8")
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    cli = sys.executable
+    if route in {"cmd", "portable", "standalone", "mismatch"}:
+        wrapper = tmp_path / "note-runner.cmd"
+        wrapper.write_bytes(b'@"%ENE_NOTE_TEST_PYTHON%" %*\r\n')
+        cli = str(wrapper)
+    if route == "powershell":
+        cli = "ene-note-test-alias"
+    manager = ObsidianManager({"obsidian_cli_bin": cli}, None)
+    if route == "powershell":
+        run_process = manager._run_process
+        def with_test_alias(command, **kwargs):
+            if command[:2] == ["powershell", "-Command"]:
+                command = ["powershell", "-NoProfile", "-Command", "Set-Alias ene-note-test-alias $env:ENE_NOTE_TEST_PYTHON; " + command[2]]
+            return run_process(command, **kwargs)
+        monkeypatch.setattr(manager, "_run_process", with_test_alias)
+    body = "| 칸 | 값 |\n| --- | --- |\n> '원'\n\n```text\n겹따옴표 \"별\"; " + r"줄\n자료\견본" + "\n```"
+    args = ["append", "path=합성 자료.md", "content=" + body, "inline"]
+    plan = NotePlan("서식 확인", [NoteCommand(args)])
+    service = NoteService()
+    service.validate_plan(plan)
+    result = service.execute_plan(manager, plan)[0]
+    receipt = vault / "receipt.json"
+    if route in {"mismatch", "standalone"}:
+        assert not result.ok and not receipt.exists() and not (tmp_path / "receipt.json").exists()
+        assert ("대상 보관소" if route == "mismatch" else "네이티브 실행 파일") in result.stderr
+        if route == "standalone":
+            plain = ["append", "path=자료.md", "content=일반 견본"]
+            assert manager.execute_cli_args(plain).returncode == 0
+            assert json.loads(receipt.read_text(encoding="utf-8")) == plain
+    else:
+        assert result.ok
+        assert json.loads(receipt.read_text(encoding="utf-8")) == args
 
 
 def test_read_file_failure_marks_manager_disconnected(monkeypatch):
@@ -209,7 +249,8 @@ def test_run_cli_supports_multi_token_cli_bin(monkeypatch):
     completed = manager._run_cli(["files"])
     assert completed.stdout == "ok"
     assert captured["shell"] is False
-    assert captured["cmd"] == ["npx", "obsidian", "files"]
+    assert Path(captured["cmd"][0]).stem.lower() == "npx"
+    assert captured["cmd"][1:] == ["obsidian", "files"]
 
 
 def test_run_cli_reads_obsidian_output_as_utf8(monkeypatch):

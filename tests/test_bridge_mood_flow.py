@@ -262,7 +262,6 @@ def test_on_response_ready_applies_owned_mood_event_once_and_ignores_legacy_anal
     dummy.reroll_state_changed = _DummySignal()
     dummy._check_auto_summarize = lambda: None
     dummy._resolve_token_usage_payload = lambda payload="": payload or "{}"
-    dummy._sanitize_visible_response_text = lambda text: WebBridge._sanitize_visible_response_text(dummy, text)
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
     dummy._remember_tracked_promise_ids = lambda ids=None: None
     dummy._collect_promise_ids = lambda items=None: []
@@ -680,7 +679,6 @@ def test_on_response_ready_sanitizes_leaked_analysis_lines_before_emitting():
     dummy.reroll_state_changed = _DummySignal()
     dummy._check_auto_summarize = lambda: None
     dummy._resolve_token_usage_payload = lambda payload="": payload or "{}"
-    dummy._sanitize_visible_response_text = lambda text: WebBridge._sanitize_visible_response_text(dummy, text)
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
     dummy._remember_tracked_promise_ids = lambda ids=None: None
     dummy._collect_promise_ids = lambda items=None: []
@@ -725,7 +723,6 @@ def test_on_response_ready_sanitizes_leaked_thought_block_alias_before_emitting(
     dummy.reroll_state_changed = _DummySignal()
     dummy._check_auto_summarize = lambda: None
     dummy._resolve_token_usage_payload = lambda payload="": payload or "{}"
-    dummy._sanitize_visible_response_text = lambda text: WebBridge._sanitize_visible_response_text(dummy, text)
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
     dummy._remember_tracked_promise_ids = lambda ids=None: None
     dummy._collect_promise_ids = lambda items=None: []
@@ -764,7 +761,6 @@ def test_on_response_ready_emits_thought_without_adding_it_to_context():
     dummy.reroll_state_changed = _DummySignal()
     dummy._check_auto_summarize = lambda: None
     dummy._resolve_token_usage_payload = lambda payload="": payload or "{}"
-    dummy._sanitize_visible_response_text = lambda text: WebBridge._sanitize_visible_response_text(dummy, text)
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
     dummy._remember_tracked_promise_ids = lambda ids=None: None
     dummy._collect_promise_ids = lambda items=None: []
@@ -816,7 +812,6 @@ def test_on_response_ready_remembers_thought_for_optional_context_without_visibl
     dummy.reroll_state_changed = _DummySignal()
     dummy._check_auto_summarize = lambda: None
     dummy._resolve_token_usage_payload = lambda payload="": payload or "{}"
-    dummy._sanitize_visible_response_text = lambda text: WebBridge._sanitize_visible_response_text(dummy, text)
     dummy._sanitize_visible_thought_text = lambda thought: WebBridge._sanitize_visible_thought_text(dummy, thought)
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
     dummy._remember_tracked_promise_ids = lambda ids=None: None
@@ -918,7 +913,6 @@ def test_on_response_ready_hides_thought_when_setting_is_disabled():
     dummy.reroll_state_changed = _DummySignal()
     dummy._check_auto_summarize = lambda: None
     dummy._resolve_token_usage_payload = lambda payload="": payload or "{}"
-    dummy._sanitize_visible_response_text = lambda text: WebBridge._sanitize_visible_response_text(dummy, text)
     dummy._sanitize_visible_thought_text = lambda thought: WebBridge._sanitize_visible_thought_text(dummy, thought)
     dummy._refresh_llm_history_from_visible_conversation = lambda: None
     dummy._remember_tracked_promise_ids = lambda ids=None: None

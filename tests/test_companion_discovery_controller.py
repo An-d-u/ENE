@@ -9,7 +9,6 @@ from src.core.companion.network import Endpoint
 from src.core.companion.storage import RegistrationStore
 from src.core.companion.tls_storage import TlsIdentityStore
 from tests.companion_helpers import sample_id
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_companion_dialog import qt_app, spin  # noqa: F401
 
 

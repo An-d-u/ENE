@@ -12,8 +12,7 @@ from src.core.companion.adapter import (
 )
 from src.core.companion.protocol import decode_message, encode_message
 from tests.companion_helpers import sample_id
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
-from tests.test_companion_bridge_transcript import FakeWorker
+from tests.bridge_fixtures import FakeWorker
 from src.core.bridge_mixins import chat_flow
 
 

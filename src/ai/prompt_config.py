@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 from ..core.model_emotions import get_available_avatar_emotions
-from ..core.app_paths import get_bundle_prompts_defaults_dir, get_bundle_root, get_user_prompts_dir
+from ..core.app_paths import USER_DATA_DIR_ENV, get_bundle_prompts_defaults_dir, get_bundle_root, get_user_prompts_dir
 from .prompt_language import resolve_prompt_language
 
 
@@ -180,7 +180,7 @@ def _get_visible_prompt_config_dir() -> Path:
 
 
 def _should_sync_store_python_prompt_dirs() -> bool:
-    if not _is_windows_store_python_runtime():
+    if not _is_windows_store_python_runtime() or os.environ.get(USER_DATA_DIR_ENV, "").strip():
         return False
     try:
         return Path(PROMPT_CONFIG_DIR).resolve() == get_user_prompts_dir().resolve()

@@ -7,7 +7,6 @@ from src.core.companion.transcript import CurrentConversationTranscript
 from tests.companion_helpers import sample_id
 from tests.test_companion_gateway import harness, connect, synchronize
 from tests.test_companion_admission import admission  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_companion_edit_reroll import completed_pair
 from tests.test_companion_chat_actions import action
 

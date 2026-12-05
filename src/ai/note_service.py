@@ -3,12 +3,13 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
-import shlex
+import subprocess
 
 from .prompt_language import resolve_prompt_language
 
@@ -29,7 +30,7 @@ class NotePlan:
 @dataclass(frozen=True)
 class NoteCommandResult:
     args: list[str]
-    returncode: int
+    returncode: int | None
     stdout: str
     stderr: str
     ok: bool
@@ -203,7 +204,7 @@ class NoteService:
                 "strict": "반드시 아래 형식으로만 출력해라. 코드블록/부가 설명 금지.",
                 "format": "형식:",
                 "allowed": "- 허용 명령만 사용.",
-                "danger": "- 위험 토큰/외부 도구/파이프/리다이렉션 금지.",
+                "danger": "- 외부 도구·파이프·리다이렉션은 사용하지 않는다. Markdown 본문은 따옴표로 묶은 content 값에 그대로 적는다.",
                 "path": "- 경로는 Vault 상대경로만 사용.",
                 "minimal": "- 최소 명령 수로 정확하게 수행.",
             },
@@ -221,7 +222,7 @@ class NoteService:
                 "strict": "Output only the format below. No code blocks or extra explanation.",
                 "format": "Format:",
                 "allowed": "- Use only allowed commands.",
-                "danger": "- Do not use dangerous tokens, external tools, pipes, or redirects.",
+                "danger": "- Do not use external tools, pipes, or redirects. Put the Markdown body in a quoted content value.",
                 "path": "- Use Vault-relative paths only.",
                 "minimal": "- Use the fewest commands needed to perform the request accurately.",
             },
@@ -239,7 +240,7 @@ class NoteService:
                 "strict": "必ず以下の形式だけで出力してください。コードブロックや追加説明は禁止です。",
                 "format": "形式:",
                 "allowed": "- 許可されたコマンドだけを使うこと。",
-                "danger": "- 危険なトークン、外部ツール、パイプ、リダイレクトは禁止。",
+                "danger": "- 外部ツール、パイプ、リダイレクトは禁止。Markdown 本文は引用符で囲んだ content 値に記載する。",
                 "path": "- パスはVault相対パスだけを使うこと。",
                 "minimal": "- 最小限のコマンドで正確に実行すること。",
             },
@@ -285,31 +286,22 @@ class NoteService:
             return default
         return (match.group(1) or "").strip()
 
-    def _parse_command_lines(self, text: str) -> list[str]:
-        lines = (text or "").splitlines()
-        commands: list[str] = []
+    def _parse_command_lines(self, text: str) -> list[list[str]]:
+        lines = iter((text or "").splitlines())
+        commands: list[list[str]] = []
         in_commands = False
         for raw in lines:
             line = raw.strip()
-            if not line:
-                continue
             if line.lower() == "## commands":
                 in_commands = True
-                continue
-            if line.startswith("## ") and in_commands:
+            elif line.startswith("## ") and in_commands:
                 break
-            if not in_commands:
-                continue
-            numeric = re.match(r"^\d+\.\s*(.+)$", line)
-            bullet = re.match(r"^[-*]\s*(.+)$", line)
-            if numeric:
-                commands.append(numeric.group(1).strip())
-                continue
-            if bullet:
-                commands.append(bullet.group(1).strip())
-                continue
-            if line.lower().startswith("obsidian "):
-                commands.append(line)
+            elif in_commands and line:
+                entry = re.match(r"^(?:\d+\.|[-*])\s+(.+)$", raw.lstrip())
+                if entry:
+                    commands.append(self._tokenize_command(entry.group(1), lines))
+                elif line.lower().startswith("obsidian "):
+                    commands.append(self._tokenize_command(raw.lstrip(), lines))
         return commands
 
     def _parse_reason_lines(self, text: str) -> list[str]:
@@ -333,70 +325,46 @@ class NoteService:
         return reasons
 
     @staticmethod
-    def _split_tokens_preserve_backslash(raw: str) -> list[str]:
+    def _tokenize_command(raw: str, lines: Iterator[str]) -> list[str]:
         tokens: list[str] = []
         buf: list[str] = []
         quote: str | None = None
+        started = False
         i = 0
-        n = len(raw)
-
-        def flush():
-            if buf:
-                tokens.append("".join(buf))
-                buf.clear()
-
-        while i < n:
+        while i < len(raw) or quote:
+            if i == len(raw):
+                next_line = next(lines, None)
+                if next_line is None:
+                    raise ValueError("노트 계획에서 닫히지 않은 인자가 있습니다.")
+                buf.append("\n")
+                raw, i = next_line, 0
+                continue
             ch = raw[i]
-            if quote is None:
-                if ch.isspace():
-                    flush()
-                    i += 1
-                    continue
-                if ch in {"'", '"'}:
-                    quote = ch
-                    i += 1
-                    continue
-                buf.append(ch)
-                i += 1
-                continue
-
-            if ch == "\\":
-                nxt = raw[i + 1] if i + 1 < n else ""
-                if nxt in {quote, "\\"}:
-                    buf.append(nxt)
-                    i += 2
-                    continue
-                # \n 같은 시퀀스는 원문 보존을 위해 백슬래시를 유지한다.
-                buf.append("\\")
-                i += 1
-                continue
-
-            if ch == quote:
+            nxt = raw[i + 1:i + 2]
+            if not quote and ch.isspace():
+                if started:
+                    tokens.append("".join(buf))
+                    buf.clear()
+                started = False
+            elif not quote and ch in {"'", '"'}:
+                quote = ch
+                started = True
+            elif ch == quote:
                 quote = None
+            elif ch == "\\" and nxt and (
+                (quote == '"' and nxt in {'"', "\\"})
+                or (not quote and (nxt.isspace() or nxt in {"'", '"'}))
+            ):
+                buf.append(nxt)
+                started = True
                 i += 1
-                continue
-
-            buf.append(ch)
+            else:
+                # 일반 역슬래시와 CLI의 두 글자 표기(예: \n)는 그대로 전달한다.
+                buf.append(ch)
+                started = True
             i += 1
-
-        flush()
-        return tokens
-
-    def _tokenize_command(self, command_line: str) -> list[str]:
-        raw = (command_line or "").strip()
-        if not raw:
-            return []
-        try:
-            tokens = shlex.split(raw, posix=True)
-        except Exception:
-            tokens = self._split_tokens_preserve_backslash(raw)
-
-        # shlex가 백슬래시 경로를 소거한 것으로 보이면 보존 파서로 재시도한다.
-        if "\\" in raw and all("\\" not in token for token in tokens):
-            fallback = self._split_tokens_preserve_backslash(raw)
-            if fallback:
-                tokens = fallback
-
+        if started:
+            tokens.append("".join(buf))
         if tokens and tokens[0].lower() == "obsidian":
             tokens = tokens[1:]
         return tokens
@@ -419,11 +387,10 @@ class NoteService:
         stop_raw = self._extract_line_value(body, "stop_on_error", "true").lower()
         stop_on_error = stop_raw not in {"false", "0", "no"}
 
-        cmd_lines = self._parse_command_lines(body)
+        command_args = self._parse_command_lines(body)
         reason_lines = self._parse_reason_lines(body)
         commands: list[NoteCommand] = []
-        for idx, line in enumerate(cmd_lines[:8]):
-            args = self._tokenize_command(line)
+        for idx, args in enumerate(command_args[:8]):
             if not args:
                 continue
             reason = reason_lines[idx] if idx < len(reason_lines) else ""
@@ -434,12 +401,12 @@ class NoteService:
         return NotePlan(summary=summary, commands=commands, stop_on_error=stop_on_error)
 
     def _find_primary_path(self, args: list[str]) -> str:
-        # 명령 본문에서 첫 path-like 토큰을 경로로 본다.
+        # 이름이 붙은 경로를 먼저 찾고 문서 본문은 경로 후보에서 제외한다.
         for token in args[1:]:
-            low = token.lower()
-            if low.startswith(("path=", "file=", "target=")):
+            if token.lower().startswith(("path=", "file=", "target=")):
                 return token.split("=", 1)[1].strip().strip('"').strip("'")
-            if "/" in token or "\\" in token or low.endswith(".md"):
+        for token in args[1:]:
+            if "=" not in token and ("/" in token or "\\" in token or token.lower().endswith(".md")):
                 return token.strip().strip('"').strip("'")
         return ""
 
@@ -483,6 +450,8 @@ class NoteService:
         if not args:
             return []
         head = str(args[0]).lower()
+        if head in {"write", "update"}:
+            return list(args)
         raw_rest = list(args[1:])
         named_map: dict[str, str] = {}
         named_tokens: list[str] = []
@@ -490,7 +459,9 @@ class NoteService:
 
         for token in raw_rest:
             token_str = str(token)
-            if "=" in token_str and not token_str.startswith("="):
+            key_name = token_str.partition("=")[0].lower()
+            known_write_arg = key_name in {"path", "file", "name", "content", "heading", "template", "vault"}
+            if "=" in token_str and (head not in self.CONTENT_WRITE_COMMANDS or known_write_arg):
                 key, _ = token_str.split("=", 1)
                 key_low = key.strip().lower()
                 if key_low and key_low not in named_map:
@@ -499,15 +470,13 @@ class NoteService:
                     continue
             positional.append(token_str)
 
-        def pop_positional() -> str:
-            if not positional:
-                return ""
-            return positional.pop(0)
-
-        def ensure_named(key: str, value: str):
+        def ensure_named(key: str):
             key_low = key.lower()
-            if key_low in named_map:
+            if key_low in {"path", "file"} and ("path" in named_map or "file" in named_map):
                 return
+            if key_low in named_map or not positional:
+                return
+            value = positional.pop(0)
             if value == "":
                 return
             token = f"{key}={value}"
@@ -515,31 +484,31 @@ class NoteService:
             named_tokens.append(token)
 
         if head in {"create", "file", "folder", "open", "read", "delete", "backlinks", "links", "aliases", "properties", "task", "history", "diff"}:
-            ensure_named("path", pop_positional())
+            ensure_named("path")
         elif head == "tab:open":
-            ensure_named("file", pop_positional())
+            ensure_named("file")
         elif head in {"append", "prepend"}:
-            ensure_named("path", pop_positional())
-            ensure_named("content", pop_positional())
+            ensure_named("path")
+            ensure_named("content")
         elif head in {"daily:append", "daily:prepend"}:
-            ensure_named("content", pop_positional())
+            ensure_named("content")
         elif head == "move":
-            ensure_named("path", pop_positional())
-            ensure_named("to", pop_positional())
+            ensure_named("path")
+            ensure_named("to")
         elif head == "rename":
-            ensure_named("path", pop_positional())
-            ensure_named("name", pop_positional())
+            ensure_named("path")
+            ensure_named("name")
         elif head in {"search", "search:context", "search:open"}:
-            ensure_named("query", pop_positional())
+            ensure_named("query")
         elif head == "property:set":
-            ensure_named("path", pop_positional())
-            ensure_named("name", pop_positional())
-            ensure_named("value", pop_positional())
+            ensure_named("path")
+            ensure_named("name")
+            ensure_named("value")
         elif head in {"property:read", "property:remove"}:
-            ensure_named("path", pop_positional())
-            ensure_named("name", pop_positional())
+            ensure_named("path")
+            ensure_named("name")
         elif head == "template:insert":
-            ensure_named("name", pop_positional())
+            ensure_named("name")
 
         return [str(args[0]), *named_tokens, *positional]
 
@@ -549,7 +518,13 @@ class NoteService:
             if head not in self.ALLOWED_COMMANDS:
                 raise ValueError(f"허용되지 않은 명령: {head}")
 
-            for token in cmd.args:
+            normalized = self._normalize_args_for_cli(cmd.args)
+            for index, token in enumerate(normalized):
+                if head in self.CONTENT_WRITE_COMMANDS and (
+                    token.lower().startswith("content=")
+                    or (head in {"write", "update"} and index == 2 and "=" not in normalized[1])
+                ):
+                    continue
                 if any(x in token for x in ("&&", "||", ";", "|", ">", "<", "`", "$(")):
                     raise ValueError(f"위험한 토큰이 포함된 명령: {token}")
 
@@ -558,7 +533,7 @@ class NoteService:
                 if not rel:
                     raise ValueError(f"{head} 명령에 경로가 없습니다.")
                 norm = rel.replace("\\", "/")
-                if norm.startswith("/") or norm.startswith("\\") or ".." in norm:
+                if norm.startswith("/") or PureWindowsPath(norm).drive or ".." in norm:
                     raise ValueError(f"허용되지 않은 경로: {rel}")
 
             if head in {"write", "update", "append", "prepend", "daily:append", "daily:prepend"}:
@@ -587,12 +562,19 @@ class NoteService:
         text = (user_instruction or "").strip()
         if not text:
             return ""
-        m = re.search(r"([^\s\"']+\.md)", text, re.IGNORECASE)
-        if not m:
-            return ""
-        rel = m.group(1).strip().replace("\\", "/")
-        rel = rel.strip("/").strip()
-        if not rel or ".." in rel:
+        quoted = re.search(r'''"([^"\r\n]+\.md)"|'([^'\r\n]+\.md)'|`([^`\r\n]+\.md)`''', text, re.IGNORECASE)
+        if quoted:
+            rel = next(part for part in quoted.groups() if part is not None)
+        else:
+            match = re.search(r'''(?<!\S)([^\s"'`]+\.md)''', text, re.IGNORECASE)
+            if not match:
+                return ""
+            previous = text[:match.start()].split()
+            if previous and ("/" in previous[-1] or "\\" in previous[-1]):
+                return ""
+            rel = match.group(1)
+        rel = rel.strip().replace("\\", "/")
+        if rel.startswith("/") or PureWindowsPath(rel).drive or ".." in rel:
             return ""
         return rel
 
@@ -683,16 +665,19 @@ class NoteService:
         results: list[NoteCommandResult] = []
         for cmd in plan.commands:
             normalized_args = self._normalize_args_for_cli(cmd.args)
-            completed = obsidian_manager.execute_cli_args(normalized_args)
-            stdout = (completed.stdout or "").strip()
-            stderr = (completed.stderr or "").strip()
-            ok = completed.returncode == 0 and not self.has_cli_error_output(stdout, stderr)
+            try:
+                completed = obsidian_manager.execute_cli_args(normalized_args)
+                stdout = (completed.stdout or "").strip()
+                stderr = (completed.stderr or "").strip()
+                returncode = completed.returncode
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                stdout, stderr, returncode = "", str(exc), None
             result = NoteCommandResult(
                 args=normalized_args,
-                returncode=int(completed.returncode),
+                returncode=returncode,
                 stdout=stdout[:5000],
                 stderr=stderr[:3000],
-                ok=ok,
+                ok=returncode == 0 and not self.has_cli_error_output(stdout, stderr),
             )
             results.append(result)
             if (not result.ok) and plan.stop_on_error:

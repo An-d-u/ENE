@@ -1,7 +1,6 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 from PyQt6.QtGui import QImage, QColor
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 
 
 def scene(color):

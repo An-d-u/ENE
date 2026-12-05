@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 
 @dataclass
@@ -74,7 +74,7 @@ class ObsidianManager:
         - Windows에서 .cmd/.exe 확장을 자동 보강
         - PATH 해상도(shutil.which) 결과를 추가
         """
-        raw_bin = self._cli_bin()
+        raw_bin = self._split_cli_bin()[0]
         seeds: list[str] = [raw_bin]
 
         if os.name == "nt":
@@ -101,8 +101,10 @@ class ObsidianManager:
 
     def _split_cli_bin(self) -> list[str]:
         raw = self._cli_bin()
+        if os.path.isfile(raw):
+            return [raw]
         try:
-            parts = [p for p in shlex.split(raw, posix=False) if p]
+            parts = [p.strip('"') for p in shlex.split(raw, posix=False) if p]
         except Exception:
             parts = [raw]
         return parts or ["obsidian"]
@@ -112,7 +114,7 @@ class ObsidianManager:
         if not args:
             return False
         cmd = str(args[0]).strip().lower()
-        return cmd in {"append", "update", "write"}
+        return cmd in {"create", "append", "prepend", "update", "write", "daily:append", "daily:prepend"}
 
     @staticmethod
     def _looks_transient_error(stderr_text: str) -> bool:
@@ -145,56 +147,94 @@ class ObsidianManager:
             return False
         return False
 
+    def _run_process(self, command: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            command, cwd=cwd, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, timeout=self._timeout_sec(), shell=False,
+        )
+
+    @staticmethod
+    def _windows_note_needs_native_args(args: list[str]) -> bool:
+        if os.name != "nt" or not ObsidianManager._is_mutating_command(args):
+            return False
+        # 단순 메모는 기존 래퍼로도 보낼 수 있다. 줄바꿈·인용부호·셸 기호는 네이티브 argv로 전달한다.
+        return any(re.search(r"""[\r\n\t"'&|<>`;%!^()$]""", value) for value in args[1:])
+
+    def _windows_note_cli(self, launcher: str) -> list[str]:
+        configured = self._split_cli_bin()
+        executable = Path(shutil.which(launcher) or launcher)
+        if not executable.is_file():
+            # 프로필 별칭이 실제로 가리키는 실행 파일만 얻는다. 노트 본문은 PowerShell에 보내지 않는다.
+            name = configured[0].replace("'", "''")
+            query = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                     f"$cli = Get-Command -Name '{name}' -ErrorAction SilentlyContinue; "
+                     "if ($cli.CommandType -eq 'Alias') { $cli = $cli.ResolvedCommand }; "
+                     "if ($cli.CommandType -eq 'Application') { $cli.Path }")
+            resolved = self._run_process(["powershell", "-Command", query])
+            if resolved.returncode == 0 and resolved.stdout.strip():
+                executable = Path(resolved.stdout.strip())
+        if executable.is_file():
+            executable = executable.resolve()
+            if executable.stem.lower() not in {"cmd", "powershell", "pwsh"}:
+                if executable.suffix.lower() in {".exe", ".com"}:
+                    return [str(executable), *configured[1:]]
+                for suffix in (".com", ".exe"):
+                    companion = executable.with_suffix(suffix)
+                    if companion.name.lower() != "obsidian.exe" and companion.is_file():
+                        return [str(companion), *configured[1:]]
+            official = executable.with_name("Obsidian.com")
+            if official.is_file():
+                return [str(official)]
+        official = shutil.which("Obsidian.com")
+        if official:
+            return [official]
+        raise RuntimeError("이 Windows 래퍼로 서식을 보존하려면 CLI 설정에 네이티브 실행 파일을 지정하거나 Obsidian.com을 PATH에 등록해 주세요.")
+
+    def _run_windows_note(self, args: list[str], launcher: str) -> subprocess.CompletedProcess:
+        # 래퍼가 선택한 보관소에서 네이티브 CLI가 동일한 보관소를 가리키는지 먼저 확인한다.
+        native = self._windows_note_cli(launcher)
+        lookup = ["vault", "info=path"]
+        chosen = self._run_cli_once(lookup)
+        if chosen.returncode:
+            return chosen
+        vault = Path(chosen.stdout.strip())
+        if not vault.is_absolute() or not vault.is_dir():
+            raise RuntimeError(f"Obsidian CLI에서 보관소 경로를 확인할 수 없습니다: {chosen.stdout.strip()}")
+        actual = self._run_process([*native, *lookup], cwd=vault)
+        if actual.returncode:
+            return actual
+        actual_vault = Path(actual.stdout.strip())
+        if not actual_vault.is_absolute() or not actual_vault.is_dir() or not actual_vault.samefile(vault):
+            raise RuntimeError(f"Obsidian CLI의 대상 보관소가 다릅니다: {vault} / {actual.stdout.strip()}")
+        return self._run_process([*native, *args], cwd=vault)
+
     def _run_cli_once(self, args: list[str]) -> subprocess.CompletedProcess:
-        timeout = self._timeout_sec()
         last_error: Exception | None = None
         base_parts = self._split_cli_bin()
-
-        # 1차: shell=False로 직접 실행 (가장 안전/예측 가능)
-        if len(base_parts) > 1:
+        prefixes = [base_parts] if len(base_parts) > 1 else [[path] for path in self._resolve_cli_candidates()]
+        native_args = self._windows_note_needs_native_args(args)
+        for prefix in prefixes:
+            launcher = shutil.which(prefix[0]) or prefix[0]
+            if native_args and os.path.isfile(launcher) and (
+                launcher.lower().endswith((".cmd", ".bat", ".ps1"))
+                or os.path.basename(launcher).lower() in {"cmd.exe", "powershell.exe", "pwsh.exe"}
+            ):
+                return self._run_windows_note(args, launcher)
             try:
-                return subprocess.run(
-                    base_parts + list(args),
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    capture_output=True,
-                    timeout=timeout,
-                    shell=False,
-                )
+                if os.name == "nt" and launcher.lower().endswith(".ps1") and os.path.isfile(launcher):
+                    return self._run_process(["powershell", "-Command", self._build_powershell_command(args)])
+                return self._run_process([launcher, *prefix[1:], *args])
             except FileNotFoundError as e:
                 last_error = e
-        else:
-            for bin_path in self._resolve_cli_candidates():
-                cmd = [bin_path] + list(args)
-                try:
-                    return subprocess.run(
-                        cmd,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        capture_output=True,
-                        timeout=timeout,
-                        shell=False,
-                    )
-                except FileNotFoundError as e:
-                    last_error = e
-                    continue
 
         # 2차: Windows 환경에서 PowerShell alias/function 환경 폴백
         # shell=True는 GUI 앱 실행으로 튈 수 있어 사용하지 않는다.
         if os.name == "nt":
+            if native_args:
+                return self._run_windows_note(args, base_parts[0])
             try:
                 ps_cmd = self._build_powershell_command(args)
-                return subprocess.run(
-                    ["powershell", "-Command", ps_cmd],
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    capture_output=True,
-                    timeout=timeout,
-                    shell=False,
-                )
+                return self._run_process(["powershell", "-Command", ps_cmd])
             except Exception as e:
                 last_error = e
 
@@ -278,7 +318,7 @@ class ObsidianManager:
             return "'" + str(v).replace("'", "''") + "'"
 
         parts = [ps_quote(v) for v in [*self._split_cli_bin(), *list(args)]]
-        return "& " + " ".join(parts)
+        return "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & " + " ".join(parts)
 
     @staticmethod
     def _normalize_rel(path: str) -> str:

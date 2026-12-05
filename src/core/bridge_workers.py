@@ -559,9 +559,15 @@ class AIWorker(QThread):
                 response_payload = loop.run_until_complete(self._run_diary_flow())
             # 이미지가 있으면 멀티모달로 처리
             elif self.images or self.screen_frame is not None:
-                self._ensure_image_input_supported()
-                send_images = (self.llm_client.send_screen_question if self.screen_frame is not None
-                               else self.llm_client.send_message_with_images)
+                client = self.llm_client
+                if self.screen_frame is not None:
+                    screen_input = getattr(client, "supports_screen_input", getattr(client, "supports_image_input", True))
+                    if screen_input is False or getattr(client, "screen_model_supported", True) is False:
+                        raise _UnsupportedImageInputError()
+                    send_images = client.send_screen_question
+                else:
+                    self._ensure_image_input_supported()
+                    send_images = client.send_message_with_images
                 response_payload = loop.run_until_complete(
                     send_images(
                         self.message,
@@ -867,12 +873,19 @@ class AIWorker(QThread):
         # 문서 작성 요청이면 "실제 본문 쓰기 성공"이 확인될 때까지 보강한다.
         needs_document = self.note_service.is_document_generation_request(self.note_request)
         wrote_content = self.note_service.has_successful_content_writing_result(plan, results)
-        if needs_document and not wrote_content:
+        # 기존 노트 추가 실패나 저장 여부 미확인을 문서 전체 덮어쓰기로 바꾸면 원문을 잃는다.
+        preserve_target = any(
+            result.args[0].lower() in {"append", "prepend"}
+            or (result.returncode is None and result.args[0].lower() in self.note_service.CONTENT_WRITE_COMMANDS)
+            for result in results
+        )
+        if needs_document and not wrote_content and not preserve_target:
             target = (
                 self.note_service.extract_target_markdown_path(self.note_request)
                 or self.note_service.extract_target_markdown_path_from_plan(plan)
-                or self.note_service.build_generated_markdown_path(self.note_request)
             )
+            if not target and ".md" not in self.note_request.lower():
+                target = self.note_service.build_generated_markdown_path(self.note_request)
             if target:
                 generated_markdown = await self.llm_client.generate_markdown_document(self.note_request)
                 if self._is_cancelled():
@@ -883,26 +896,15 @@ class AIWorker(QThread):
                     args=["create", f"path={target}", f"content={generated_markdown}", "overwrite"],
                     reason="문서 작성 보강: 본문이 없거나 쓰기 실패하여 create(content) 재시도",
                 )
-                completed = self.obsidian_manager.execute_cli_args(fallback_cmd.args)
-                fallback_stdout = (completed.stdout or "").strip()
-                fallback_stderr = (completed.stderr or "").strip()
-                fallback_ok = completed.returncode == 0 and not self.note_service.has_cli_error_output(
-                    fallback_stdout,
-                    fallback_stderr,
-                )
-                fallback_result = NoteCommandResult(
-                    args=fallback_cmd.args,
-                    returncode=int(completed.returncode),
-                    stdout=fallback_stdout[:5000],
-                    stderr=fallback_stderr[:3000],
-                    ok=fallback_ok,
-                )
+                fallback_plan = NotePlan("본문 작성 보강", [fallback_cmd])
+                self.note_service.validate_plan(fallback_plan)
+                fallback_results = self.note_service.execute_plan(self.obsidian_manager, fallback_plan)
                 plan = NotePlan(
                     summary=plan.summary + " + content-write-fallback",
                     commands=[*plan.commands, fallback_cmd],
                     stop_on_error=plan.stop_on_error,
                 )
-                results = [*results, fallback_result]
+                results = [*results, *fallback_results]
             elif not planner_error:
                 if self.note_service.has_content_writing_command(plan):
                     planner_error = "본문 작성 명령이 실행됐지만 저장에 실패했고, 대체 저장 경로도 결정하지 못했습니다."

@@ -6,7 +6,6 @@ from threading import Event
 from PyQt6.QtWidgets import QApplication
 
 from tests.test_companion_admission import admission  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_companion_adapter import run_adapter
 from tests.test_companion_gateway import harness
 

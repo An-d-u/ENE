@@ -3,7 +3,6 @@ from datetime import datetime, timedelta
 from unittest.mock import Mock
 
 from src.core.bridge_mixins.away import AwayNudgeBridgeMixin
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 
 
 def test_away_repeats_only_after_configured_interval_and_without_capture(monkeypatch):

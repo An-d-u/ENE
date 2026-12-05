@@ -60,6 +60,8 @@ def test_detect_document_generation_request_and_target_path():
     text = "에네의 자기소개를 ene_01.md라는 제목으로 작성해줘"
     assert service.is_document_generation_request(text) is True
     assert service.extract_target_markdown_path(text) == "ene_01.md"
+    assert service.extract_target_markdown_path('문서 "Notes/Sample Shape.md" 작성') == "Notes/Sample Shape.md"
+    assert service.extract_target_markdown_path("문서 Notes/Sample Shape.md 작성") != "Shape.md"
 
 
 def test_has_content_writing_command():
@@ -128,6 +130,8 @@ def test_normalize_args_for_create_and_append():
     append_args = service._normalize_args_for_cli(["append", "ene_01.md", "본문"])
     assert create_args == ["create", "path=ene_01.md"]
     assert append_args == ["append", "path=ene_01.md", "content=본문"]
+    args = ["append", "file=Sample Shape", "inline", "content=Table | shape |"]
+    assert sorted(service._normalize_args_for_cli(args)) == sorted(args)
 
 
 def test_cli_error_output_detection():
@@ -163,21 +167,36 @@ def test_execute_plan_treats_stdout_error_as_failure():
     assert results[0].ok is False
 
 
+def test_later_read_error_preserves_the_completed_write():
+    from subprocess import CompletedProcess
+    from src.ai.note_service import NoteCommand, NotePlan
+
+    class Manager:
+        def execute_cli_args(self, args):
+            if args[0] == "read":
+                raise OSError("합성 보관소를 잠시 읽을 수 없습니다")
+            return CompletedProcess(args, 0, "", "")
+
+    service = NoteService()
+    plan = NotePlan("합성 자료", [NoteCommand(args) for args in (
+        ["append", "path=견본.md", "content=> 견본"], ["read", "path=견본.md"], ["files"]
+    )])
+    results = service.execute_plan(Manager(), plan)
+    assert [item.ok for item in results] == [True, False]
+    assert results[1].stderr == "합성 보관소를 잠시 읽을 수 없습니다"
+    assert service.has_successful_content_writing_result(plan, results)
+
+
 def test_parse_plan_keeps_quoted_content_value_as_single_token():
     service = NoteService()
-    raw = """
-# NOTE PLAN
-- summary: quoted content
-- stop_on_error: true
-## COMMANDS
-1. obsidian create path="sample-note.md" content="# 샘플 문서\\n\\n- 이름: 홍길동\\n- 분야: 소프트웨어"
-"""
+    body = "| 기호 | 뜻 |  \n| --- | --- |\n> '달' 표시\n\n```text\n" + r"A; B\n자료\견본" + "\n```"
+    path = r"견본\서식.md"
+    raw = f'# NOTE PLAN\n## COMMANDS\n1. obsidian create path={path} content="{body}"'
     plan = service.parse_plan(raw)
-    assert len(plan.commands) == 1
-    args = plan.commands[0].args
-    assert args[0] == "create"
-    assert args[1] == "path=sample-note.md"
-    assert args[2].startswith("content=# 샘플 문서")
+    service.validate_plan(plan)
+    assert [command.args for command in plan.commands] == [
+        ["create", "path=" + path, "content=" + body]
+    ]
 
 
 def test_build_plan_prompt_includes_recent_context_block():

@@ -3,18 +3,16 @@
 import json
 from pathlib import Path
 
-from tests.test_chat_ui_assets import _run_message_helpers_runtime_case
+from tests.chat_dom import run_dom_case
 
 
 def test_shared_segmentation_uses_real_desktop_helper():
     path = Path(__file__).parents[1] / "contracts/companion/v1/chat_display_split_cases.json"
     cases = json.loads(path.read_text(encoding="utf-8"))
-    result = _run_message_helpers_runtime_case("""
-        let messageSplitEnabled = false;
-        const MESSAGE_VISUAL_SENTENCE_SPLIT_MIN_LENGTH = 72;
+    result = run_dom_case("""
         const cases = """ + json.dumps(cases) + """;
         result = cases.map(item => {
-            messageSplitEnabled = item.enabled;
+            window.setMessageSplitConfig({enabled: item.enabled});
             return splitMessageIntoVisualChunks(item.text);
         });
     """)
@@ -22,9 +20,8 @@ def test_shared_segmentation_uses_real_desktop_helper():
 
 
 def test_maximum_public_text_finishes_without_losing_segments():
-    result = _run_message_helpers_runtime_case("""
-        let messageSplitEnabled = true;
-        const MESSAGE_VISUAL_SENTENCE_SPLIT_MIN_LENGTH = 72;
+    result = run_dom_case("""
+        window.setMessageSplitConfig({enabled: true});
         const long = 'x'.repeat(1048576);
         const lines = 'x\\n'.repeat(524288);
         result = {

@@ -1,477 +1,12 @@
 from pathlib import Path
 import json
-import re
-import subprocess
 
-
-def test_profile_review_uses_proposal_ids_and_separate_subject_consent():
-    result = _run_message_helpers_runtime_case("""
-const fact = '[goal] 은색 모형을 완성했다.';
-currentSummaryReviewPayload = normalizeSummaryReviewPayload({
-    review_id: 'review-synthetic', user_facts: [fact], memory_meta: {},
-    profile_proposals: [{proposal_id: 'proposal-synthetic',
-        update: {category: 'goal', content: '은색 모형을 완성했다.', subject: '은색 모형', state: 'completed'},
-        existing: {content: '황색 모형은 조립 중이다.', subject: '황색 모형'},
-        subject_conflict: true, evidence: ['은색 모형을 완성했다.'], selected: true}]
-});
-const container = document.createElement('div');
-renderSummaryReviewFacts(container, [fact], 'summary-user-fact');
-const row = container.querySelector('.summary-review-fact');
-const correction = row.querySelector('.summary-review-subject-confirm');
-result = {tag: row.tagName, separate: !!correction,
-          selections: collectSummaryProfileSelections(container)};
-""")
-    assert result["tag"].lower() == "div"
-    assert result["separate"] is True
-    assert result["selections"][0]["proposal_id"] == "proposal-synthetic"
-    assert result["selections"][0]["confirm_subject"] is False
+from tests.chat_dom import run_dom_case, run_live2d_parameter_case
+from tests.node_cases import run_node_case
+from tests.test_companion_character_runtime import run_character
 
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "assets" / "web"
-STYLE_PATH = WEB_DIR / "style.css"
-SCRIPT_PATH = WEB_DIR / "script.js"
-
-
-def test_summary_profile_updates_follow_selected_and_edited_rows():
-    result = _run_message_helpers_runtime_case("""
-currentSummaryReviewPayload = {user_facts: ['[goal] 가상 계획 진행', '[habit] 가상 습관']};
-const updates = [{category: 'goal', content: '가상 계획 진행', subject: '가상 계획', replaces: 'fact-example', state: 'active'}];
-const rows = [
-    {checked: true, index: '0', text: '[goal] 가상 계획 수정'},
-    {checked: false, index: '1', text: '[habit] 가상 습관'}
-];
-const container = {querySelectorAll: () => rows.map((row) => ({
-    querySelector: (selector) => selector === 'input[type="checkbox"]'
-        ? {checked: row.checked, value: row.index}
-        : selector === '.summary-review-fact-input' ? {value: row.text} : null
-}))};
-result = {updates: collectSummaryProfileUpdates(container, {profile_updates: updates})};
-""")
-    assert len(result["updates"]) == 1
-    assert result["updates"][0]["content"] == "가상 계획 수정"
-    assert result["updates"][0]["replaces"] == "fact-example"
-    assert result["updates"][0]["manual_edit"] is True
-
-
-def test_summary_fact_state_can_be_changed_without_rewriting_content():
-    result = _run_message_helpers_runtime_case("""
-const original = '[goal] 가상 행사 계획';
-const previous = {category: 'goal', content: '가상 행사 계획', subject: '가상 행사', replaces: 'fact-example', state: 'cancelled'};
-currentSummaryReviewPayload = {user_facts: [original], memory_meta: {profile_updates: [previous]}};
-const container = document.createElement('div');
-renderSummaryReviewFacts(container, [original], 'summary-user-fact');
-const stateInput = container.querySelector('.summary-review-fact-state');
-const initialState = stateInput ? stateInput.value : null;
-if (stateInput) stateInput.value = 'active';
-const row = container.children[0];
-row.querySelector = (selector) => selector === 'input[type="checkbox"]' ? row.children[0]
-    : selector === '.summary-review-fact-input' ? row.children[1] : stateInput;
-result = {initialState, updates: collectSummaryProfileUpdates(container, {profile_updates: [previous]})};
-""")
-    assert result["initialState"] == "cancelled"
-    assert result["updates"][0]["state"] == "active"
-    assert result["updates"][0]["manual_edit"] is True
-
-
-EXPECTED_RUNTIME_SCRIPTS = [
-    "runtime_character_state.js",
-    "runtime_bootstrap.js",
-    "runtime_live2d_model.js",
-    "runtime_image_avatar.js",
-    "runtime_motion_state.js",
-    "runtime_response_motion.js",
-    "runtime_gesture_engine.js",
-    "runtime_head_pat.js",
-    "runtime_auto_blink_tracking.js",
-    "runtime_expression.js",
-    "runtime_chat_state.js",
-    "runtime_ui_strings.js",
-    "runtime_attachments.js",
-    "runtime_chat_panel_controls.js",
-    "runtime_promise_panel.js",
-    "runtime_goal_panel.js",
-    "runtime_life_record_panel.js",
-    "runtime_screen_share.js",
-    "runtime_message_helpers.js",
-    "runtime_mood_obsidian.js",
-    "runtime_message_rendering.js",
-    "runtime_companion_chat.js",
-    "runtime_chat_flow.js",
-    "runtime_bridge.js",
-    "runtime_lipsync.js",
-    "runtime_live2d_parameter_core.js",
-    "runtime_companion_character.js",
-    "runtime_character_host.js",
-    "runtime_live2d_parameter_ui.js",
-    "runtime_live2d_parameters.js",
-    "script.js",
-]
-
-
-def _rule_block(selector: str) -> str:
-    css = STYLE_PATH.read_text(encoding="utf-8-sig")
-    pattern = rf"{re.escape(selector)}\s*\{{(?P<body>.*?)\n\}}"
-    match = re.search(pattern, css, re.DOTALL)
-    assert match, f"{selector} 규칙을 찾지 못했습니다."
-    return match.group("body")
-
-
-def _script_text() -> str:
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8-sig")
-    script_paths = re.findall(r'<script src="([^"]+\.js)"></script>', html)
-    runtime_paths = [
-        path for path in script_paths
-        if not path.startswith("lib/") and not path.startswith("qrc:")
-    ]
-    if runtime_paths:
-        return "\n".join((WEB_DIR / path).read_text(encoding="utf-8-sig") for path in runtime_paths)
-    return SCRIPT_PATH.read_text(encoding="utf-8-sig")
-
-
-def _run_message_helpers_runtime_case(case_script: str) -> dict:
-    runtime_path = str(WEB_DIR / "runtime_message_helpers.js")
-    node_script = f"""
-const fs = require('fs');
-const vm = require('vm');
-
-class Element {{
-    constructor(tagName) {{
-        this.tagName = tagName;
-        this.children = [];
-        this.parentElement = null;
-        this.dataset = {{}};
-        this.className = '';
-        this.value = '';
-        this.textContent = '';
-        this.eventListeners = {{}};
-        this.type = '';
-        this.rows = 0;
-        this.min = '';
-        this.max = '';
-        this.step = '';
-    }}
-
-    appendChild(child) {{
-        child.parentElement = this;
-        this.children.push(child);
-        return child;
-    }}
-
-    remove() {{
-        if (!this.parentElement) return;
-        this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
-        this.parentElement = null;
-    }}
-
-    addEventListener(type, handler) {{
-        this.eventListeners[type] = handler;
-    }}
-
-    click() {{
-        if (this.eventListeners.click) this.eventListeners.click();
-    }}
-
-    matches(selector) {{
-        if (selector.startsWith('.')) {{
-            return this.className.split(/\\s+/).includes(selector.slice(1));
-        }}
-        const dataMatch = selector.match(/^\\[data-topic-field="([^"]+)"\\]$/);
-        if (dataMatch) {{
-            return this.dataset.topicField === dataMatch[1];
-        }}
-        return false;
-    }}
-
-    querySelectorAll(selector) {{
-        const matches = [];
-        const visit = (node) => {{
-            node.children.forEach((child) => {{
-                if (child.matches(selector)) matches.push(child);
-                visit(child);
-            }});
-        }};
-        visit(this);
-        return matches;
-    }}
-
-    querySelector(selector) {{
-        return this.querySelectorAll(selector)[0] || null;
-    }}
-
-    set innerHTML(value) {{
-        this.children = [];
-    }}
-}}
-
-const elements = {{
-    'summary-review-topic-hints': new Element('div'),
-}};
-const context = {{
-    window: {{}},
-    document: {{
-        createElement: (tagName) => new Element(tagName),
-        getElementById: (id) => elements[id] || null,
-    }},
-    console: {{
-        error: () => {{}},
-        warn: () => {{}},
-    }},
-    result: null,
-    currentSummaryReviewPayload: null,
-}};
-
-const runtimeSource = fs.readFileSync({json.dumps(runtime_path)}, 'utf8');
-const caseSource = {json.dumps(case_script)};
-vm.createContext(context);
-vm.runInContext(runtimeSource + '\\n' + caseSource, context, {{
-    filename: 'runtime_message_helpers.js',
-}});
-process.stdout.write(JSON.stringify(context.result));
-"""
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    assert completed.returncode == 0, completed.stderr
-    return json.loads(completed.stdout)
-
-
-def _run_mood_runtime_case(case_script: str) -> dict:
-    runtime_path = str(WEB_DIR / "runtime_mood_obsidian.js")
-    node_script = f"""
-const fs = require('fs');
-const vm = require('vm');
-class Element {{
-    constructor() {{
-        this.textContent = '';
-        this.title = '';
-        this.style = {{}};
-        this.hidden = false;
-        this.disabled = false;
-        this.classList = {{
-            values: new Set(),
-            toggle: function (name, force) {{
-                if (force) this.values.add(name); else this.values.delete(name);
-            }},
-            contains: function (name) {{ return this.values.has(name); }}
-        }};
-        this.attributes = {{}};
-    }}
-    setAttribute(name, value) {{ this.attributes[name] = String(value); }}
-    removeAttribute(name) {{ delete this.attributes[name]; }}
-    getAttribute(name) {{ return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }}
-}}
-const elements = {{
-    'mood-detail-primary': new Element(),
-    'mood-detail-secondary-row': new Element(),
-    'mood-detail-secondary': new Element(),
-    'mood-detail-trust': new Element(),
-    'mood-detail-trust-row': new Element(),
-}};
-const context = {{
-    window: {{}},
-    document: {{ getElementById: (id) => elements[id] || null }},
-    console: {{ warn: () => {{}} }},
-    currentUiStrings: {{ mood: {{ axis: {{ valence: 'Positive', bond: 'Bond', energy: 'Energy', stress: 'Stress' }}, states: {{ unknown: 'Unknown' }}, trust: 'Trust', trustLevels: {{ low: 'Low', medium: 'Medium', high: 'High' }} }} }},
-    DEFAULT_UI_STRINGS: {{ mood: {{ axis: {{ valence: 'Positive', bond: 'Bond', energy: 'Energy', stress: 'Stress' }}, states: {{ unknown: 'Unknown' }} }} }},
-    currentMoodSnapshot: {{}},
-    moodStatusLabel: null,
-    moodMeterValence: null,
-    moodMeterBond: null,
-    moodMeterEnergy: null,
-    moodMeterStress: null,
-    moodResetButton: new Element(),
-    formatMoodStatusText: () => '',
-    result: null,
-}};
-const runtimeSource = fs.readFileSync({json.dumps(runtime_path)}, 'utf8').split('window.applyENEUiStrings')[0];
-vm.createContext(context);
-vm.runInContext(runtimeSource + '\\n' + {json.dumps(case_script)}, context);
-process.stdout.write(JSON.stringify(context.result));
-"""
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        cwd=WEB_DIR,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    return json.loads(completed.stdout)
-
-
-def test_mood_v3_details_hide_missing_secondary_and_normalize_trust():
-    result = _run_mood_runtime_case(
-        """
-applyMoodSnapshot({
-    current_mood: 'calm',
-    temporary_state: 'steady',
-    primary_emotion: 'sadness',
-    secondary_emotion: null,
-    relationship: { trust: 0.37 }
-});
-result = {
-    primary: document.getElementById('mood-detail-primary').textContent,
-    secondaryHidden: document.getElementById('mood-detail-secondary-row').classList.contains('hidden'),
-    secondaryHiddenProperty: document.getElementById('mood-detail-secondary-row').hidden,
-    trustWidth: document.getElementById('mood-detail-trust').style.width,
-    trustTitle: document.getElementById('mood-detail-trust').title,
-    trustRole: document.getElementById('mood-detail-trust').getAttribute('role'),
-    trustLabelledBy: document.getElementById('mood-detail-trust').getAttribute('aria-labelledby'),
-    trustValueNow: document.getElementById('mood-detail-trust').getAttribute('aria-valuenow'),
-    trustValueText: document.getElementById('mood-detail-trust').getAttribute('aria-valuetext'),
-};
-"""
-    )
-
-    assert result == {
-        "primary": "sadness",
-        "secondaryHidden": True,
-        "secondaryHiddenProperty": True,
-        "trustWidth": "69%",
-        "trustTitle": "Trust",
-        "trustRole": "meter",
-        "trustLabelledBy": "mood-detail-trust-label",
-        "trustValueNow": "2",
-        "trustValueText": "High",
-    }
-    assert "0.37" not in result["trustTitle"]
-
-
-def test_mood_v3_primary_and_trust_rows_start_hidden_until_snapshot_arrives():
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
-
-    assert 'id="mood-detail-primary-row" class="mood-meter-row hidden" hidden' in html
-    assert 'id="mood-detail-trust-row" class="mood-meter-row hidden" hidden' in html
-
-
-def test_mood_v3_malformed_trust_hides_row_and_clears_meter_aria():
-    result = _run_mood_runtime_case(
-        """
-applyMoodSnapshot({ relationship: { trust: 0.8 } });
-applyMoodSnapshot({ relationship: { trust: 'invalid' } });
-const meter = document.getElementById('mood-detail-trust');
-result = {
-    hidden: document.getElementById('mood-detail-trust-row').hidden,
-    valueNow: meter.getAttribute('aria-valuenow'),
-    valueText: meter.getAttribute('aria-valuetext'),
-};
-"""
-    )
-
-    assert result == {"hidden": True, "valueNow": None, "valueText": None}
-
-
-def test_mood_v3_details_rerender_immediately_when_ui_language_changes():
-    result = _run_mood_runtime_case(
-        """
-window.applyENEUiStrings = function (config) {
-    currentUiStrings = config;
-    if (typeof rerenderMoodDetailsForLocale === 'function') rerenderMoodDetailsForLocale();
-};
-applyMoodSnapshot({
-    primary_emotion: 'sadness',
-    secondary_emotion: 'anxiety',
-    relationship: { trust: 0.37 }
-});
-const snapshots = [];
-for (const mood of [
-    { emotions: { sadness: '슬픔', anxiety: '불안' }, trust: '신뢰', trustLevels: { high: '높음' } },
-    { emotions: { sadness: 'Sadness', anxiety: 'Anxiety' }, trust: 'Trust', trustLevels: { high: 'High' } },
-    { emotions: { sadness: '悲しみ', anxiety: '不安' }, trust: '信頼', trustLevels: { high: '高い' } },
-]) {
-    window.applyENEUiStrings({ mood: mood });
-    snapshots.push({
-        primary: document.getElementById('mood-detail-primary').textContent,
-        secondary: document.getElementById('mood-detail-secondary').textContent,
-        trustText: document.getElementById('mood-detail-trust').getAttribute('aria-valuetext'),
-        trustTitle: document.getElementById('mood-detail-trust').title,
-    });
-}
-result = snapshots;
-"""
-    )
-
-    assert result == [
-        {"primary": "슬픔", "secondary": "불안", "trustText": "높음", "trustTitle": "신뢰"},
-        {"primary": "Sadness", "secondary": "Anxiety", "trustText": "High", "trustTitle": "Trust"},
-        {"primary": "悲しみ", "secondary": "不安", "trustText": "高い", "trustTitle": "信頼"},
-    ]
-    assert "0.37" not in json.dumps(result, ensure_ascii=False)
-
-
-def test_mood_reset_cancel_does_not_call_bridge_or_change_button_state():
-    result = _run_mood_runtime_case(
-        """
-let resetCalls = 0;
-currentUiStrings.mood.resetConfirm = 'Confirm reset';
-window.confirm = () => false;
-window.pyBridge = {
-    reset_mood_state: () => { resetCalls += 1; }
-};
-resetMoodStateFromPanel();
-result = { resetCalls: resetCalls, disabled: moodResetButton.disabled };
-"""
-    )
-
-    assert result == {"resetCalls": 0, "disabled": False}
-
-
-def _runtime_motion_state_text() -> str:
-    return (WEB_DIR / "runtime_motion_state.js").read_text(encoding="utf-8-sig")
-
-
-def _gesture_runtime_text() -> str:
-    return (WEB_DIR / "runtime_gesture_engine.js").read_text(encoding="utf-8-sig")
-
-
-def _live2d_parameter_runtime_text() -> str:
-    return "\n".join(
-        (WEB_DIR / path).read_text(encoding="utf-8-sig")
-        for path in [
-            "runtime_live2d_parameter_core.js",
-            "runtime_live2d_parameter_ui.js",
-            "runtime_live2d_parameters.js",
-        ]
-    )
-
-
-def _run_live2d_parameter_runtime_case(case_script: str) -> dict:
-    runtime_paths = [
-        str(WEB_DIR / "runtime_live2d_parameter_core.js"),
-        str(WEB_DIR / "runtime_live2d_parameter_ui.js"),
-        str(WEB_DIR / "runtime_live2d_parameters.js"),
-    ]
-    node_script = f"""
-const fs = require('fs');
-const vm = require('vm');
-
-const runtimeSource = {json.dumps(runtime_paths)}.map((path) => fs.readFileSync(path, 'utf8')).join('\\n');
-const caseSource = {json.dumps(case_script)};
-const context = {{
-    window: {{}},
-    console: {{
-        warn: () => {{}},
-    }},
-    result: null,
-}};
-
-vm.createContext(context);
-vm.runInContext(runtimeSource + '\\n' + caseSource, context, {{
-    filename: 'runtime_live2d_parameters.js',
-}});
-process.stdout.write(JSON.stringify(context.result));
-"""
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    return json.loads(completed.stdout)
 
 
 def _run_image_avatar_runtime_case(case_script: str) -> dict:
@@ -549,16 +84,9 @@ vm.createContext(context);
 vm.runInContext(runtimeSource + '\\n' + caseSource, context, {{
     filename: 'runtime_image_avatar.js',
 }});
-process.stdout.write(JSON.stringify(context.result));
+context.result;
 """
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    return json.loads(completed.stdout)
+    return run_node_case(node_script)
 
 
 def _run_head_pat_runtime_case(case_script: str) -> dict:
@@ -634,16 +162,9 @@ vm.runInContext(preludeSource + '\\n' + runtimeSource + '\\n' +
     caseSource + '\\nresult = {{ ...result, changeCalls, headPatCount: getHeadPatCount(), timeoutCount: timeoutCallbacks.length }};', context, {{
     filename: 'runtime_head_pat.js',
 }});
-process.stdout.write(JSON.stringify(context.result));
+context.result;
 """
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    return json.loads(completed.stdout)
+    return run_node_case(node_script)
 
 
 def _run_motion_state_runtime_case(case_script: str) -> dict:
@@ -677,38 +198,9 @@ vm.createContext(context);
 vm.runInContext(runtimeSource + '\\n' + caseSource, context, {{
     filename: 'runtime_motion_state.js',
 }});
-process.stdout.write(JSON.stringify(context.result));
+context.result;
 """
-    completed = subprocess.run(
-        ["node", "-e", node_script],
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-    return json.loads(completed.stdout)
-
-
-def test_tracking_runtime_supports_body_y_and_z_parameter_map():
-    script = _runtime_motion_state_text()
-
-    assert "bodyAngleY: resolveParam('bodyAngleY', 'ParamBodyAngleY')" in script
-    assert "bodyAngleZ: resolveParam('bodyAngleZ', 'ParamBodyAngleZ')" in script
-    assert "if (support.bodyAngleY) coreModel.setParameterValueById(support.bodyAngleY, idleBodyY + gestureBodyY);" in script
-    assert "if (support.bodyAngleZ) coreModel.setParameterValueById(support.bodyAngleZ, idleBodyZ + gestureBodyZ);" in script
-
-
-def test_tracking_runtime_supports_synthetic_gesture_offsets():
-    script = _runtime_motion_state_text()
-
-    assert "window.setSyntheticGestureOffsets = function (offsets = {})" in script
-    assert "angleZ: resolveParam('angleZ', 'ParamAngleZ')" in script
-    assert "function resolveSyntheticGestureOffsetsForHeadPat()" in script
-    assert "const gestureOffsets = resolveSyntheticGestureOffsetsForHeadPat();" in script
-    assert "const idleAngleZ = idleOffsets && Number.isFinite(idleOffsets.angleZ) ? idleOffsets.angleZ : 0;" in script
-    assert "if (support.angleZ) coreModel.setParameterValueById(support.angleZ, idleAngleZ + gestureAngleZ);" in script
-    assert "function buildCompensatedTrackingEyeTarget" in script
-    assert "if (support.eyeBallX) coreModel.setParameterValueById(support.eyeBallX, eyeTarget.eyeX);" in script
+    return run_node_case(node_script)
 
 
 def test_tracking_runtime_blends_center_gaze_with_motion_eye_offsets():
@@ -749,9 +241,13 @@ result = {
     oldEyeX: -0.05,
     oldEyeY: 0.04 + 0.02,
 };
+window.setSyntheticGestureOffsets({bodyY: 2, bodyZ: -4, angleZ: 1});
+applyTrackingParams(coreModel, 0, 0, {bodyY: 1, bodyZ: 2, angleZ: 1});
+result.body = [calls.ParamBodyAngleY, calls.ParamBodyAngleZ, calls.ParamAngleZ];
 """
     )
 
+    assert result["body"] == [3, -2, 2]
     assert result["eyeX"] > result["oldEyeX"]
     assert result["eyeY"] > result["oldEyeY"]
     assert round(result["eyeX"], 3) == 0.265
@@ -1181,819 +677,322 @@ result = {
     assert result["selectedSpeech"] not in result["flags"]
 
 
-def test_tracking_runtime_exposes_expressive_style_motion_layer():
-    script = _runtime_motion_state_text()
-    tracking_script = (WEB_DIR / "runtime_auto_blink_tracking.js").read_text(encoding="utf-8-sig")
-    head_pat_script = (WEB_DIR / "runtime_head_pat.js").read_text(encoding="utf-8-sig")
-    live2d_script = (WEB_DIR / "runtime_live2d_model.js").read_text(encoding="utf-8-sig")
-    lipsync_script = (WEB_DIR / "runtime_lipsync.js").read_text(encoding="utf-8-sig")
+def test_expressive_motion_moves_idle_and_speaking_model_and_yields_to_head_pat():
+    case = r"""
+context.Math = Object.create(Math);
+context.Math.random = () => 0.5;
+const character = context.createCharacter({...host, kind: 'pc'}, canvas);
+await character.applySnapshot({...snapshot, settings: {
+    ...snapshot.settings, enable_idle_motion: false, enable_expressive_motion: false,
+    enable_auto_eye_blink: false,
+}});
+async function poseAfter(count, speaking = false) {
+    for (let i = 0; i < count; i++) {
+        if (speaking) context.applyMouthPose({source: 'rms', open: 1});
+        await tick();
+    }
+    return {bodyY: values.get('ParamBodyAngleY'), breath: values.get('ParamBreath'),
+        y: context.live2dModel.y};
+}
+const rest = await poseAfter(1);
+context.setExpressiveMotionConfig(true, 1, 1, 2);
+const idle = await poseAfter(12);
+const speaking = await poseAfter(14, true);
+assert.notEqual(idle.bodyY, rest.bodyY);
+assert.notEqual(idle.y, rest.y);
+assert.ok(speaking.bodyY > idle.bodyY + 0.5);
+assert.ok(speaking.breath > idle.breath + 0.4);
 
-    assert "const EXPRESSIVE_MOTION_POSES = [" in script
-    assert "function buildExpressiveStyleMotionOffsets" in script
-    assert "rootXPercent" in script
-    assert "rootYPercent" in script
-    assert "rootScale" in script
-    assert "eyeOpen" in script
-    assert "eyeSmile" in script
-    assert "eyeOpen: 0,\n        eyeSmile: 0,\n        rootXPercent: 0," in script
-    for pose_name in ["lean-in", "settle-back", "drift-left-counter", "look-up-curious", "look-down-soft", "shy-side-hold"]:
-        assert f'name: "{pose_name}"' in script
-    assert 'name: "soft-left"' not in script
-    assert 'name: "soft-right"' not in script
-    assert "const EXPRESSIVE_CHANNEL_RESPONSE_HZ = {" in script
-    assert "const EXPRESSIVE_TORSO_MOTION_RESPONSE_HZ = { idle: 2.1, speech: 4.4 };" in script
-    assert "let expressiveTorsoMotionLaggedOffsets = createEmptySyntheticGestureOffsets();" in script
-    assert "function buildExpressiveTorsoMotionOffsets(motionModeBlend, speechBob, dtSeconds)" in script
-    assert "const torsoOffsets = buildExpressiveTorsoMotionOffsets(motionModeBlend, speechBob, dtSeconds);" in script
-    assert "const torsoTargetOffsets = {" in script
-    assert "bodyY: (softBounce * 0.72) + (speechPulse * 1.05)" in script
-    assert "bodyZ: (softSway * 0.64) + (speechPulse * 0.42)" in script
-    assert "breath: (softBounce * 0.24) + (speechPulse * 0.52)" in script
-    assert "const poseOffsets = attenuateExpressiveSpeechLateralPoseOffsets(expressiveMotionCurrentPose, motionModeBlend);" in script
-    assert "const combinedMotionOffsets = composeExpressiveMotionLayers(" in script
-    assert "let expressiveMotionLaggedOffsets = createEmptySyntheticGestureOffsets();" in script
-    assert "const EXPRESSIVE_MICRO_GAZE_SCHEDULE = {" in script
-    assert "idle: { minMs: 2200, maxMs: 4200, chance: 0.70 }" in script
-    assert "speech: { minMs: 700, maxMs: 1500, chance: 0.88 }" in script
-    assert "let expressiveMicroGazeState = createExpressiveMicroGazeState();" in script
-    assert "function createExpressiveMicroGazeState()" in script
-    assert "function scheduleNextExpressiveMicroGazeEvent(nowMs, speechActive)" in script
-    assert "function startExpressiveMicroGazeEvent(nowMs, speechActive)" in script
-    assert "function buildExpressiveMicroGazeOffsets(nowMs, speechActive)" in script
-    assert "const microGazeOffsets = buildExpressiveMicroGazeOffsets(nowMs, speechActive);" in script
-    assert "const combinedMotionOffsets = composeExpressiveMotionLayers(" in script
-    assert "eyeX: direction * randomBetween(0.032, speechActive ? 0.070 : 0.052)" in script
-    assert "eyeY: randomBetween(-0.024, 0.036)" in script
-    assert "eyeOpen: -randomBetween(0.006, 0.026)" in script
-    assert "{ t: 0.62, value: { eyeX: target.eyeX * 0.92, eyeY: target.eyeY * 0.82, eyeOpen: target.eyeOpen * 0.62, eyeSmile: target.eyeSmile * 0.70 } }" in script
-    assert "eyeX: -0.09" not in script
-    assert "eyeX: 0.09" not in script
-    assert "function applyExpressiveChannelLag(targetOffsets, dtSeconds)" in script
-    assert "root: ['rootXPercent', 'rootYPercent', 'rootScale']" in script
-    assert "expression: ['eyeOpen', 'eyeSmile']" in script
-    assert "const laggedMotionOffsets = applyExpressiveChannelLag(rawMotionOffsets, dtSeconds);" in script
-    assert "const EXPRESSIVE_ACCENT_MOTIONS = [" in script
-    assert "const EXPRESSIVE_STAGED_ACCENT_EYE_LEAD_T = 0.14;" in script
-    assert "function createExpressiveStagedAccentFrames" in script
-    assert "function applyExpressiveExpressionOverlay(coreModel, offsets = null)" in script
-    assert 'interpolation: "cubic"' in script
-    assert "function interpolateExpressiveAccentOffsetsCubic(frames, previousIndex, nextIndex, t)" in script
-    assert "rootXPercent: -0.72" in script
-    assert "bodyX: -7.2" in script
-    assert "rootScale: 0.016" in script
-    assert "bodyY: 3.7" in script
-    assert "rootXPercent: -5.4" not in script
-    assert "rootScale: 0.095" not in script
-    assert "eyeX: -0.16, eyeY: 0.19" not in script
-    assert "eyeY: -0.17" not in script
-    assert "eyeX: 0.16" not in script
-    assert "eyeX: -0.07, eyeY: 0.10" not in script
-    assert "eyeX: 0.08" not in script
-    assert "eyeY: 0.13" not in script
-    assert "eyeY: -0.08" not in script
-    assert "speech: { minMs: 1200, maxMs: 3000, chance: 0.96 }" in script
-    assert "idle: { x: 0.8, y: 0.55, scale: 0.008 }" in script
-    assert "speech: { x: 1.0, y: 0.75, scale: 0.010 }" in script
-    assert "const gain = speechActive ? 0.18 : 0.14;" in script
-    for accent_name in ["big-sway", "lean-peek", "curious-look", "question-tilt", "soft-bounce", "talk-bounce-lift", "talk-bounce-double", "talk-bounce-triple", "talk-hop-recoil", "idle-breath-lift", "idle-soft-attention", "side-hold", "glance-left-return", "glance-right-return", "settle-shift", "rhythm-sway", "bounce-groove-small", "bounce-groove-large"]:
-        assert f'name: "{accent_name}"' in script
-    assert "{ t: 0.40, value: { eyeX: -0.014, eyeY: 0.012, angleZ: -10.4, angleX: -0.8, bodyX: -7.2, bodyY: 1.5, bodyZ: -5.4, breath: 0.72, eyeOpen: -0.08, eyeSmile: 0.10, rootXPercent: -0.72, rootYPercent: -0.16, rootScale: 0.004 } }" in script
-    assert "{ t: 0.84, value: { eyeX: 0.014, eyeY: 0.012, angleZ: 11.2, angleX: 0.9, bodyX: 8.0, bodyY: 1.6, bodyZ: 6.0, breath: 0.74, eyeOpen: -0.08, eyeSmile: 0.10, rootXPercent: 0.84, rootYPercent: -0.16, rootScale: 0.004 } }" in script
-    assert "{ t: EXPRESSIVE_STAGED_ACCENT_EYE_LEAD_T, value: { eyeX: -0.02, eyeY: 0.04 } }" in script
-    assert "name: \"glance-left-return\"" in script
-    assert "name: \"glance-right-return\"" in script
-    assert "durationMs: 2450" in script
-    assert "speechWeight: 0.12" in script
-    assert "eyeX: -0.14" not in script
-    assert "eyeX: 0.14" not in script
-    assert "durationMs: 1850" not in script
-    assert "{ t: 0.26, value: { eyeX: -0.06, eyeY: 0.02 } }" in script
-    assert "{ t: 0.52, value: { eyeX: -0.05, eyeY: 0.01, angleZ: 0.2 } }" in script
-    assert "{ t: 0.84, value: { eyeX: 0, eyeY: 0, angleZ: 0 } }" in script
-    assert "{ t: 0.26, value: { eyeX: 0.06, eyeY: 0.02 } }" in script
-    assert "durationMs: 3800" in script
-    assert "{ t: 0.20, value: { bodyX: -1.8, bodyY: 1.1, bodyZ: -2.8, breath: 0.34, rootXPercent: -0.4, rootYPercent: -0.2 } }" in script
-    assert "{ t: 0.28, value: { angleX: 1.4, angleY: -1.0, angleZ: -5.2, eyeX: 0, eyeY: 0, eyeOpen: -0.08, eyeSmile: 0.08 } }" in script
-    assert "{ t: 0.58, value: { angleX: -1.2, angleY: -0.8, angleZ: 5.0, eyeX: 0, eyeY: 0, eyeOpen: -0.10, eyeSmile: 0.10 } }" in script
-    assert "durationMs: 2850" in script
-    assert "name: \"bounce-groove-small\"" in script
-    assert "name: \"bounce-groove-large\"" in script
-    assert "durationMs: 3250" in script
-    assert "speechWeight: 4.60" in script
-    assert "{ t: 0.18, value: { bodyY: 7.2, bodyZ: 1.2, breath: 1.12, rootYPercent: -0.55, rootScale: 0.007 } }" in script
-    assert "{ t: 0.28, value: { angleY: 6.8, angleZ: -1.1, eyeX: 0, eyeY: 0.01, eyeOpen: -0.15, eyeSmile: 0.14 } }" in script
-    assert "{ t: 0.44, value: { bodyY: -1.8, bodyZ: -1.0, breath: 0.26, rootYPercent: 0.2, rootScale: -0.002 } }" in script
-    assert "speechWeight: 0.45" in script
-    assert "speechWeight: 2.40" in script
-    assert "speechWeight: 4.20" in script
-    assert "speechWeight: 4.80" in script
-    assert "speechWeight: 0.45" in script
-    assert "speechWeight: 0.18" in script
-    assert "idleWeight: 1.25" in script
-    assert "name: \"talk-bounce-lift\"" in script
-    assert "name: \"talk-bounce-double\"" in script
-    assert "name: \"talk-bounce-triple\"" in script
-    assert "name: \"talk-hop-recoil\"" in script
-    assert "name: \"idle-breath-lift\"" in script
-    assert "{ t: 0.18, value: { eyeX: 0, eyeY: 0.02, angleY: 5.8, angleZ: 0.2, bodyY: 5.6, bodyZ: 0.8, breath: 0.88, rootYPercent: -0.45, rootScale: 0.005 } }" in script
-    assert "{ t: 0.58, value: { eyeX: 0, eyeY: 0.02, angleY: 5.2, angleZ: -0.2, bodyY: 5.0, bodyZ: 0.6, breath: 0.78, rootYPercent: -0.40, rootScale: 0.004 } }" in script
-    assert "speechWeight: 4.10" in script
-    assert "{ t: 0.16, value: { eyeX: 0, eyeY: 0.02, angleY: 4.8, angleZ: 0.1, bodyY: 4.8, bodyZ: 0.6, breath: 0.72, rootYPercent: -0.34, rootScale: 0.004 } }" in script
-    assert "{ t: 0.46, value: { eyeX: 0, eyeY: 0.02, angleY: 5.2, angleZ: -0.1, bodyY: 5.2, bodyZ: 0.6, breath: 0.78, rootYPercent: -0.38, rootScale: 0.004 } }" in script
-    assert "{ t: 0.74, value: { eyeX: 0, eyeY: 0.01, angleY: 4.4, angleZ: 0, bodyY: 4.4, bodyZ: 0.4, breath: 0.64, rootYPercent: -0.30, rootScale: 0.003 } }" in script
-    assert "{ t: 0.16, value: { eyeX: 0, eyeY: 0.03, angleY: 8.4, angleZ: 0.6, bodyY: 8.4, bodyZ: 1.4, breath: 1.18, eyeOpen: -0.10, rootYPercent: -0.62, rootScale: 0.008 } }" in script
-    assert "{ t: 0.42, value: { eyeX: 0, eyeY: -0.01, angleY: -3.4, angleZ: -0.2, bodyY: -2.8, bodyZ: -0.9, breath: 0.18, rootYPercent: 0.22, rootScale: -0.003 } }" in script
-    assert "{ t: 0.32, value: { eyeX: 0, eyeY: 0.01, angleY: 2.4, angleZ: 0.3, bodyY: 3.8, bodyZ: 0.6, breath: 0.74, rootYPercent: -0.32, rootScale: 0.004 } }" in script
-    assert "{ t: 0.68, value: { eyeX: 0, eyeY: 0, angleY: 1.8, angleZ: -0.2, bodyY: 2.8, bodyZ: 0.4, breath: 0.58, rootYPercent: -0.24, rootScale: 0.003 } }" in script
-    assert "name: \"talk-tilt-left-hold\"" not in script
-    assert "name: \"talk-tilt-right-hold\"" not in script
-    assert "name: \"idle-soft-attention\"" in script
-    assert "{ t: 0.20, value: { eyeX: 0, eyeY: 0.02, angleY: 6.2, angleZ: 0.4, bodyY: 6.8, bodyZ: 1.0, breath: 1.05, rootYPercent: -0.55, rootScale: 0.006 } }" in script
-    assert "angleZ: -7.8" not in script
-    assert "angleZ: 7.8" not in script
-    assert "const idleWaveScale = 0.78 - (motionModeBlend * 0.28);" in script
-    assert "const speechWaveScale = 1 + (motionModeBlend * 1.05);" in script
-    assert "bodyY: speechBob * 1.55" in script
-    assert "angleZ: Math.sin(expressiveMotionPhase * 1.6 + 0.3) * speechBob * 0.04" in script
-    assert "breath: speechBob * 0.75" in script
-    assert "eyeOpen: -speechBob * 0.035" in script
-    assert "rootYPercent: -speechBob * 0.08" in script
-    assert "rootScale: speechBob * 0.0012" in script
-    assert "Math.sin(expressiveMotionPhase * 1.18 + 1.4) * 0.18 * motionModeBlend" in script
-    assert "Math.sin(expressiveMotionPhase * 1.05 + 0.4) * 0.18 * motionModeBlend" in script
-    assert "{ t: 0.16, value: { bodyY: 3.9, bodyZ: 1.2, breath: 0.70, rootYPercent: -0.5, rootScale: 0.006 } }" in script
-    assert "{ t: 0.24, value: { angleY: 4.8, angleZ: -2.6, eyeX: 0, eyeY: 0.01, eyeOpen: -0.12, eyeSmile: 0.12 } }" in script
-    assert "{ t: 0.34, value: { bodyY: -1.4, bodyZ: -0.8, breath: 0.24, rootYPercent: 0.2, rootScale: -0.002 } }" in script
-    assert "let expressiveAccentMotionState = createExpressiveAccentMotionState();" in script
-    assert "function createExpressiveAccentMotionState()" in script
-    assert "function scheduleNextExpressiveAccentMotion(nowMs, speechActive)" in script
-    assert "function canPlayExpressiveAccentMotion()" in script
-    assert "function buildExpressiveAccentMotionOffsets(nowMs, speechActive)" in script
-    assert "if (!canPlayExpressiveAccentMotion())" in script
-    assert "typeof window.isSyntheticGestureActive === 'function' && window.isSyntheticGestureActive()" in script
-    assert "const accentOffsets = buildExpressiveAccentMotionOffsets(nowMs, speechActive);" in script
-    assert "const combinedMotionOffsets = composeExpressiveMotionLayers(" in script
-    assert "const splitMotionOffsets = splitExpressiveMotionOffsets(combinedMotionOffsets);" in script
-    assert "const placementOffsets = reduceExpressiveRootMotionOffsets(splitMotionOffsets.placementOffsets, speechActive);" in script
-    assert "const rawMotionOffsets = addMotionOffsets(splitMotionOffsets.bodyOffsets, placementOffsets);" in script
-    assert "applyExpressiveExpressionOverlay(coreModel, trackingOffsets);" in tracking_script
-    assert "coreModel.multiplyParameterValueById('ParamEyeLOpen', openMultiplier, 1);" in script
-    assert "coreModel.addParameterValueById('ParamEyeLSquint', eyeSmile, 1);" in script
-    assert "window.setExpressiveMotionConfig = function" in script
-    assert "window.updateExpressiveSpeechMotionEnergy = function" in script
-    assert "const EXPRESSIVE_SPEECH_MOTION_RESPONSE_HZ" in script
-    assert "const EXPRESSIVE_SPEECH_ACTIVITY_RESPONSE_HZ" in script
-    assert "const EXPRESSIVE_SPEECH_POSE_NAMES = new Set(['center', 'lean-in', 'look-up-curious', 'return-breath']);" in script
-    assert "const EXPRESSIVE_IDLE_POSE_NAMES = new Set" in script
-    assert "function attenuateExpressiveSpeechLateralPoseOffsets(offsets = {}, speechBlend = 0)" in script
-    assert "const lateralScale = 1 - (speechAmount * 0.55);" in script
-    assert "attenuated.angleZ *= lateralScale;" in script
-    assert "attenuated.bodyX *= lateralScale;" in script
-    assert "attenuated.bodyZ *= lateralScale;" in script
-    assert "attenuated.rootXPercent *= rootLateralScale;" in script
-    assert "let expressiveSpeechActivityBlend = 0;" in script
-    assert "function pickWeightedExpressiveMotionPose(speechActive = false)" in script
-    assert "const preferredNames = speechActive ? EXPRESSIVE_SPEECH_POSE_NAMES : EXPRESSIVE_IDLE_POSE_NAMES;" in script
-    assert "startNextExpressiveMotionPose(nowMs, speechPoseMode);" in script
-    assert "expressiveSpeechActivityBlend += (speechActivityTarget - expressiveSpeechActivityBlend) * speechActivityDamping;" in script
-    assert "const idleWaveScale = 0.78 - (motionModeBlend * 0.28);" in script
-    assert "const speechWaveScale = 1 + (motionModeBlend * 1.05);" in script
-    assert "Math.sin(expressiveMotionPhase * 0.31 + 1.2) * 0.22" in script
-    assert "Math.sin(expressiveMotionPhase * 0.57 + 2.2) * 0.16" in script
-    assert "Math.sin(expressiveMotionPhase * 0.44 + 0.6) * 0.0015" in script
-    assert "bodyY: Math.sin(expressiveMotionPhase * 1.22 + 0.2) * 0.88" in script
-    assert "bodyX: Math.sin(expressiveMotionPhase * 0.41 + 0.8) * 1.45" in script
-    assert "let expressiveSpeechMotionEnergyFiltered = 0;" in script
-    assert "expressiveSpeechMotionEnergyFiltered += (expressiveSpeechEnergySmoothed - expressiveSpeechMotionEnergyFiltered) * speechMotionDamping;" in script
-    assert "function addMotionOffsets" in script
-    assert "buildExpressiveStyleMotionOffsets(nowMs, dtMs)" in tracking_script
-    assert "addMotionOffsets(idleOffsets, expressiveOffsets, emotionOffsets)" in tracking_script
-    assert "const playIdle = idleMotionEnabled && !isSpeakingNow(nowMs);" in tracking_script
-    assert "idleWeight(!playIdle, dtMs)" in tracking_script
-    assert "const expressiveOffsets = typeof buildExpressiveStyleMotionOffsets === 'function'" in tracking_script
-    assert "const expressiveOffsets = !hasHeadPatEffect && typeof buildExpressiveStyleMotionOffsets === 'function'" not in tracking_script
-    assert "const motionFadeScale = hasHeadPatEffect ? Math.max(0.65, 1 - (patMotionBlend * 0.35)) : 1;" in tracking_script
-    assert "const fadedTrackingOffsets = motionFadeScale < 0.999 && typeof scaleMotionOffsets === 'function'" in tracking_script
-    assert "window.setLive2DRootMotionOffsets(fadedTrackingOffsets);" in tracking_script
-    assert "lastNonPatTrackingState = { ...baseTrackingOffsets };" in tracking_script
-    assert "function buildHeadPatOverlayOffsets()" in tracking_script
-    assert "const patOverlayOffsets = buildHeadPatOverlayOffsets();" in tracking_script
-    assert "scaleMotionOffsets(patOffsetsCurrent, patMotionBlend)" in tracking_script
-    assert "scaleMotionOffsets(patOffsetsCurrent, patBlend)" not in tracking_script
-    assert "addMotionOffsets(baseTrackingOffsets, patOverlayOffsets)" in tracking_script
-    assert "lastNonPatTrackingState = { ...patOffsetsApplied };" not in tracking_script
-    assert "lastNonPatTrackingState = { ...patOffsetsApplied };" not in head_pat_script
-    assert "window.setLive2DRootMotionOffsets = function" in live2d_script
-    assert "const resolvedScale = Math.max(0.05, scale * (1 + rootOffsets.rootScale));" in live2d_script
-    assert "model.x = window.innerWidth * (resolvedXPercent / 100);" in live2d_script
-    assert "model.y = window.innerHeight * (resolvedYPercent / 100);" in live2d_script
-    assert "window.updateExpressiveSpeechMotionEnergy(open);" in lipsync_script
+const pat = {source: 'phone', model_version: snapshot.model_version, interaction_id: 'synthetic',
+    interaction_no: 1, seq: 0, phase: 'accepted', intensity: 0.8};
+assert.equal(context.playSyntheticGesture('nod'), true);
+assert.equal(character.applyHeadPat(pat), true);
+await poseAfter(8);
+assert.equal(values.get('ParamEyeLOpen'), 0);
+assert.equal(values.get('ParamEyeROpen'), 0);
+assert.equal(context.isSyntheticGestureActive(), false);
+assert.equal(context.playSyntheticGesture('nod'), false);
+assert.equal(character.applyHeadPat({...pat, seq: 1, phase: 'ended'}), true);
+await poseAfter(20);
+assert.equal(context.playSyntheticGesture('nod'), true);
+context.stopSyntheticGesture();
+context.setExpressiveMotionConfig(false);
+assert.deepEqual(await poseAfter(20), rest);
 
-
-def test_gesture_engine_exposes_chat_gesture_player():
-    script = _gesture_runtime_text()
-
-    assert "const GESTURE_INTENSITY = 1.0;" in script
-    assert "const GESTURE_SPEED = 0.75;" in script
-    assert "const SPEECH_GESTURE_MIN_DELAY_MS = 700;" in script
-    assert "const SPEECH_GESTURE_MAX_DELAY_MS = 3200;" in script
-    assert "const SPEECH_GESTURE_ECHO_THRESHOLDS_MS = [3800, 7200, 11200];" in script
-    assert "const SPEECH_GESTURE_ECHO_ACTIVITY_GRACE_MS = 900;" in script
-    assert "const SYNTHETIC_GESTURES = {" in script
-    for gesture in ["nod", "bow", "shake", "surprise", "tilt", "sway"]:
-        assert f"{gesture}:" in script
-    assert "window.playSyntheticGesture = playSyntheticGesture;" in script
-    assert "window.scheduleSyntheticGestureDuringSpeech = scheduleSyntheticGestureDuringSpeech;" in script
-    assert "window.notifySyntheticGestureSpeechActivity = notifySyntheticGestureSpeechActivity;" in script
-    assert "function maybeScheduleSyntheticGestureEcho(nowMs)" in script
-    assert "playSyntheticGesture(currentSpeechGestureKey, { scale, clearPending: false })" in script
-    assert "window.setSyntheticGestureScale = setSyntheticGestureScale;" in script
-    assert "const IDLE_SYNTHETIC_GESTURE_FREQUENCIES = {" in script
-    assert "const IDLE_SYNTHETIC_GESTURES = [" in script
-    assert "function setIdleSyntheticGestureConfig(enabled, frequency)" in script
-    assert "function scheduleNextIdleSyntheticGesture()" in script
-    assert "window.setIdleSyntheticGestureConfig = setIdleSyntheticGestureConfig;" in script
-    assert "lastSyntheticSpeechActivityAt" in script
-    assert "window.stopSyntheticGesture = stopSyntheticGesture;" in script
-    assert "window.isSyntheticGestureActive = isSyntheticGestureActive;" in script
-    assert "durationMs / GESTURE_SPEED" in script
-
-
-def test_idle_synthetic_gestures_are_visible_but_settle_stays_subtle():
-    script = _gesture_runtime_text()
-
-    assert '{ t: 0.28, value: { angleX: -8, eyeX: -0.28 } }' in script
-    assert '{ t: 0.58, value: { angleX: 8, eyeX: 0.28 } }' in script
-    assert '{ t: 0.36, value: { angleY: -7, eyeY: -0.12 } }' in script
-    assert '{ t: 0.68, value: { angleY: 5, eyeY: 0.08 } }' in script
-    assert '{ t: 0.38, value: { angleX: -6, angleZ: -11, eyeX: 0.12 } }' in script
-    assert '{ t: 0.72, value: { angleX: -5, angleZ: -9, eyeX: 0.08 } }' in script
-    assert '{ t: 0.35, value: { bodyY: -0.8, breath: 0.2 } }' in script
-    assert '{ t: 0.70, value: { bodyY: 0.4, breath: 0.1 } }' in script
-
-
-def test_web_runtime_is_split_into_ordered_scripts():
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8-sig")
-    runtime_scripts = [
-        path for path in re.findall(r'<script src="([^"]+\.js)"></script>', html)
-        if not path.startswith("lib/") and not path.startswith("qrc:")
-    ]
-
-    assert runtime_scripts == EXPECTED_RUNTIME_SCRIPTS
-    assert len(SCRIPT_PATH.read_text(encoding="utf-8-sig").splitlines()) <= 80
-    for script_name in EXPECTED_RUNTIME_SCRIPTS[:-1]:
-        assert (WEB_DIR / script_name).exists()
-
-
-def test_web_runtime_default_model_path_uses_bundled_hiyori():
-    bootstrap = (WEB_DIR / "runtime_bootstrap.js").read_text(encoding="utf-8-sig")
-
-    assert "const DEFAULT_MODEL_PATH = '../live2d_models/hiyori/runtime/hiyori_pro_t11.model3.json';" in bootstrap
-
-
-def test_web_runtime_initializers_load_after_called_dependencies():
-    script_order = {script_name: index for index, script_name in enumerate(EXPECTED_RUNTIME_SCRIPTS)}
-
-    mood_initializer_index = script_order["runtime_mood_obsidian.js"]
-    for dependency in [
-        "runtime_message_helpers.js",
-        "runtime_promise_panel.js",
-        "runtime_goal_panel.js",
-    ]:
-        assert script_order[dependency] < mood_initializer_index
-
-
-def test_gesture_runtime_loads_after_motion_state_and_before_bridge():
-    script_order = {script_name: index for index, script_name in enumerate(EXPECTED_RUNTIME_SCRIPTS)}
-
-    assert script_order["runtime_motion_state.js"] < script_order["runtime_gesture_engine.js"]
-    assert script_order["runtime_gesture_engine.js"] < script_order["runtime_bridge.js"]
-
-
-def test_bridge_connects_gesture_signal_to_runtime_player():
-    script = (WEB_DIR / "runtime_bridge.js").read_text(encoding="utf-8-sig")
-
-    assert "window.pyBridge.gesture_requested.connect(function (gesture)" in script
-    assert "window.scheduleSyntheticGestureDuringSpeech(gesture);" in script
-    assert "window.playSyntheticGesture(gesture);" in script
-    assert "window.notifySyntheticGestureSpeechActivity();" in script
-
-
-def test_live2d_parameter_runtime_loads_after_live2d_writers():
-    script_order = {script_name: index for index, script_name in enumerate(EXPECTED_RUNTIME_SCRIPTS)}
-    parameter_index = script_order["runtime_live2d_parameter_core.js"]
-    for dependency in [
-        "runtime_live2d_model.js",
-        "runtime_motion_state.js",
-        "runtime_head_pat.js",
-        "runtime_auto_blink_tracking.js",
-        "runtime_expression.js",
-        "runtime_lipsync.js",
-    ]:
-        assert script_order[dependency] < parameter_index
-    assert script_order["runtime_live2d_parameter_core.js"] < script_order["runtime_live2d_parameter_ui.js"]
-    assert script_order["runtime_live2d_parameter_ui.js"] < script_order["runtime_live2d_parameters.js"]
-
-
-def test_image_avatar_runtime_loads_between_model_and_motion_state():
-    script_order = {script_name: index for index, script_name in enumerate(EXPECTED_RUNTIME_SCRIPTS)}
-
-    assert script_order["runtime_live2d_model.js"] < script_order["runtime_image_avatar.js"]
-    assert script_order["runtime_image_avatar.js"] < script_order["runtime_motion_state.js"]
-
-
-def test_image_avatar_runtime_exposes_mode_hooks():
-    script = _script_text()
-
-    assert "const imageAvatarState = {" in script
-    assert "function isImageAvatarMode()" in script
-    assert "function applyImageAvatarSettings(config)" in script
-    assert "function changeImageAvatarEmotion(emotion)" in script
-    assert "function applyImageAvatarMouthValue(value)" in script
-    assert "window.applyImageAvatarSettings = applyImageAvatarSettings;" in script
-
-
-def test_live2d_loader_skips_model_when_image_avatar_mode_is_active():
-    script = _script_text()
-
-    assert "if (isImageAvatarMode())" in script
-    assert "removeCurrentModelArtifacts();" in script
-    assert "applyImageAvatarSettings(window.eneModelConfig);" in script
-
-
-def test_live2d_loader_forces_reload_after_switching_back_from_image_avatar_mode():
-    script = _script_text()
-
-    assert "currentModelPath = '';\n        currentEmotionsBasePath = '';" in script
-
-
-def test_image_avatar_mode_invalidates_pending_live2d_model_loads():
-    script = _script_text()
-
-    assert "currentModelLoadToken++;\n        removeCurrentModelArtifacts();" in script
-    assert (
-        "if ((typeof isImageAvatarMode === 'function' && isImageAvatarMode())) {\n"
-        "            if (typeof model.destroy === 'function') {\n"
-        "                model.destroy();\n"
-        "            }\n"
-        "            return;\n"
-        "        }\n\n"
-        "        if (characterDisposed || requestToken !== currentModelLoadToken)"
-    ) in script
-
-
-def test_stale_live2d_load_failure_does_not_show_error_in_image_avatar_mode():
-    script = _script_text()
-
-    assert (
-        "} catch (error) {\n"
-        "        if (characterDisposed || requestToken !== currentModelLoadToken || (typeof isImageAvatarMode === 'function' && isImageAvatarMode())) {\n"
-        "            return;\n"
-        "        }\n"
-        "        currentModelFailedToken = requestToken;\n"
-        "        window.notifyCompanionCharacterReady?.();\n"
-        "        console.error(\"Failed to load Live2D model\");"
-    ) in script
-
-
-def test_expression_change_routes_to_image_avatar_in_image_mode():
-    script = _script_text()
-
-    assert "if (isImageAvatarMode())" in script
-    assert "changeImageAvatarEmotion(emotion);" in script
-
-
-def test_lipsync_routes_mouth_value_to_image_avatar_bounce():
-    script = _script_text()
-
-    assert "if (isImageAvatarMode())" in script
-    assert "applyImageAvatarMouthValue(value);" in script
-
-
-def test_apply_mouth_pose_routes_image_avatar_before_live2d_mouth_state():
-    script = _script_text()
-
-    assert (
-        "const poseSource = normalizeMouthPoseSource(pose.source);\n"
-        "    const open = normalizeMouthPoseNumber(Number(pose.open));\n"
-        "    if (typeof window.updateExpressiveSpeechMotionEnergy === 'function') {\n"
-        "        window.updateExpressiveSpeechMotionEnergy(open);\n"
-        "    }\n\n"
-        "    if (typeof isImageAvatarMode === 'function' && isImageAvatarMode()) {\n"
-        "        applyImageAvatarMouthValue(open);\n"
-        "        return;\n"
-        "    }\n\n"
-        "    lastSpeechAt = performance.now();"
-    ) in script
-
-
-def test_live2d_parameter_button_hides_in_image_avatar_mode():
-    script = _script_text()
-
-    assert "function syncLive2DParameterVisibilityForAvatarMode()" in script
-    assert "live2dParametersButton.style.display = isImageAvatarMode() ? 'none' : 'inline-flex';" in script
-
-
-def test_image_avatar_runtime_falls_back_to_normal_emotion_image():
-    result = _run_image_avatar_runtime_case(
-        """
-applyImageAvatarSettings({
-    avatarMode: 'image',
-    imageAvatar: {
-        images: {
-            normal: 'normal.png',
-        },
-    },
-});
-result = {
-    joy: getImageAvatarImageForEmotion('joy'),
-    normal: getImageAvatarImageForEmotion('normal'),
-};
+// Cubism이 매 프레임 기본 눈 모양 위에 그리는 표정과 모델 좌표를 기록한다.
+const core = context.live2dModel.internalModel.coreModel;
+const neutralEyes = {ParamEyeLOpen: 1, ParamEyeROpen: 1, ParamEyeLSquint: 0, ParamEyeRSquint: 0};
+core.multiplyParameterValueById = (id, factor, weight = 1) =>
+    values.set(id, values.get(id) * (1 + (factor - 1) * weight));
+core.addParameterValueById = (id, offset, weight = 1) =>
+    values.set(id, values.get(id) + offset * weight);
+const eyeIds = [...Object.keys(neutralEyes), 'ParamEyeBallX', 'ParamEyeBallY'];
+const eyeFrames = [];
+context.Math.random = () => gazeRoll;
+context.setExpressiveMotionConfig(true);
+for (let i = 0; i < 140; i++) {
+    for (const [id, value] of Object.entries(neutralEyes)) core.setParameterValueById(id, value);
+    await tick();
+    eyeFrames.push(Object.fromEntries(eyeIds.map(id => [id, values.get(id)])));
+}
+character.dispose();
+return eyeFrames;
 """
+    # 같은 시각의 기본 몸동작에서 미세 시선이 추가한 차이만 비교한다.
+    glance, quiet = [run_character(f"const gazeRoll = {roll};\n" + case) for roll in (0.2, 0.99)]
+    peak = max(range(len(glance)), key=lambda i: glance[i]["ParamEyeLSquint"])
+    for eye in ("L", "R"):
+        opened, smiled = f"ParamEye{eye}Open", f"ParamEye{eye}Squint"
+        assert 0 < glance[peak][opened] < quiet[peak][opened] <= 1
+        assert glance[peak][smiled] > quiet[peak][smiled] == 0
+    for axis in ("ParamEyeBallX", "ParamEyeBallY"):
+        assert abs(glance[peak][axis] - quiet[peak][axis]) > 0.001
+    assert any(
+        active["ParamEyeLOpen"] == active["ParamEyeROpen"] == 1
+        and active["ParamEyeLSquint"] == active["ParamEyeRSquint"] == 0
+        and all(abs(active[axis] - idle[axis]) < 0.001 for axis in ("ParamEyeBallX", "ParamEyeBallY"))
+        for active, idle in zip(glance[peak + 1:], quiet[peak + 1:], strict=True)
     )
 
-    assert result == {
-        "joy": "normal.png",
-        "normal": "normal.png",
+
+def test_gesture_player_animates_and_clears_the_model_after_finish_or_cancel():
+    run_character(r"""
+const character = context.createCharacter({...host, kind: 'pc'}, canvas);
+await character.applySnapshot({...snapshot, settings: {
+    ...snapshot.settings, enable_idle_motion: false, enable_expressive_motion: false,
+}});
+async function advance(count) {
+    for (let i = 0; i < count; i++) await tick();
+}
+assert.equal(context.playSyntheticGesture('unknown'), false);
+assert.equal(context.isSyntheticGestureActive(), false);
+for (const gesture of ['bow', 'shake', 'surprise', 'sway']) {
+    assert.equal(context.playSyntheticGesture(gesture), true);
+    context.stopSyntheticGesture();
+}
+assert.equal(context.playSyntheticGesture('nod'), true);
+await advance(5);
+assert.ok(values.get('ParamAngleY') < 0);
+await advance(6);
+assert.ok(values.get('ParamAngleY') > 0);
+await advance(41);
+assert.equal(context.isSyntheticGestureActive(), false);
+assert.equal(values.get('ParamAngleY'), 0);
+
+assert.equal(context.playSyntheticGesture('tilt'), true);
+await advance(7);
+assert.ok(values.get('ParamAngleZ') < 0);
+context.stopSyntheticGesture();
+await advance(2);
+assert.equal(context.isSyntheticGestureActive(), false);
+assert.equal(values.get('ParamAngleZ'), 0);
+await advance(6);
+assert.equal(values.get('ParamAngleZ'), 0);
+async function excursion(gesture, channel) {
+    assert.equal(context.playSyntheticGesture(gesture), true);
+    const samples = [];
+    for (let frame = 0; frame < 40; frame++) {
+        await tick();
+        samples.push(values.get(channel));
     }
+    context.stopSyntheticGesture();
+    await advance(2);
+    return [Math.min(...samples), Math.max(...samples)];
+}
+for (const [gesture, channel] of [['idle-look-around', 'ParamAngleX'], ['idle-tiny-nod', 'ParamAngleY']]) {
+    const [low, high] = await excursion(gesture, channel);
+    assert.ok(low < -1 && high > 1);
+}
+assert.ok((await excursion('idle-cute-tilt', 'ParamAngleZ'))[0] < -1);
+const [down, up] = await excursion('idle-settle', 'ParamBodyAngleY');
+assert.ok(-1 <= down && down < 0 && 0 < up && up <= 1);
+character.dispose();
+""")
 
 
-def test_image_avatar_mouth_value_bounces_y_without_changing_saved_placement():
-    result = _run_image_avatar_runtime_case(
-        """
-applyImageAvatarSettings({
-    avatarMode: 'image',
-    imageAvatar: {
-        images: {
-            normal: 'normal.png',
-        },
-        placement: {
-            scale: 1.5,
-            xPercent: 25,
-            yPercent: 75,
-        },
-    },
-});
-const before = {
-    baseX: imageAvatarState.baseX,
-    baseY: imageAvatarState.baseY,
-    scale: imageAvatarState.scale,
-    spriteY: imageAvatarState.sprite.y,
+def test_idle_toggle_restores_model_motion_and_independent_blink_settings():
+    run_character(r"""
+const character = context.createCharacter({...host, kind:'pc', currentModel:() => snapshot.model_version}, canvas);
+const rig = model(), internal = rig.internalModel, playback = [];
+const breath = {}, physics = {}, blink = {};
+Object.assign(internal, {breath, physics, eyeBlink:blink,
+    motionManager:{groups:{idle:'Rest'}, stopAllMotions:() => playback.push('stop')}});
+rig.motion = () => playback.push('play');
+context.PIXI.live2d.Live2DModel.from = async () => rig;
+context.setBuiltinIdleMotionEnabled(false);
+await context.applyENEModelSettings({modelPath:host.assetUrl('model', snapshot.entry_asset_id)});
+assert.ok(!playback.includes('play'));
+assert.notEqual(internal.motionManager.groups.idle, 'Rest');
+assert.equal(internal.breath, null);
+assert.equal(internal.physics, null);
+context.setBuiltinIdleMotionEnabled(true);
+assert.equal(playback.at(-1), 'play');
+assert.equal(internal.motionManager.groups.idle, 'Rest');
+assert.equal(internal.breath, breath);
+assert.equal(internal.physics, physics);
+context.setAutoEyeBlinkEnabled(false);
+assert.equal(internal.eyeBlink, null);
+assert.equal(internal.physics, physics);
+context.setAutoEyeBlinkEnabled(true);
+assert.equal(internal.eyeBlink, blink);
+const transitions = playback.length;
+const pointer = {pointerId:1, pointerType:'mouse', button:0, clientX:200, clientY:120, target:canvas, preventDefault() {}};
+listeners.get('canvas:pointerdown')(pointer);
+assert.equal(internal.eyeBlink, null);
+assert.equal(playback.length, transitions);
+listeners.get('window:pointerup')(pointer);
+context.setBuiltinIdleMotionEnabled(false);
+assert.equal(playback.at(-1), 'stop');
+const samples = [];
+for (let i = 0; i < 80; i++) {
+    await tick();
+    samples.push(values.get('ParamBreath'));
+}
+assert.ok(Math.max(...samples) > Math.min(...samples));
+character.dispose();
+""")
+
+
+def test_model_renders_overlapping_expression_blends_and_reuses_returning_emotion():
+    run_character(r"""
+const character = context.createCharacter({...host, kind:'pc'}, canvas);
+const definitions = {
+    bright: [{Id:'SampleA', Value:4, Blend:'Add'}, {Id:'SampleB', Value:3, Blend:'Multiply'}],
+    calm: [{Id:'SampleC', Value:5, Blend:'Overwrite'}],
 };
+const requests = [];
+context.fetch = async url => {
+    const emotion = url.split('/').pop();
+    requests.push(emotion);
+    return {ok:true, json:async () => ({Parameters:definitions[emotion]})};
+};
+await context.applyENEModelSettings({modelPath:host.assetUrl('model', snapshot.entry_asset_id),
+    availableEmotions:['normal', 'bright', 'calm']});
+const core = context.live2dModel.internalModel.coreModel;
+core.addParameterValueById = (key, amount, weight) => values.set(key, values.get(key) + amount * weight);
+core.multiplyParameterValueById = (key, factor, weight) => values.set(key, values.get(key) * (1 + (factor - 1) * weight));
+core.setParameterValueById = (key, value, weight = 1) => values.set(key, (values.get(key) || 0) * (1 - weight) + value * weight);
+function render() {
+    const keys = ['SampleA', 'SampleB', 'SampleC'];
+    for (const key of keys) values.set(key, 1);
+    listeners.get('model:beforeModelUpdate')();
+    return keys.map(key => values.get(key));
+}
+await context.changeExpression('bright', {durationMs:0});
+assert.deepEqual(render(), [5,3,1]);
+await context.changeExpression('calm', {durationMs:400});
+now += 200;
+const [a, b, c] = render();
+assert.ok(1 < a && a < 5 && 1 < b && b < 3 && 1 < c && c < 5);
+now += 200;
+assert.deepEqual(render(), [1,1,5]);
+await context.changeExpression('bright', {durationMs:0});
+assert.deepEqual(render(), [5,3,1]);
+assert.deepEqual(requests, ['bright', 'calm']);
+character.dispose();
+""")
+
+
+def test_model_blinks_between_expressions_and_reopens_gradually_after_a_pat():
+    run_character(r"""
+const character = context.createCharacter({...host, kind:'pc', currentModel:() => snapshot.model_version}, canvas);
+context.fetch = async () => ({ok:true, json:async () => ({Parameters: [
+    {Id:'ParamEyeLOpen', Value:0.3, Blend:'Overwrite'}, {Id:'ParamEyeROpen', Value:0.3, Blend:'Overwrite'},
+]})});
+await context.applyENEModelSettings({modelPath:host.assetUrl('model', snapshot.entry_asset_id),
+    availableEmotions:['normal', 'eyeclose']});
+const render = () => listeners.get('model:beforeModelUpdate')();
+function eyeRange() {
+    const samples = [];
+    for (let i = 0; i < 400; i++) {
+        now += 16;
+        render();
+        assert.equal(values.get('ParamEyeLOpen'), values.get('ParamEyeROpen'));
+        samples.push(values.get('ParamEyeLOpen'));
+    }
+    return [Math.min(...samples), Math.max(...samples)];
+}
+assert.deepEqual(eyeRange(), [0,1]);
+await context.changeExpression('eyeclose', {durationMs:0});
+assert.deepEqual(eyeRange(), [0.3,0.3]);
+await context.changeExpression('normal', {durationMs:400});
+now += 100;
+render();
+assert.ok(0 < values.get('ParamEyeLOpen') && values.get('ParamEyeLOpen') < 1);
+assert.deepEqual(eyeRange(), [0,1]);
+context.setHeadPatConfig(true, 1, 100, 400, 'normal', 'normal', 1);
+const pointer = {pointerId:1, pointerType:'mouse', button:0, clientX:200, clientY:120,
+    target:canvas, preventDefault() {}};
+listeners.get('canvas:pointerdown')(pointer);
+for (let i = 0; i < 4; i++) {await tick(); render();}
+assert.equal(values.get('ParamEyeLOpen'), 0);
+listeners.get('window:pointerup')(pointer);
+await tick();
+render();
+const opening = values.get('ParamEyeLOpen');
+assert.ok(0 < opening && opening < 1);
+for (let i = 0; i < 9; i++) {await tick(); render();}
+assert.equal(values.get('ParamEyeLOpen'), 1);
+context.setHeadPatEmotionConfig('eyeclose', 'normal', 1);
+listeners.get('canvas:pointerdown')(pointer);
+for (let i = 0; i < 6; i++) {await tick(); render();}
+assert.equal(values.get('ParamEyeLOpen'), 0.3);
+listeners.get('window:pointerup')(pointer);
+character.dispose();
+""")
+
+
+def test_image_avatar_preview_emotion_fallback_and_speech_keep_each_image_placement():
+    result = _run_image_avatar_runtime_case("""
+const images = {
+    normal: 'normal.png',
+    smile: {path: 'smile.png', placement: {scale: 1.4, xPercent: 25, yPercent: 75}},
+};
+applyImageAvatarSettings({avatarMode: 'image', imageAvatarPreviewEmotion: 'smile', imageAvatar: {images}});
+function displayed() {
+    const sprite = app.stage.children[0];
+    return [sprite.texture.path, sprite.x, sprite.y, sprite.scale.x];
+}
+const preview = displayed();
 applyImageAvatarMouthValue(0.5);
-const during = {
-    baseX: imageAvatarState.baseX,
-    baseY: imageAvatarState.baseY,
-    scale: imageAvatarState.scale,
-    spriteY: imageAvatarState.sprite.y,
-};
+const speaking = displayed();
 applyImageAvatarMouthValue(0);
-const after = {
-    baseX: imageAvatarState.baseX,
-    baseY: imageAvatarState.baseY,
-    scale: imageAvatarState.scale,
-    spriteY: imageAvatarState.sprite.y,
-};
-result = { before, during, after };
-"""
-    )
-
-    assert result == {
-        "before": {"baseX": 250, "baseY": 600, "scale": 1.5, "spriteY": 600},
-        "during": {"baseX": 250, "baseY": 600, "scale": 1.5, "spriteY": 595},
-        "after": {"baseX": 250, "baseY": 600, "scale": 1.5, "spriteY": 600},
-    }
+const resting = displayed();
+changeImageAvatarEmotion('unknown');
+result = {preview, speaking, resting, fallback: displayed()};
+""")
+    assert result["preview"] == result["resting"] == ["smile.png", 250, 600, 1.4]
+    assert result["speaking"] == ["smile.png", 250, 595, 1.4]
+    assert result["fallback"] == ["normal.png", 500, 400, 1]
 
 
-def test_image_avatar_settings_preview_emotion_uses_selected_image_and_keeps_runtime_changes():
-    result = _run_image_avatar_runtime_case(
-        """
-applyImageAvatarSettings({
-    avatarMode: 'image',
-    imageAvatarPreviewEmotion: 'smile',
-    imageAvatar: {
-        images: {
-            normal: {
-                path: 'normal.png',
-                storageKey: 'avatar_images/sample/normal.png',
-                placement: {
-                    scale: 1,
-                    xPercent: 50,
-                    yPercent: 50,
-                },
-            },
-            smile: {
-                path: 'smile.png',
-                storageKey: 'avatar_images/sample/smile.png',
-                placement: {
-                    scale: 1.4,
-                    xPercent: 25,
-                    yPercent: 75,
-                },
-            },
-        },
-    },
-});
-const preview = {
-    emotion: imageAvatarState.currentEmotion,
-    texturePath: imageAvatarState.sprite.texture.path,
-    baseX: imageAvatarState.baseX,
-    baseY: imageAvatarState.baseY,
-    scale: imageAvatarState.scale,
-};
-changeImageAvatarEmotion('normal');
-const runtime = {
-    emotion: imageAvatarState.currentEmotion,
-    texturePath: imageAvatarState.sprite.texture.path,
-    baseX: imageAvatarState.baseX,
-    baseY: imageAvatarState.baseY,
-    scale: imageAvatarState.scale,
-};
-result = { preview, runtime };
-"""
-    )
-
-    assert result == {
-        "preview": {
-            "emotion": "smile",
-            "texturePath": "smile.png",
-            "baseX": 250,
-            "baseY": 600,
-            "scale": 1.4,
-        },
-        "runtime": {
-            "emotion": "normal",
-            "texturePath": "normal.png",
-            "baseX": 500,
-            "baseY": 400,
-            "scale": 1,
-        },
-    }
-
-
-def test_image_avatar_texture_error_removes_sprite_and_shows_error_text():
-    result = _run_image_avatar_runtime_case(
-        """
-let errorCallback = null;
-PIXI.Texture.from = (path) => ({
-    path,
-    baseTexture: {
-        on(eventName, callback) {
-            if (eventName === 'error') {
-                errorCallback = callback;
-            }
-        },
-    },
-});
-applyImageAvatarSettings({
-    avatarMode: 'image',
-    imageAvatar: {
-        images: {
-            normal: 'missing.png',
-        },
-    },
-});
-const registered = Boolean(errorCallback);
-if (errorCallback) {
-    errorCallback(new Error('missing file'));
+def test_image_avatar_texture_failure_and_recovery_update_the_visible_stage():
+    result = _run_image_avatar_runtime_case("""
+const config = {avatarMode: 'image', imageAvatar: {images: {normal: 'sample.png'}}};
+const states = [];
+for (const recovery of ['same', 'replacement']) {
+    const callbacks = [];
+    let texture = {valid: false, baseTexture: {on(event, listener) {
+        if (event === 'error') callbacks.push(listener);
+    }}};
+    PIXI.Texture.from = () => texture;
+    const shown = () => app.stage.children.length === 1 && app.stage.children[0] instanceof PIXI.Sprite;
+    const warning = () => app.stage.children.length === 1 && app.stage.children[0] instanceof PIXI.Text;
+    applyImageAvatarSettings(config);
+    changeImageAvatarEmotion('normal');
+    const initial = shown();
+    callbacks[0](new Error('합성 이미지 누락'));
+    const failed = warning();
+    applyImageAvatarSettings(config);
+    const retry = warning();
+    if (recovery === 'same') texture.valid = true;
+    else texture = {valid: true, baseTexture: {}};
+    applyImageAvatarSettings(config);
+    states.push([initial, failed, retry, shown(), callbacks.length]);
 }
-result = {
-    registered,
-    spriteRemoved: imageAvatarState.sprite === null,
-    errorTextShown: Boolean(imageAvatarState.errorText),
-    childCount: app.stage.children.length,
-};
-"""
-    )
-
-    assert result == {
-        "registered": True,
-        "spriteRemoved": True,
-        "errorTextShown": True,
-        "childCount": 1,
-    }
-
-
-def test_image_avatar_texture_error_listener_is_bound_once_per_texture():
-    result = _run_image_avatar_runtime_case(
-        """
-let listenerCount = 0;
-const texture = {
-    path: 'normal.png',
-    baseTexture: {
-        on(eventName, callback) {
-            if (eventName === 'error') {
-                listenerCount += 1;
-            }
-        },
-    },
-};
-PIXI.Texture.from = () => texture;
-applyImageAvatarSettings({
-    avatarMode: 'image',
-    imageAvatar: {
-        images: {
-            normal: 'normal.png',
-        },
-    },
-});
-changeImageAvatarEmotion('normal');
-changeImageAvatarEmotion('normal');
-result = { listenerCount };
-"""
-    )
-
-    assert result == {"listenerCount": 1}
-
-
-def test_image_avatar_repeated_texture_failure_keeps_error_visible():
-    result = _run_image_avatar_runtime_case(
-        """
-let errorCallback = null;
-let listenerCount = 0;
-const failedTexture = {
-    path: 'missing.png',
-    baseTexture: {
-        on(eventName, callback) {
-            if (eventName === 'error') {
-                listenerCount += 1;
-                errorCallback = callback;
-            }
-        },
-    },
-};
-PIXI.Texture.from = () => failedTexture;
-applyImageAvatarSettings({
-    avatarMode: 'image',
-    imageAvatar: {
-        images: {
-            normal: 'missing.png',
-        },
-    },
-});
-if (errorCallback) {
-    errorCallback(new Error('missing file'));
-}
-const afterFirstFailure = {
-    listenerCount,
-    spriteRemoved: imageAvatarState.sprite === null,
-    errorTextShown: Boolean(imageAvatarState.errorText),
-};
-applyImageAvatarSettings({
-    avatarMode: 'image',
-    imageAvatar: {
-        images: {
-            normal: 'missing.png',
-        },
-    },
-});
-const afterRetry = {
-    listenerCount,
-    spriteRemoved: imageAvatarState.sprite === null,
-    errorTextShown: Boolean(imageAvatarState.errorText),
-};
-result = { afterFirstFailure, afterRetry };
-"""
-    )
-
-    assert result == {
-        "afterFirstFailure": {
-            "listenerCount": 1,
-            "spriteRemoved": True,
-            "errorTextShown": True,
-        },
-        "afterRetry": {
-            "listenerCount": 1,
-            "spriteRemoved": True,
-            "errorTextShown": True,
-        },
-    }
-
-
-def test_image_avatar_failed_texture_path_can_recover_with_new_texture():
-    result = _run_image_avatar_runtime_case(
-        """
-let errorCallback = null;
-let mode = 'fail';
-const textureCalls = [];
-const failedTexture = {
-    path: 'avatar.png',
-    baseTexture: {
-        on(eventName, callback) {
-            if (eventName === 'error') {
-                errorCallback = callback;
-            }
-        },
-    },
-};
-const recoveredTexture = {
-    path: 'avatar.png',
-    baseTexture: {},
-};
-PIXI.Texture.from = (path) => {
-    textureCalls.push(path);
-    return mode === 'fail' ? failedTexture : recoveredTexture;
-};
-const config = {
-    avatarMode: 'image',
-    imageAvatar: {
-        images: {
-            normal: 'avatar.png',
-        },
-    },
-};
-applyImageAvatarSettings(config);
-if (errorCallback) {
-    errorCallback(new Error('missing file'));
-}
-const afterFailure = {
-    spriteRemoved: imageAvatarState.sprite === null,
-    errorTextShown: Boolean(imageAvatarState.errorText),
-};
-mode = 'recover';
-applyImageAvatarSettings(config);
-const afterRecovery = {
-    textureCalls,
-    spriteTexturePath: imageAvatarState.sprite && imageAvatarState.sprite.texture.path,
-    errorTextShown: Boolean(imageAvatarState.errorText),
-};
-result = { afterFailure, afterRecovery };
-"""
-    )
-
-    assert result == {
-        "afterFailure": {
-            "spriteRemoved": True,
-            "errorTextShown": True,
-        },
-        "afterRecovery": {
-            "textureCalls": ["avatar.png", "avatar.png"],
-            "spriteTexturePath": "avatar.png",
-            "errorTextShown": False,
-        },
-    }
-
-
-def test_image_avatar_failed_cached_texture_can_recover_when_it_becomes_valid():
-    result = _run_image_avatar_runtime_case(
-        """
-let errorCallback = null;
-const textureCalls = [];
-const cachedTexture = {
-    path: 'avatar.png',
-    valid: false,
-    baseTexture: {
-        valid: false,
-        on(eventName, callback) {
-            if (eventName === 'error') {
-                errorCallback = callback;
-            }
-        },
-    },
-};
-PIXI.Texture.from = (path) => {
-    textureCalls.push(path);
-    return cachedTexture;
-};
-const config = {
-    avatarMode: 'image',
-    imageAvatar: {
-        images: {
-            normal: 'avatar.png',
-        },
-    },
-};
-applyImageAvatarSettings(config);
-if (errorCallback) {
-    errorCallback(new Error('missing file'));
-}
-const afterFailure = {
-    spriteRemoved: imageAvatarState.sprite === null,
-    errorTextShown: Boolean(imageAvatarState.errorText),
-};
-cachedTexture.valid = true;
-cachedTexture.baseTexture.valid = true;
-applyImageAvatarSettings(config);
-const afterRecovery = {
-    textureCalls,
-    spriteTexturePath: imageAvatarState.sprite && imageAvatarState.sprite.texture.path,
-    errorTextShown: Boolean(imageAvatarState.errorText),
-};
-result = { afterFailure, afterRecovery };
-"""
-    )
-
-    assert result == {
-        "afterFailure": {
-            "spriteRemoved": True,
-            "errorTextShown": True,
-        },
-        "afterRecovery": {
-            "textureCalls": ["avatar.png", "avatar.png"],
-            "spriteTexturePath": "avatar.png",
-            "errorTextShown": False,
-        },
-    }
+result = states;
+""")
+    assert result == [[True, True, True, True, 1]] * 2
 
 
 def test_head_pat_uses_whole_image_avatar_sprite_bounds_in_image_mode():
@@ -2159,131 +1158,8 @@ result = { activeSuppression, releaseSuppression };
     assert result["releaseSuppression"] < 0.01
 
 
-def test_head_pat_does_not_stop_builtin_motion_on_pointer_down():
-    result = _run_head_pat_runtime_case(
-        """
-const calls = [];
-globalThis.builtinAutoMotionState = { enabled: true };
-window.live2dModel = { internalModel: {} };
-stopBuiltinIdleMotion = function () {
-    calls.push('stop');
-    return true;
-};
-startBuiltinIdleMotion = function () {
-    calls.push('start');
-    return true;
-};
-headPatActiveEmotion = 'smile';
-currentEmotionTag = 'normal';
-window.live2dModel = {
-    x: 100,
-    y: 120,
-    scale: { x: 1, y: 1 },
-    width: 200,
-    height: 300,
-    getBounds() {
-        return { x: 20, y: 20, width: 180, height: 280 };
-    },
-};
-onHeadPatPointerDown({
-    pointerType: 'mouse',
-    button: 0,
-    pointerId: 4,
-    clientX: 100,
-    clientY: 70,
-    target: { setPointerCapture() {} },
-    preventDefault() {},
-});
-result = { calls, isHeadPatting };
-"""
-    )
-
-    assert result["calls"] == []
-    assert result["isHeadPatting"] is True
-
-
-def test_live2d_parameter_runtime_does_not_redeclare_chat_state_globals():
-    runtime = _live2d_parameter_runtime_text()
-
-    for name in [
-        "live2dParametersButton",
-        "live2dParametersSearch",
-        "live2dParametersSaveButton",
-        "live2dParametersResetButton",
-        "live2dParametersCloseButton",
-    ]:
-        assert not re.search(rf"^(?:const|let)\s+{name}\s*=", runtime, re.MULTILINE)
-
-
-def test_live2d_parameter_inspector_markup_exists():
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8-sig")
-    css = STYLE_PATH.read_text(encoding="utf-8-sig")
-
-    assert 'id="live2d-parameters-floating-btn" type="button"' in html
-    assert 'aria-label="Live2D 파라미터"' in html
-    assert 'id="live2d-parameters-panel"' in html
-    assert 'id="live2d-parameters-search" type="search" placeholder="파라미터 검색" aria-label="파라미터 검색"' in html
-    assert 'id="live2d-parameters-tabs" role="tablist"' in html
-    assert 'id="live2d-parameters-tab-recommended"' not in html
-    assert 'role="tab" aria-selected="true" aria-controls="live2d-parameters-list"' in html
-    assert 'id="live2d-parameters-tab-all"' in html
-    assert 'id="live2d-parameters-tab-favorites"' in html
-    assert '>즐겨찾기</button>' in html
-    assert 'id="live2d-parameters-list" role="tabpanel" aria-labelledby="live2d-parameters-tab-all"' in html
-    assert 'id="live2d-parameters-save-btn"' in html
-    assert '장식 조절용입니다.' in html
-    assert "#live2d-parameters-search:focus-visible" in css
-
-
-def test_live2d_parameter_runtime_applies_overrides_in_late_internal_model_hook():
-    script = _script_text()
-
-    assert "const LIVE2D_PARAMETER_RECOMMENDED_EXCLUDE_KEYWORDS = [" in script
-    assert "'ParamEye'," in script
-    assert "'ParamMouth'," in script
-    assert "function applyLive2DParameterOverrides(coreModel = getLive2DParameterCoreModel())" in script
-    assert "removedValues: new Set()" in script
-    assert "live2dParameterState.removedValues.forEach" in script
-    assert "applyHookModel: null" in script
-    assert "hookedInternalModels: new WeakSet()" in script
-    assert "internalModel.on('beforeModelUpdate', () => {" in script
-    assert "currentModel && currentModel.internalModel === internalModel" in script
-    assert "applyLive2DParameterOverrides(coreModel);" in script
-    assert "window.onLive2DParameterModelChanged = function" in script
-
-
-def test_live2d_parameter_runtime_renders_inspector_controls():
-    script = _script_text()
-
-    assert "function collectLive2DParameterMetadata()" in script
-    assert "function readLive2DParameterIndexedValue(" in script
-    assert "getParameterDefaultValue" in script
-    assert "getParameterMinimumValue" in script
-    assert "getParameterMaximumValue" in script
-    assert "coreModel._model && coreModel._model.parameters" in script
-    assert "function renderLive2DParameterInspector()" in script
-    assert "function setLive2DParameterMetadataStatus(" in script
-    assert "function setLive2DParameterPanelOpen(open)" in script
-    assert "function saveLive2DParameterOverrides()" in script
-    assert "function buildLive2DParameterSavePayload()" in script
-    assert "function resetLive2DParameterOverride(paramId)" in script
-    assert "live2dParameterState.removedValues.add(paramId);" in script
-    assert "live2dParametersSaveButton.disabled = !ready || !live2dParameterEdit.baseline" in script
-    assert "live2dParametersSearch.addEventListener('input'" in script
-    assert "live2dParametersSaveButton.addEventListener('click'" in script
-    assert "window.pyBridge.commit_live2d_parameter_overrides" in script
-
-
-def test_live2d_model_notifies_parameter_runtime_after_model_load():
-    script = _script_text()
-
-    assert "window.onLive2DParameterModelChanged(window.eneModelConfig);" in script
-    assert "parameterOverrides" in script
-    assert "modelKey" in script
-
-
 def test_live2d_parameter_runtime_merges_dirty_removes_and_skips_invalid_values():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 const validIds = [
@@ -2332,7 +1208,7 @@ result = { calls };
 
 
 def test_live2d_parameter_runtime_never_applies_expression_sensitive_overrides():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 const validIds = ['ParamRibbon', 'ParamEyeLOpen', 'ParamMouthOpenY', 'ParamAngleX'];
@@ -2364,7 +1240,7 @@ result = { calls };
 
 
 def test_live2d_parameter_runtime_hooks_each_model_once_and_ignores_stale_hooks():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 function makeModel() {
     const coreModel = {
@@ -2431,7 +1307,7 @@ result = {
 
 
 def test_live2d_parameter_metadata_reads_getters_and_parameter_fallbacks():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const getterCoreModel = {
     getParameterIds: () => ['ParamDecorA', 'ParamEyeLOpen'],
@@ -2515,7 +1391,7 @@ result = {
 
 
 def test_live2d_parameter_metadata_uses_display_info_from_model_config():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const coreModel = {
     getParameterIds: () => ['ParamRibbon', 'ParamEyeLOpen'],
@@ -2575,7 +1451,7 @@ result = collectLive2DParameterMetadata();
 
 
 def test_live2d_parameter_save_payload_keeps_only_saved_dirty_and_favorites_values():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 live2dParameterState.metadata = [
     { id: 'ParamVisibleOnly', current: 0.5, default: 0, min: -1, max: 1, recommended: true },
@@ -2602,7 +1478,7 @@ result = buildLive2DParameterSavePayload();
 
 
 def test_live2d_parameter_save_payload_drops_expression_sensitive_parameters():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 live2dParameterState.values = {
     ParamRibbon: 0.75,
@@ -2629,7 +1505,7 @@ result = buildLive2DParameterSavePayload();
 
 
 def test_live2d_parameter_same_model_update_preserves_unsaved_edits():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 window.live2dModel = {
@@ -2712,7 +1588,7 @@ result = {
 
 
 def test_live2d_parameter_same_model_update_preserves_unsaved_favorite_add():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 window.onLive2DParameterModelChanged({
     modelKey: 'model-a',
@@ -2742,7 +1618,7 @@ result = {
 
 
 def test_live2d_parameter_same_model_update_preserves_unsaved_favorite_removal():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 window.onLive2DParameterModelChanged({
     modelKey: 'model-a',
@@ -2772,7 +1648,7 @@ result = {
 
 
 def test_live2d_parameter_changed_model_resets_favorites_from_config():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 window.onLive2DParameterModelChanged({
     modelKey: 'model-a',
@@ -2803,7 +1679,7 @@ result = {
 
 
 def test_live2d_parameter_changed_model_migrates_legacy_pinned_config_to_favorites():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 window.onLive2DParameterModelChanged({
     modelKey: 'model-a',
@@ -2829,7 +1705,7 @@ result = {
 
 
 def test_live2d_parameter_input_updates_row_without_replacing_list():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 function makeElement(tagName) {
     return {
@@ -2919,7 +1795,7 @@ result = {
 
 
 def test_live2d_parameter_save_refuses_empty_model_key_without_clearing_dirty_state():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 const toasts = [];
@@ -2955,7 +1831,7 @@ result = {
 
 
 def test_live2d_parameter_save_refuses_non_ready_status_and_missing_bridge():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const toasts = [];
 window.showToast = (message, type) => toasts.push([message, type]);
@@ -2986,7 +1862,7 @@ result = {
 
 
 def test_live2d_parameter_reset_removes_saved_param_and_restores_default():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 window.live2dModel = {
@@ -3030,176 +1906,8 @@ result = {
     }
 
 
-def test_live2d_parameter_tab_changes_update_selected_and_tabpanel_label():
-    result = _run_live2d_parameter_runtime_case(
-        """
-function makeElement(id) {
-    return {
-        id,
-        attributes: {},
-        classList: {
-            values: [],
-            toggle(name, active) {
-                this.values = this.values.filter((value) => value !== name);
-                if (active) {
-                    this.values.push(name);
-                }
-            },
-            contains(name) {
-                return this.values.indexOf(name) >= 0;
-            },
-            add(name) {
-                if (!this.contains(name)) this.values.push(name);
-            },
-            remove(name) {
-                this.values = this.values.filter((value) => value !== name);
-            },
-        },
-        setAttribute(name, value) {
-            this.attributes[name] = String(value);
-        },
-        getAttribute(name) {
-            return this.attributes[name];
-        },
-        addEventListener() {},
-        appendChild() {},
-        replaceChildren() {},
-        dataset: {},
-        disabled: false,
-        value: '',
-        textContent: '',
-    };
-}
-
-const elements = {
-    'live2d-parameters-tab-all': makeElement('live2d-parameters-tab-all'),
-    'live2d-parameters-tab-favorites': makeElement('live2d-parameters-tab-favorites'),
-    'live2d-parameters-list': makeElement('live2d-parameters-list'),
-};
-document = {
-    getElementById: (id) => elements[id] || null,
-};
-
-setLive2DParameterActiveTab('favorites');
-
-result = {
-    allSelected: elements['live2d-parameters-tab-all'].getAttribute('aria-selected'),
-    favoritesSelected: elements['live2d-parameters-tab-favorites'].getAttribute('aria-selected'),
-    favoritesActive: elements['live2d-parameters-tab-favorites'].classList.contains('is-active'),
-    label: elements['live2d-parameters-list'].getAttribute('aria-labelledby'),
-};
-"""
-    )
-
-    assert result == {
-        "allSelected": "false",
-        "favoritesSelected": "true",
-        "favoritesActive": True,
-        "label": "live2d-parameters-tab-favorites",
-    }
-
-
-def test_live2d_parameter_panel_header_drags_panel_within_viewport():
-    result = _run_live2d_parameter_runtime_case(
-        """
-function makeElement(id) {
-    return {
-        id,
-        listeners: {},
-        style: {},
-        classList: {
-            values: [],
-            add(name) {
-                if (this.values.indexOf(name) < 0) this.values.push(name);
-            },
-            remove(name) {
-                this.values = this.values.filter((value) => value !== name);
-            },
-            contains(name) {
-                return this.values.indexOf(name) >= 0;
-            },
-            toggle() {},
-        },
-        addEventListener(name, callback) {
-            this.listeners[name] = callback;
-        },
-        setPointerCapture(pointerId) {
-            this.capturedPointerId = pointerId;
-        },
-        releasePointerCapture(pointerId) {
-            this.releasedPointerId = pointerId;
-        },
-        getBoundingClientRect() {
-            return this.rect || { left: 280, top: 112, width: 340, height: 420 };
-        },
-        setAttribute() {},
-    };
-}
-
-const panel = makeElement('live2d-parameters-panel');
-const header = makeElement('live2d-parameters-panel-header');
-panel.rect = { left: 280, top: 112, width: 340, height: 420 };
-window.innerWidth = 640;
-window.innerHeight = 480;
-window.listeners = {};
-window.addEventListener = (name, callback) => {
-    window.listeners[name] = callback;
-};
-window.removeEventListener = () => {};
-document = {
-    getElementById: (id) => ({
-        'live2d-parameters-panel': panel,
-        'live2d-parameters-panel-header': header,
-    }[id] || null),
-};
-
-bindLive2DParameterEvents();
-header.listeners.pointerdown({
-    button: 0,
-    pointerId: 7,
-    clientX: 300,
-    clientY: 132,
-    preventDefault() {},
-});
-window.listeners.pointermove({
-    pointerId: 7,
-    clientX: 20,
-    clientY: 16,
-    preventDefault() {},
-});
-window.listeners.pointerup({ pointerId: 7 });
-
-result = {
-    left: panel.style.left,
-    top: panel.style.top,
-    right: panel.style.right,
-    dragging: header.classList.contains('is-dragging'),
-    capturedPointerId: header.capturedPointerId,
-    releasedPointerId: header.releasedPointerId,
-};
-"""
-    )
-
-    assert result == {
-        "left": "8px",
-        "top": "8px",
-        "right": "auto",
-        "dragging": False,
-        "capturedPointerId": 7,
-        "releasedPointerId": 7,
-    }
-
-
-def test_live2d_parameter_panel_drag_css_uses_move_cursor():
-    css = STYLE_PATH.read_text(encoding="utf-8-sig")
-
-    assert "#live2d-parameters-panel-header" in css
-    assert "cursor: move;" in css
-    assert "#live2d-parameters-panel-header.is-dragging" in css
-
-
 def test_live2d_parameter_button_prefers_native_inspector_when_bridge_available():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 const button = {
@@ -3240,7 +1948,7 @@ result = {
 
 
 def test_live2d_parameter_native_inspector_commands_update_runtime_state():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 const calls = [];
 window.live2dModel = {
@@ -3298,7 +2006,7 @@ result = {
 
 
 def test_live2d_parameter_native_value_update_does_not_rerender_dom_panel():
-    result = _run_live2d_parameter_runtime_case(
+    result = run_live2d_parameter_case(
         """
 let renderCalls = 0;
 renderLive2DParameterInspector = () => {
@@ -3338,778 +2046,139 @@ result = {
     }
 
 
-def test_chat_container_uses_roomier_bounded_height():
-    block = _rule_block("#chat-container")
-    assert "overflow: hidden;" in block
-    assert "max-height: min(360px, 42vh);" in block
+def _run_mouth_expression_case(case):
+    run_character(r"""
+const character = context.createCharacter({...host, kind: 'pc'}, canvas);
+const expression = {ParamMouthOpenY: 0.8, ParamJawOpen: 0.6, ParamMouthForm: 0.6,
+    ParamMouthFunnel: 0.4, ParamMouthPuckerWiden: -0.5, ParamTongue: 0.1, ParamAccent: 0.7};
+const parameters = Object.entries(expression).map(([Id, Value]) => ({Id, Value, Blend: 'Overwrite'}));
+context.fetch = async () => ({ok: true, json: async () => ({Parameters: parameters})});
+await context.applyENEModelSettings({modelPath: host.assetUrl('model', snapshot.entry_asset_id),
+    availableEmotions: ['normal', 'bright']});
+await context.changeExpression('bright', {durationMs: 0});
+const render = () => listeners.get('model:beforeModelUpdate')();
+render();
+""" + case + "\ncharacter.dispose();")
 
 
-def test_web_css_avoids_backdrop_filter_in_transparent_overlay():
-    css = STYLE_PATH.read_text(encoding="utf-8-sig")
-
-    assert "backdrop-filter" not in css
-
-
-def test_chat_messages_can_shrink_inside_flex_panel():
-    block = _rule_block("#chat-messages")
-    assert "min-height: 0;" in block
-
-
-def test_image_preview_stays_reserved_and_keeps_controls_inside():
-    preview_block = _rule_block("#image-preview-container")
-    remove_button_block = _rule_block(".attachment-preview-item .remove-btn")
-
-    assert "flex-shrink: 0;" in preview_block
-    assert "overflow-y: hidden;" in preview_block
-    assert "top: 4px;" in remove_button_block
-    assert "right: 4px;" in remove_button_block
-
-
-def test_message_time_meta_rail_aligns_with_bubbles():
-    message_block = _rule_block(".message")
-    meta_block = _rule_block(".message-meta-rail")
-    time_block = _rule_block(".message-time")
-
-    assert "align-items: flex-end;" in message_block
-    assert "display: inline-flex;" in meta_block
-    assert "align-items: flex-end;" in meta_block
-    assert "font-size: 11px;" in time_block
-    assert "white-space: nowrap;" in time_block
-
-
-def test_edit_button_uses_svg_icon_styles():
-    block = _rule_block(".message-edit-btn")
-    assert "width: 16px;" in block
-    assert "height: 16px;" in block
-    assert "border-radius: 999px;" in block
-
-
-def test_reroll_button_uses_svg_icon_styles():
-    block = _rule_block(".message-reroll-btn")
-    assert "width: 16px;" in block
-    assert "height: 16px;" in block
-    assert "border-radius: 999px;" in block
-
-
-def test_loading_indicator_uses_plain_message_row_visuals():
-    indicator_block = _rule_block("#loading-indicator")
-    typing_text_block = _rule_block(".typing-text")
-
-    assert "display: inline-flex;" in indicator_block
-    assert "justify-content: flex-start;" in indicator_block
-    assert "gap: 8px;" in indicator_block
-    assert "padding-left: 12px;" in indicator_block
-    assert "margin-right: auto;" in indicator_block
-    assert "align-self: flex-start;" in indicator_block
-    assert "width: fit-content;" in indicator_block
-    assert "color: var(--ene-chat-panel-text);" in indicator_block
-    assert "color: var(--ene-chat-panel-text);" in typing_text_block
-    assert "font-size: 14px;" in typing_text_block
-    assert "line-height: 1.4;" in typing_text_block
-    assert "transform: translateY(4px);" in typing_text_block
-
-
-def test_chat_script_uses_bridge_pending_signal_for_loading_state():
-    script = _script_text()
-
-    assert "function setRequestPending(active)" in script
-    assert "function setRequestPendingStage(stage)" in script
-    assert "function getRequestPendingLoadingText()" in script
-    assert "window.pyBridge.request_pending_changed.connect" in script
-    assert "window.pyBridge.request_pending_stage_changed.connect" in script
-    assert "setRequestPending(Boolean(active));" in script
-    assert "setRequestPendingStage(stage);" in script
-    assert "requestPendingStage = 'thinking';" in script
-    assert "currentUiStrings.loadingSearching" in script
-
-
-def test_chat_script_blocks_send_while_request_is_pending():
-    script = _script_text()
-
-    assert "setGenerationInteractionLock(true, requestPendingStage);" in script
-    assert "const controls = [" in script
-    assert "sendButton," in script
-    assert "if (isRequestPending) return;" in script
-
-
-def test_reroll_and_inline_edit_restore_pending_when_bridge_call_fails():
-    script = _script_text()
-
-    reroll_block = re.search(
-        r"setRequestPending\(true\);\s*dispatchBridgeCall\(\(\) => \{\s*window\.pyBridge\.reroll_last_response\(\);",
-        script,
-    )
-    edit_block = re.search(
-        r"setRequestPending\(true\);\s*dispatchBridgeCall\(\(\) => \{\s*window\.pyBridge\.edit_last_user_message\(trimmed\);",
-        script,
-    )
-
-    assert reroll_block
-    assert edit_block
-    assert "setRequestPending(false);" in script
-    assert "shouldReplaceNextAssistant = false;" in script
-
-
-def test_manual_summary_bridge_call_does_not_toggle_chat_pending():
-    script = _script_text()
-
-    assert "window.pyBridge.summarize_now();" in script
-    assert "Python bridge manual summary failed" not in script
-
-
-def test_summary_review_modal_markup_exists():
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8-sig")
-
-    assert 'id="summary-review-overlay"' in html
-    assert 'id="summary-review-textarea"' in html
-    assert 'id="summary-review-user-facts"' in html
-    assert 'id="summary-review-ene-facts"' in html
-    assert 'id="summary-review-add-user-fact"' in html
-    assert 'id="summary-review-add-ene-fact"' in html
-    assert 'id="summary-review-regenerate"' in html
-    assert 'id="summary-review-save"' in html
-
-
-def test_chat_script_routes_summary_review_through_bridge_slots():
-    script = _script_text()
-
-    assert "function showSummaryReview(" in script
-    assert "function collectSummaryReviewPayload()" in script
-    assert "function setSummaryReviewBusy(active)" in script
-    assert "function appendSummaryReviewFact(" in script
-    assert "window.pyBridge.summary_review_ready.connect" in script
-    assert "window.pyBridge.summary_review_saved.connect" in script
-    assert "window.pyBridge.approve_summary_review(JSON.stringify(payload));" in script
-    assert "window.pyBridge.regenerate_summary_review();" in script
-    assert "window.pyBridge.cancel_summary_review();" in script
-    save_handler = re.search(
-        r"summaryReviewSaveButton\.addEventListener\('click', \(\) => \{.*?\n    \}\);",
-        script,
-        re.DOTALL,
-    )
-    assert save_handler
-    assert "setSummaryReviewBusy(true);" in save_handler.group(0)
-    assert "hideSummaryReview();" not in save_handler.group(0)
-
-
-def test_summary_review_facts_are_editable_and_meta_is_preserved():
-    script = _script_text()
-
-    assert "text.className = 'summary-review-fact-input';" in script
-    assert "Object.assign({}, previousMeta" in script
-    assert "ensureSummaryReviewSelectOption(summaryReviewMemoryType" in script
-    assert "ensureSummaryReviewSelectOption(summaryReviewImportanceReason" in script
-
-
-def test_summary_review_payload_roundtrips_topic_hints():
-    script = _script_text()
-
-    assert "topic_hints: Array.isArray(data.topic_hints) ? data.topic_hints : []" in script
-    assert "renderSummaryReviewTopicHints(summaryReviewTopicHints, currentSummaryReviewPayload.topic_hints);" in script
-    assert "topic_hints: collectSummaryReviewTopicHints(summaryReviewTopicHints)" in script
-
-
-def test_summary_review_topic_hints_are_collected_from_editable_ui():
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8-sig")
-    script = _script_text()
-
-    assert 'id="summary-review-topic-hints"' in html
-    assert "주제 기억 후보" in html
-    assert "function renderSummaryReviewTopicHints(" in script
-    assert "function collectSummaryReviewTopicHints(" in script
-    assert "renderSummaryReviewTopicHints(summaryReviewTopicHints" in script
-    assert "topic_hints: collectSummaryReviewTopicHints(summaryReviewTopicHints)" in script
-    assert "topic_hints: currentSummaryReviewPayload && Array.isArray(currentSummaryReviewPayload.topic_hints)" not in script
-
-
-def test_summary_review_topic_hint_ui_collects_edits_without_losing_confidence():
-    result = _run_message_helpers_runtime_case(
-        """
-currentSummaryReviewPayload = {
-    topic_hints: [
-        {
-            keyword: 'sample topic',
-            subject: 'sample subject',
-            type: 'status_flow',
-            state: 'active',
-            text: 'neutral clue',
-            aliases: ['alpha'],
-            retrieval_terms: ['beta'],
-            confidence: 0
-        },
-        {
-            keyword: 'second topic',
-            subject: 'second subject',
-            type: 'preference',
-            state: 'planned',
-            text: 'second clue',
-            aliases: [],
-            retrieval_terms: [],
-            confidence: 0.77
-        }
-    ]
+def test_failed_legacy_edit_and_reroll_unlock_the_chat_and_keep_previous_replies():
+    result = run_dom_case("""
+window.eneCompanionChat = null;
+const makeElement = document.createElement;
+document.createElement = tag => {
+    const node = makeElement(tag);
+    if (tag === 'textarea') node.setSelectionRange = () => {};
+    return node;
 };
-const container = document.getElementById('summary-review-topic-hints');
-renderSummaryReviewTopicHints(container, currentSummaryReviewPayload.topic_hints);
-const rows = container.querySelectorAll('.summary-review-topic-hint');
-const firstConfidence = rows[0].querySelector('[data-topic-field="confidence"]').value;
-rows[0].querySelector('[data-topic-field="aliases"]').value = 'alpha, gamma';
-rows[0].querySelector('[data-topic-field="retrieval_terms"]').value = 'beta, delta';
-rows[0].querySelector('[data-topic-field="text"]').value = 'edited neutral clue';
-rows[1].querySelector('[data-topic-field="confidence"]').value = '';
-const collected = collectSummaryReviewTopicHints(container);
-result = {
-    firstConfidence,
-    first: collected[0],
-    secondConfidence: collected[1].confidence
+const attempts = [];
+function reject(label) {
+    attempts.push([label, sendButton.disabled]);
+    throw Error('합성 연결 끊김');
+}
+bridge.reroll_last_response = () => reject('reroll');
+bridge.edit_last_user_message = value => reject(value);
+addMessage('초안', 'user');
+addMessage('첫 번째 응답', 'assistant');
+await Promise.resolve();
+const click = selector => chatMessages.querySelector(selector).click();
+click('.message-reroll-btn');
+const recovered = !sendButton.disabled;
+click('.message-edit-btn');
+chatMessages.querySelector('.inline-edit-input').value = '고친 도형';
+click('.inline-edit-save');
+bridge.message_received.emit('새 응답', 'normal', '');
+await Promise.resolve();
+result = {attempts, recovered, ready: !sendButton.disabled,
+    replies:chatMessages.querySelectorAll('.assistant .message-bubble').map(node => node.textContent)};
+""")
+    assert result["attempts"] == [["reroll", True], ["고친 도형", True]]
+    assert result["recovered"] and result["ready"]
+    assert result["replies"][0] == "첫 번째 응답"
+    assert result["replies"][-1] == "새 응답"
+
+
+def test_typing_speed_applies_to_visible_text_and_accelerates_long_replies():
+    result = run_dom_case("""
+const scheduled = [];
+window.setTimeout = (callback, delay) => { scheduled.push({callback, delay}); return scheduled.length; };
+async function display(speed, length) {
+    window.setTypingEffectConfig({enabled:true, speed});
+    const text = '가'.repeat(length);
+    const message = addMessage(text, 'assistant');
+    const visibleText = () => message.querySelector('.message-bubble')?.textContent;
+    await Promise.resolve();
+    let elapsed = 0, partial = false;
+    while (scheduled.length) {
+        const next = scheduled.shift();
+        elapsed += next.delay;
+        next.callback();
+        partial ||= visibleText()?.length > 0 && visibleText().length < length;
+        await Promise.resolve();
+    }
+    if (visibleText() !== text || !partial) throw Error('타이핑 중간 또는 최종 본문 누락');
+    return elapsed;
+}
+result = {fast:await display('fast', 20), slow:await display('slow', 20), long:await display('slow', 200)};
+""")
+    assert 0 < result["fast"] < result["slow"] < result["long"]
+    assert result["long"] < 10 * result["slow"]
+
+
+def test_expression_holds_the_spoken_mouth_shape_then_gradually_restores_it():
+    _run_mouth_expression_case(r"""
+const form = () => values.get('ParamMouthForm');
+const resting = form();
+context.applyMouthPose({source: 'viseme', form: -0.8, tongue: 0.6});
+const speaking = form();
+assert.ok(speaking < resting);
+now += 50;
+values.delete('ParamAccent');
+render();
+assert.equal(form(), speaking);
+assert.equal(values.get('ParamAccent'), expression.ParamAccent);
+
+now += 60;
+render();
+now += 80;
+render();
+assert.ok(speaking < form() && form() < resting);
+assert.ok(expression.ParamTongue < values.get('ParamTongue') && values.get('ParamTongue') < 0.6);
+now += 300;
+render();
+assert.equal(form(), resting);
+assert.equal(values.get('ParamTongue'), expression.ParamTongue);
+""")
+
+
+def test_viseme_blends_expression_and_rms_clears_articulation():
+    _run_mouth_expression_case(r"""
+const pose = {source: 'viseme', open: 0.05, jaw: 0.05, form: -0.6,
+    funnel: -0.5, pucker_widen: 0.3, tongue: 0.7};
+const channels = ['ParamMouthOpenY', 'ParamJawOpen', 'ParamMouthForm',
+    'ParamMouthFunnel', 'ParamMouthPuckerWiden', 'ParamTongue'];
+const read = () => channels.map(id => values.get(id));
+context.applyMouthPose(pose);
+const blended = read();
+await context.changeExpression('normal', {durationMs: 0});
+render();
+context.applyMouthPose(pose);
+const neutral = read();
+for (const index of [0, 1, 2, 3]) {
+    assert.ok(neutral[index] < blended[index] && blended[index] < expression[channels[index]]);
+}
+assert.ok(expression.ParamMouthPuckerWiden < blended[4] && blended[4] < neutral[4]);
+assert.equal(blended[5], pose.tongue);
+assert.equal(neutral[5], pose.tongue);
+
+await context.changeExpression('bright', {durationMs: 0});
+render();
+context.applyMouthPose({...pose, source: 'rms'});
+assert.deepEqual(read(), [pose.open, 0, 0, 0, 0, 0]);
+const core = context.live2dModel.internalModel.coreModel;
+core.setParameterValueById = (id, value) => {
+    if (id === 'ParamJawOpen') throw Error('합성 모델에 없는 채널');
+    values.set(id, value);
 };
-"""
-    )
-
-    assert result["firstConfidence"] == "0"
-    assert result["first"]["text"] == "edited neutral clue"
-    assert result["first"]["aliases"] == ["alpha", "gamma"]
-    assert result["first"]["retrieval_terms"] == ["beta", "delta"]
-    assert result["first"]["confidence"] == 0
-    assert result["secondConfidence"] == 0.77
-
-
-def test_summary_review_topic_hint_delete_removes_candidate_from_payload():
-    result = _run_message_helpers_runtime_case(
-        """
-currentSummaryReviewPayload = {
-    topic_hints: [
-        {
-            keyword: 'sample topic',
-            subject: 'sample subject',
-            type: 'status_flow',
-            state: 'active',
-            text: 'neutral clue',
-            aliases: [],
-            retrieval_terms: [],
-            confidence: 0.5
-        }
-    ]
-};
-const container = document.getElementById('summary-review-topic-hints');
-renderSummaryReviewTopicHints(container, currentSummaryReviewPayload.topic_hints);
-container.querySelector('.summary-review-topic-hint-delete').click();
-result = {
-    remaining: collectSummaryReviewTopicHints(container).length,
-    emptyVisible: container.querySelectorAll('.summary-review-empty').length
-};
-"""
-    )
-
-    assert result == {"remaining": 0, "emptyVisible": 1}
-
-
-def test_summary_review_modal_uses_bounded_scroll_layout():
-    overlay_block = _rule_block("#summary-review-overlay")
-    dialog_block = _rule_block("#summary-review-dialog")
-    textarea_block = _rule_block("#summary-review-textarea")
-    css = STYLE_PATH.read_text(encoding="utf-8-sig")
-
-    assert "position: fixed;" in overlay_block
-    assert "max-height: calc(100vh - 32px);" in dialog_block
-    assert "overflow: auto;" in dialog_block
-    assert "resize: vertical;" in textarea_block
-    assert "#summary-review-dialog::-webkit-scrollbar" in css
-    assert ".summary-review-facts::-webkit-scrollbar" in css
-    assert "#summary-review-textarea::-webkit-scrollbar" in css
-    assert ".summary-review-fact-input::-webkit-scrollbar" in css
-    assert "#summary-review-dialog::-webkit-scrollbar-thumb" in css
-    assert "background: rgba(255, 255, 255, 0.2);" in css
-
-
-def test_inline_edit_save_button_reflects_request_pending_state():
-    script = _script_text()
-
-    assert "activeInlineEditMessageEl.querySelector('.inline-edit-save')" in script
-    assert "applyGenerationInteractionLockToCurrentTargets();" in script
-
-
-def test_token_usage_bubble_is_offset_slightly_lower_from_top_left():
-    stack_block = _rule_block("#overlay-notice-stack")
-    bubble_block = _rule_block("#token-usage-bubble")
-    assert "top: 32px;" in stack_block
-    assert "left: 4px;" in stack_block
-    assert "position: relative;" in bubble_block
-
-
-def test_overlay_notice_stack_markup_exists_for_token_and_promise_bubbles():
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8-sig")
-    assert 'id="overlay-notice-stack"' in html
-    assert 'id="token-usage-bubble"' in html
-    assert 'id="promise-notice-bubble"' in html
-
-
-def test_promise_notice_bubble_uses_same_overlay_stack_style():
-    stack_block = _rule_block("#overlay-notice-stack")
-    notice_block = _rule_block("#promise-notice-bubble")
-    hidden_block = _rule_block("#promise-notice-bubble.hidden")
-
-    assert "display: flex;" in stack_block
-    assert "flex-direction: column;" in stack_block
-    assert "align-items: flex-start;" in stack_block
-    assert "gap: 8px;" in stack_block
-    assert "position: relative;" in notice_block
-    assert "transition: opacity 0.18s ease, transform 0.18s ease;" in notice_block
-    assert "pointer-events: none;" in hidden_block
-
-
-def test_attach_button_centers_within_input_row():
-    block = _rule_block("#attach-button")
-    assert "align-self: center;" in block
-
-
-def test_chat_resize_handle_markup_exists_above_messages():
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8-sig")
-    assert 'id="chat-resize-handle"' in html
-    assert '<div id="chat-resize-handle"' in html
-    assert html.index('id="chat-resize-handle"') < html.index('id="chat-messages"')
-
-
-def test_closed_quick_menu_takes_no_space_over_chat_buttons():
-    assert "display: none;" in _rule_block("#floating-actions-menu[hidden]")
-
-
-def test_scheduled_promises_menu_markup_exists():
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8-sig")
-    assert 'id="promise-reminders-floating-btn"' in html
-    assert 'id="promise-reminders-panel"' in html
-    assert 'id="promise-reminders-close-btn"' in html
-
-
-def test_chat_thought_history_input_button_is_removed():
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8-sig")
-    assert 'id="thought-history-button"' not in html
-    assert 'id="thought-history-panel"' not in html
-    assert 'id="thought-history-close-btn"' not in html
-    assert '생각</button>' not in html
-
-
-def test_chat_script_renders_thought_action_in_message_meta_rail():
-    script = _script_text()
-    assert "function createMessageThoughtButton(messageDiv)" in script
-    assert "btn.className = 'message-thought-btn';" in script
-    assert "btn.innerHTML = createLucideIcon('sparkles');" in script
-    assert "createLucideIcon('brain')" not in script
-
-
-def test_chat_script_exposes_runtime_thought_feature_config_hook():
-    script = _script_text()
-    assert "window.setThoughtFeatureEnabled = function" in script
-    assert "thoughtFeatureEnabled" in script
-    assert "updateMessageThoughtButtons()" in script
-
-
-def test_chat_thought_action_uses_compact_icon_button_styles():
-    button_block = _rule_block(".message-thought-btn")
-    thought_body_block = _rule_block(".message-thought-body")
-
-    assert "width: 16px;" in button_block
-    assert "height: 16px;" in button_block
-    assert "border-radius: 999px;" in button_block
-    assert "cursor: pointer;" in button_block
-    assert "word-break: break-word;" in thought_body_block
-
-
-def test_chat_resize_handle_uses_vertical_drag_styles():
-    block = _rule_block("#chat-resize-handle")
-    assert "cursor: ns-resize;" in block
-    assert "touch-action: none;" in block
-    assert "flex-shrink: 0;" in block
-
-
-def test_chat_script_defines_typing_effect_speed_guards():
-    script = _script_text()
-    assert "const MESSAGE_TYPING_BASE_INTERVAL_MS =" in script
-    assert "const MESSAGE_TYPING_MAX_DURATION_MS =" in script
-
-
-def test_chat_script_reuses_typing_renderer_for_new_and_replaced_messages():
-    script = _script_text()
-    assert "function animateMessageText(" in script
-    assert "function renderMessageBubbleSegments(" in script
-    assert "animateMessageText(textSpan, segment, { immediate })" in script
-    assert "renderMessageBubbleSegments(lastAssistantMessageEl, text" in script
-
-
-def test_chat_script_creates_split_bubbles_only_when_each_segment_starts_typing():
-    script = _script_text()
-    assert "animationQueue = animationQueue.then(() => {" in script
-    assert "const { bubble, textSpan } = createTextMessageBubble();" in script
-    assert "stack.appendChild(bubble);" in script
-
-
-def test_chat_script_exposes_runtime_typing_config_hook():
-    script = _script_text()
-    assert "window.setTypingEffectConfig = function" in script
-    assert "typingEffectEnabled" in script
-    assert "typingEffectSpeed" in script
-
-
-def test_chat_script_exposes_runtime_message_split_config_hook():
-    script = _script_text()
-    assert "window.setMessageSplitConfig = function" in script
-    assert "messageSplitEnabled" in script
-    assert "splitMessageIntoVisualChunks(" in script
-
-
-def test_chat_script_exposes_builtin_idle_runtime_hook():
-    script = _script_text()
-    assert "window.setBuiltinIdleMotionEnabled = function" in script
-    assert "builtinAutoMotionState.enabled" in script
-
-
-def test_chat_script_exposes_auto_eye_blink_runtime_hook():
-    script = _script_text()
-    assert "window.setAutoEyeBlinkEnabled = function" in script
-    assert "autoEyeBlinkState.enabled" in script
-
-
-def test_chat_script_starts_builtin_idle_only_when_enabled():
-    script = _script_text()
-    assert "if (builtinAutoMotionState.enabled)" in script
-    assert "model.motion('Idle');" in script
-
-
-def test_chat_script_defines_builtin_idle_start_stop_helpers():
-    script = _script_text()
-    assert "function startBuiltinIdleMotion(" in script
-    assert "function stopBuiltinIdleMotion(" in script
-
-
-def test_chat_script_blocks_motion_manager_idle_group_when_builtin_idle_is_disabled():
-    script = _script_text()
-    assert "const BUILTIN_IDLE_GROUP_DISABLED =" in script
-    assert "motionManager.groups.idle = BUILTIN_IDLE_GROUP_DISABLED;" in script
-    assert "motionManager.groups.idle = builtinAutoMotionState.idleGroupName;" in script
-
-
-def test_chat_script_disables_and_restores_builtin_breath_when_builtin_idle_toggles():
-    script = _script_text()
-    assert "builtinAutoMotionState.breath = null;" in script
-    assert "function syncBuiltinNaturalBreath(" in script
-    assert "syncBuiltinAutoMotionComponent(internalModel, 'breath', enabled)" in script
-
-
-def test_chat_script_runs_idle_motion_without_dynamic_mode_toggle():
-    script = _script_text()
-    assert "window.setIdleMotionDynamic = function" not in script
-    assert "idleMotionDynamicMode" not in script
-    assert "const breathWave = Math.sin(idleMotionPhase * 1.1 + 0.35);" in script
-    assert "breath: Math.max(-1, Math.min(1, breathWave * idleMotionBreath))" in script
-    assert "const IDLE_MOTION_BASE_BREATH = 1.0;" in script
-
-
-def test_chat_script_disables_and_restores_builtin_physics_when_builtin_idle_toggles():
-    script = _script_text()
-    assert "builtinAutoMotionState.physics = null;" in script
-    assert "function syncBuiltinAutoMotionComponent(" in script
-    assert "function syncBuiltinAutoMotionComponents(" in script
-    assert "internalModel[propertyName] = null;" in script
-    assert "internalModel[propertyName] = builtinAutoMotionState[propertyName];" in script
-    assert "syncBuiltinAutoMotionComponent(internalModel, 'physics', enabled)" in script
-
-
-def test_chat_script_captures_and_toggles_builtin_eye_blink_separately():
-    script = _script_text()
-    assert "builtinInstance: null," in script
-    assert "function captureBuiltinEyeBlinkInstance(" in script
-    assert "function syncAutoEyeBlinkMode(" in script
-    assert "internalModel.eyeBlink = autoEyeBlinkState.builtinInstance;" in script
-    assert "internalModel.eyeBlink = null;" in script
-
-
-def test_chat_script_defines_fallback_auto_eye_blink_runtime():
-    script = _script_text()
-    assert "function createAutoEyeBlinkRuntimeState()" in script
-    assert "function scheduleNextAutoEyeBlink(" in script
-    assert "function updateAutoEyeBlinkRuntime(" in script
-    assert "function applyAutoEyeBlinkToCoreModel(" in script
-    assert "setParameterValueById('ParamEyeLOpen', openValue)" in script
-    assert "setParameterValueById('ParamEyeROpen', openValue)" in script
-
-
-def test_chat_script_applies_idle_breath_param_when_model_supports_it():
-    script = _script_text()
-    assert "breath: resolveParam('breath', 'ParamBreath')" in script
-    assert "function applyIdleBreathParam(coreModel, idleOffsets = null)" in script
-    assert "coreModel.setParameterValueById(support.breath, idleBreath + gestureBreath);" in script
-    assert "applyIdleBreathParam(coreModel, patOffsetsApplied);" in script
-    assert "applyIdleBreathParam(coreModel, trackingOffsets);" in script
-
-
-def test_chat_script_blocks_fallback_eye_blink_when_eye_closing_state_is_active():
-    script = _script_text()
-    assert "function isEyeCloseExpressionActive(sample)" in script
-    assert "function shouldSuspendAutoEyeBlink(sample, hasHeadPatEffect)" in script
-    assert "sample.fromWeight > 0.001 && resolveExpressionEmotion(sample.fromExpression.emotion) === 'eyeclose';" in script
-    assert "return sample.toWeight > 0.001 && resolveExpressionEmotion(sample.toExpression.emotion) === 'eyeclose';" in script
-
-
-def test_chat_script_allows_expression_transition_duration_override():
-    script = _script_text()
-    assert "async function changeExpression(emotion, options = {})" in script
-    assert "const durationMs = Number.isFinite(options.durationMs)" in script
-
-
-def test_chat_script_uses_head_pat_fade_durations_for_expression_transitions():
-    script = _script_text()
-    assert "changeExpression(activeEmotion, { durationMs: headPatFadeInMs })" in script
-    assert "changeExpression(endEmotion, { durationMs: headPatFadeOutMs })" in script
-
-
-def test_chat_script_applies_expression_layers_inside_model_update_cycle():
-    script = _script_text()
-    assert "function applyExpressionLayer(coreModel, expression, weight)" in script
-    assert "coreModel.addParameterValueById(param.id, param.value, weight);" in script
-    assert "coreModel.multiplyParameterValueById(param.id, param.value, weight);" in script
-    assert "coreModel.setParameterValueById(param.id, param.value, weight);" in script
-    assert "function attachExpressionUpdateHook(model)" in script
-    assert "internalModel.on('beforeModelUpdate', expressionRuntimeState.updateHook);" in script
-
-
-def test_chat_script_loads_expression_definitions_with_blend_modes():
-    script = _script_text()
-    assert "const expressionRuntimeState = {" in script
-    assert "definitionCache: new Map()," in script
-    assert "function normalizeExpressionBlend(blend)" in script
-    assert "blend: normalizeExpressionBlend(param.Blend)" in script
-    assert "async function loadExpressionDefinition(emotion)" in script
-    assert "const cached = expressionRuntimeState.definitionCache.get(expressionPath);" in script
-
-
-def test_chat_script_overlaps_expression_fade_in_and_fade_out_weights():
-    script = _script_text()
-    assert "const fadeOutWeight = fromExpression ? (1 - Math.pow(progress, 3)) : 0;" in script
-    assert "const fadeInWeight = 1 - Math.pow(1 - progress, 3);" in script
-    assert "fromWeight: fadeOutWeight," in script
-    assert "toWeight: fadeInWeight," in script
-
-
-def test_chat_script_keeps_head_pat_eye_override_during_release_fade():
-    script = _script_text()
-    assert "function shouldUseHeadPatEyeCloseOverride()" in script
-    assert "return resolveExpressionEmotion(headPatActiveEmotion) !== 'eyeclose';" in script
-    assert "function shouldApplyHeadPatEyeOverrideNow(hasHeadPatEffect)" in script
-    assert "return hasHeadPatEffect && shouldUseHeadPatEyeCloseOverride();" in script
-    assert "const hasHeadPatBlend = headPatEnabled && patBlend > 0.001;" in script
-    assert "const shouldApplyHeadPatEyeOverride = shouldApplyHeadPatEyeOverrideNow(hasHeadPatBlend);" in script
-
-
-def test_chat_script_extracts_expression_transition_duration_and_state_helpers():
-    script = _script_text()
-    assert "function createEmptyExpressionTransition()" in script
-    assert "function resolveExpressionTransitionDuration(resolvedEmotion, requestedDurationMs)" in script
-    assert "function setExpressionTransition(nextExpression, durationMs)" in script
-    assert "expressionRuntimeState.transition = {" in script
-
-
-def test_chat_script_applies_head_pat_eye_override_with_fading_blend():
-    script = _script_text()
-    assert "if (shouldApplyHeadPatEyeOverride) {" in script
-    assert "applyHeadPatEyeCloseOverride(coreModel, patBlend);" in script
-
-
-def test_message_bubble_stack_supports_visual_multi_bubble_layout():
-    stack_block = _rule_block(".message-bubble-stack")
-    user_stack_block = _rule_block(".message.user .message-bubble-stack")
-    assistant_stack_block = _rule_block(".message.assistant .message-bubble-stack")
-
-    assert "display: flex;" in stack_block
-    assert "flex-direction: column;" in stack_block
-    assert "max-width: 70%;" in stack_block
-    assert "align-items: flex-end;" in user_stack_block
-    assert "align-items: flex-start;" in assistant_stack_block
-
-
-def test_chat_script_keeps_visual_split_messages_as_single_logical_message():
-    script = _script_text()
-    assert "function splitMessageIntoVisualChunks(" in script
-    assert "messageDiv.dataset.logicalMessageText" in script
-    assert "function renderMessageBubbleSegments(" in script
-    assert "splitMessageIntoVisualChunks(text)" in script
-
-
-def test_chat_script_routes_recent_user_edit_through_logical_message_container():
-    script = _script_text()
-    assert "openInlineEdit(lastUserMessageEl);" in script
-    assert "function getMessageLogicalText(" in script
-
-
-def test_chat_script_exposes_chat_panel_height_restore_and_drag_persistence():
-    script = _script_text()
-    assert "const chatResizeHandle = document.getElementById('chat-resize-handle');" in script
-    assert "function applyChatPanelHeight(height, { persist = false } = {})" in script
-    assert "window.setChatPanelHeight = function setChatPanelHeight(height)" in script
-    assert "window.pyBridge.save_chat_panel_height(String(nextHeight));" in script
-    assert "chatResizeHandle.addEventListener('pointerdown'" in script
-
-
-def test_chat_script_exposes_promise_panel_runtime_hooks():
-    script = _script_text()
-    assert "function getVisiblePromiseReminderItems()" in script
-    assert "function formatPromiseReminderClock(" in script
-    assert "function setPromiseRemindersPanelOpen(open)" in script
-    assert "window.setPromiseReminderItems = function" in script
-    assert "window.showPromiseReminderNotice = function" in script
-    assert "window.setInterval(() => {" in script
-
-
-def test_chat_script_binds_close_button_for_promise_panel():
-    script = _script_text()
-    assert "const promiseRemindersCloseButton = document.getElementById('promise-reminders-close-btn');" in script
-    assert "promiseRemindersCloseButton.addEventListener('click'" in script
-    assert "setPromiseRemindersPanelOpen(false);" in script
-
-
-def test_chat_script_routes_promise_notice_through_overlay_stack():
-    script = _script_text()
-    assert "const overlayNoticeStack = document.getElementById('overlay-notice-stack');" in script
-    assert "const promiseNoticeBubble = document.getElementById('promise-notice-bubble');" in script
-    assert "let promiseNoticeBubbleTimer = null;" in script
-    assert "function showPromiseNoticeBubble(message)" in script
-    assert "function hidePromiseNoticeBubble()" in script
-    assert "window.showPromiseReminderNotice = function showPromiseReminderNotice(message)" in script
-    assert "showPromiseNoticeBubble(text);" in script
-
-
-def test_script_exposes_apply_mouth_pose_hook():
-    script = _script_text()
-    assert "function applyMouthPose(" in script
-    assert "window.pyBridge.mouth_pose_update" in script
-
-
-def test_script_guards_missing_model_parameters_for_mouth_pose():
-    script = _script_text()
-    assert "function setModelParameterValue(" in script
-    assert "ParamMouthOpenY" in script
-    assert "ParamJawOpen" in script
-    assert "ParamMouthForm" in script
-    assert "ParamMouthFunnel" in script
-    assert "ParamMouthPuckerWiden" in script
-
-
-def test_chat_script_caches_expression_mouth_bias_while_speaking():
-    script = _script_text()
-    assert "const MOUTH_POSE_SOURCE_RMS = 'rms';" in script
-    assert "function createEmptyMouthShapeState()" in script
-    assert "function createEmptyMouthReleaseFadeState()" in script
-    assert "const MOUTH_EXPRESSION_HOLD_MS =" in script
-    assert "const mouthExpressionState = {" in script
-    assert "function isMouthExpressionParam(paramId)" in script
-    assert "function cacheExpressionMouthValue(paramId, value, weight, blend = 'add')" in script
-    assert "function resetExpressionMouthCache()" in script
-    assert "function resetMouthShapeState(shapeState)" in script
-    assert "function shouldHoldExpressionMouthParams(nowMs = performance.now())" in script
-    assert "return (nowMs - lastSpeechAt) < MOUTH_EXPRESSION_HOLD_MS;" in script
-    assert "if (isMouthExpressionParam(param.id)) {" in script
-    assert "cacheExpressionMouthValue(param.id, param.value, weight, param.blend);" in script
-    assert "if (shouldHoldExpressionMouthParams()) {" in script
-    assert "resetExpressionMouthCache();" in script
-
-
-def test_chat_script_uses_rms_only_legacy_path_when_pose_source_is_rms():
-    script = _script_text()
-    assert "const poseSource = normalizeMouthPoseSource(pose.source);" in script
-    assert "if (poseSource === MOUTH_POSE_SOURCE_RMS)" in script
-    assert "setMouthOpen(open);" in script
-    assert "clearMouthShapeParameters();" in script
-    assert "setModelParameterValue('ParamJawOpen', 0);" in script
-    assert "setModelParameterValue('ParamMouthForm', 0);" in script
-    assert "setModelParameterValue('ParamMouthFunnel', 0);" in script
-    assert "setModelParameterValue('ParamMouthPuckerWiden', 0);" in script
-    assert "setModelParameterValue('ParamTongue', 0);" in script
-    assert "return;" in script
-
-
-def test_chat_script_blends_expression_bias_only_for_viseme_style_pose():
-    script = _script_text()
-    assert "const mouthExpressionState = {" in script
-    assert "const MOUTH_SHAPE_RELEASE_FADE_MS = 180;" in script
-    assert "lastVisemeShape: createEmptyMouthShapeState()," in script
-    assert "releaseFade: createEmptyMouthReleaseFadeState()," in script
-    assert "function buildReleaseFadeShapeValues(fadeFrom, expressionState, fadeProgress)" in script
-    assert "function buildVisemeBlendedMouthPose(pose, expressionState)" in script
-    assert "function applyMouthShapeValues(shapeValues)" in script
-    assert "function isMouthExpressionParam(paramId)" in script
-    assert "function cacheExpressionMouthValue(paramId, value, weight, blend = 'add')" in script
-    assert "function resetExpressionMouthCache()" in script
-    assert "function shouldHoldExpressionMouthParams(nowMs = performance.now())" in script
-    assert "function beginMouthExpressionReleaseFade(nowMs = performance.now())" in script
-    assert "function updateMouthExpressionReleaseFade(coreModel, nowMs = performance.now())" in script
-    assert "resetExpressionMouthCache();" in script
-    assert "if (isMouthExpressionParam(param.id)) {" in script
-    assert "cacheExpressionMouthValue(param.id, param.value, weight, param.blend);" in script
-    assert "if (shouldHoldExpressionMouthParams()) {" in script
-    assert "updateMouthExpressionReleaseFade(coreModel, nowMs);" in script
-    assert "open: normalizeMouthPoseNumber(Math.max(open, expressionState.open * 0.35))," in script
-    assert "jaw: normalizeMouthPoseNumber(Math.max(jaw, expressionState.jaw * 0.25))," in script
-    assert "form: normalizeMouthPoseNumber((expressionState.form * 0.7) + (form * 0.6))," in script
-    assert "funnel: normalizeMouthPoseNumber((expressionState.funnel * 0.75) + (funnel * 0.55))," in script
-    assert "puckerWiden: normalizeMouthPoseNumber((expressionState.puckerWiden * 0.75) + (puckerWiden * 0.55))," in script
-    assert "tongue: Math.abs(tongue) > 0.0001 ? tongue : 0," in script
-    assert "mouthExpressionState.lastVisemeShape = {" in script
-    assert "const fadeProgress = Math.min((nowMs - mouthExpressionState.releaseFade.startedAt) / MOUTH_SHAPE_RELEASE_FADE_MS, 1);" in script
-    assert "const fadeWeight = 1 - fadeProgress;" in script
-    assert "mouthExpressionState.source = MOUTH_POSE_SOURCE_RMS;" in script
-    assert "applyMouthShapeValues(shapeValues);" in script
-
-
-def test_message_attachment_image_bubble_styles_support_hover_delete_and_deleted_placeholder():
-    image_block = _rule_block(".message-attachment-image")
-    media_block = _rule_block(".message-attachment-media")
-    delete_button_block = _rule_block(".message-attachment-delete-btn")
-    delete_hover_block = _rule_block(".message.user .message-attachment-media:hover .message-attachment-delete-btn")
-    caption_block = _rule_block(".message-attachment-caption")
-    deleted_block = _rule_block(".message-attachment-deleted")
-
-    assert "overflow: hidden;" in image_block
-    assert "cursor: zoom-in;" in media_block
-    assert "opacity: 0;" in delete_button_block
-    assert "opacity: 1;" in delete_hover_block
-    assert "font-size: 14px;" in caption_block
-    assert "padding: 10px 14px;" in caption_block
-    assert "background:" in deleted_block
-    assert "border:" in deleted_block
-
-
-def test_attachment_delete_confirm_body_keeps_multiline_copy():
-    confirm_body_block = _rule_block("#attachment-delete-confirm-body")
-    assert "white-space: pre-line;" in confirm_body_block
-
-
-def test_chat_script_routes_attachment_delete_through_confirm_modal():
-    script = _script_text()
-    assert "function requestAttachmentDeletion(" in script
-    assert "function confirmAttachmentDeletion()" in script
-    assert "window.pyBridge.delete_message_attachment(" in script
-    assert "지운 사진은 컨텍스트에 포함되지 않습니다.\\n정말 지우시겠습니까?" in script
-
-
-def test_chat_script_opens_image_lightbox_from_image_area_only():
-    script = _script_text()
-    assert "function openImageLightbox(" in script
-    assert "function closeImageLightbox()" in script
-    assert "mediaButton.addEventListener('click'" in script
-    assert "imgWrapper.appendChild(removeBtn);" not in script
-
-
-def test_qwebchannel_result_slots_use_callbacks_instead_of_sync_return_values():
-    script = _script_text()
-
-    assert "window.pyBridge.get_obs_tree_json(function (value)" in script
-    assert "window.pyBridge.get_mood_snapshot_json(function (value)" in script
-    assert "const result = window.pyBridge.get_obs_tree_json();" not in script
-    assert "const snapshotResult = window.pyBridge.get_mood_snapshot_json();" not in script
-
-
-def test_runtime_bridge_does_not_log_raw_assistant_text():
-    script = (WEB_DIR / "runtime_bridge.js").read_text(encoding="utf-8-sig")
-
-    assert 'Received from Python: "${text}"' not in script
-    assert "console.log(`Received from Python:" in script
-    assert "chars=${String(text || '').length}" in script
+context.applyMouthPose(pose);
+assert.equal(values.get('ParamTongue'), pose.tongue);
+""")

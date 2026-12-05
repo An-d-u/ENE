@@ -37,6 +37,12 @@
 - `obsidian append path="Daily/2026-03-05.md" content="회의 메모 정리"`
 - `obsidian move path="Inbox/tmp.md" to="Archive/tmp.md"`
 
+### Windows에서 서식 있는 본문 쓰기
+
+`content=`에는 표, 인용문, 코드 블록과 여러 줄의 본문을 넣을 수 있다. ENE는 실제 줄바꿈과 두 글자 표기 `\n`을 구분해서 CLI에 전달한다. 공백이 있는 노트 경로는 `"Notes/Sample Shape.md"`처럼 따옴표로 감싼다.
+
+배치 파일이나 PowerShell을 통해 보관소를 선택할 때는 `vault info=path`로 대상을 확인한 뒤 네이티브 CLI에 본문을 전달한다. Windows용 공식 CLI는 `Obsidian.com`이다. 별도 설치한 CLI도 실행 파일을 직접 지정하거나, 배치와 같은 폴더의 동명 네이티브 CLI 또는 네이티브 CLI를 가리키는 PowerShell 별칭을 사용할 수 있다. 일반 텍스트는 기존 래퍼로도 저장된다. 래퍼만 설치되어 서식을 전달할 실행 파일을 찾을 수 없으면 ENE가 필요한 설정을 안내한다. [Obsidian CLI 설치와 보관소 선택](https://obsidian.md/help/cli)
+
 ## 3) 데일리 노트
 
 - `daily`

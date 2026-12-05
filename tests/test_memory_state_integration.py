@@ -1,5 +1,9 @@
 import asyncio
+import json
+from threading import Event
 from types import SimpleNamespace
+
+from PyQt6.QtTest import QSignalSpy
 
 from src.ai.memory import MemoryManager
 from src.ai.knowledge_map import KnowledgeMapManager
@@ -7,54 +11,114 @@ from src.ai.user_profile import UserProfile
 from src.core.bridge import WebBridge
 
 
-def test_auto_summary_waits_for_review_and_keeps_new_messages(tmp_path):
-    messages = [("user", "모형 전시 계획은 취소했어.", "2026-02-01 10:00"), ("assistant", "취소를 확인했어.", "2026-02-01 10:01")]
-    newer = ("user", "다음에는 색을 골라 보자.", "2026-02-01 10:02")
+def test_auto_summary_waits_for_review_and_keeps_new_messages(bridge, tmp_path):
+    question = "가상 전시판 조립을 취소합니다."
+    answer = "조립 취소를 기록했습니다."
+    newer = "다음 판은 청록색으로 표시합니다."
+    content = "가상 전시판 조립을 취소했다."
+    started = Event()
+    resume = Event()
     rebuilt = []
-    bridge = SimpleNamespace(
-        conversation_buffer=list(messages),
-        memory_manager=MemoryManager(tmp_path / "memories.json"),
-        user_profile=UserProfile(tmp_path / "profile.json"), ene_profile=None,
-        knowledge_map_manager=KnowledgeMapManager(tmp_path / "topics.json"),
-        summary_notice=SimpleNamespace(emit=lambda *_args: None),
-        summary_review_ready=SimpleNamespace(emit=lambda *_args: None),
-    )
-    bridge._create_memory_conversation_id = lambda _messages: "conv-auto-review"
-    bridge._normalize_summary_result = lambda result: WebBridge._normalize_summary_result(bridge, result)
-    bridge._build_summary_storage_payload = lambda batch: WebBridge._build_summary_storage_payload(bridge, batch)
-    bridge._emit_summary_review = lambda: WebBridge._emit_summary_review(bridge)
+    batches = []
 
-    async def summarize(batch):
-        bridge.conversation_buffer.append(newer)
-        return ("모형 전시 취소", ["[goal] 모형 전시 계획을 취소했다."], [], {
-            "profile_updates": [{"content": "모형 전시 계획을 취소했다.", "category": "goal", "subject": "모형 전시", "state": "cancelled", "assertion": "current", "evidence": messages[0][1]}],
-        }, [{"keyword": "모형 전시", "subject": "전시 계획", "type": "status_flow", "state": "cancelled", "text": "모형 전시 계획 취소", "confidence": 0.9, "assertion": "current", "evidence": messages[0][1]}])
-
-    bridge.llm_client = SimpleNamespace(summarize_conversation=summarize, clear_context=lambda: None, rebuild_context_from_conversation=lambda values: rebuilt.append(list(values)) or True)
-    asyncio.run(WebBridge._auto_summarize(bridge))
-    assert bridge.user_profile.facts == []
-    assert bridge.knowledge_map_manager.topics == []
-    assert bridge.conversation_buffer == messages + [newer]
-    assert bridge._pending_summary_review["messages"] == messages
-    assert bridge._pending_summary_review["origin"] == "auto"
-    assert rebuilt == []
-
-
-def test_auto_summary_does_not_race_manual_worker(tmp_path):
-    calls = []
     async def summarize(messages):
-        calls.append(messages)
-        return ("가상 요약", [], [], {})
-    bridge = SimpleNamespace(
-        conversation_buffer=[("user", "가상 질문")],
-        memory_manager=MemoryManager(tmp_path / "memories.json"),
-        llm_client=SimpleNamespace(summarize_conversation=summarize),
-        _summary_review_worker=SimpleNamespace(isRunning=lambda: True),
+        batches.append(list(messages))
+        started.set()
+        assert resume.wait(5), "새 메시지 전송 후 요약 후보 생성을 재개해야 한다"
+        update = {"content": content, "category": "goal", "subject": "가상 전시판",
+                  "state": "cancelled", "assertion": "current", "evidence": question}
+        hint = {"keyword": "가상 전시판", "subject": "조립", "type": "status_flow",
+                "state": "cancelled", "text": content, "confidence": 0.9,
+                "assertion": "current", "evidence": question}
+        return "전시판 조립 취소", [f"[goal] {content}"], [], {"profile_updates": [update]}, [hint]
+
+    def rebuild_history(messages):
+        rebuilt.append(list(messages))
+        return True
+
+    client = bridge.llm_client
+    client.summarize_conversation = summarize
+    client.rebuild_context_from_conversation = rebuild_history
+    bridge.set_memory_manager(
+        MemoryManager(tmp_path / "memories.json"), client,
+        user_profile=UserProfile(tmp_path / "profile.json"),
+        knowledge_map_manager=KnowledgeMapManager(tmp_path / "topics.json"),
     )
-    asyncio.run(WebBridge._auto_summarize(bridge))
-    assert bridge.memory_manager.memories == []
-    assert bridge.conversation_buffer
-    assert calls == []
+    bridge.set_summarize_threshold(2)
+    reviews = QSignalSpy(bridge.summary_review_ready)
+    finished = QSignalSpy(bridge.summary_review_finished)
+    bridge.send_to_ai(question)
+    bridge.worker.reply(answer)
+    messages = list(bridge.conversation_buffer)
+    history_after_reply = list(rebuilt)
+    try:
+        assert started.wait(5), "자동 요약 작업자가 원본 대화를 받아야 한다"
+        bridge.send_to_ai(newer)
+    finally:
+        resume.set()
+
+    assert len(reviews) or reviews.wait(5000)
+    payload = json.loads(reviews[0][0])
+    assert batches == [messages]
+    assert [item[1] for item in bridge.conversation_buffer] == [question, answer, newer]
+    assert MemoryManager(tmp_path / "memories.json").memories == []
+    assert UserProfile(tmp_path / "profile.json").facts == []
+    assert KnowledgeMapManager(tmp_path / "topics.json").load().topics == []
+    assert rebuilt == history_after_reply
+
+    bridge.approve_summary_review(json.dumps(payload, ensure_ascii=False))
+
+    assert list(finished) == [["auto", "saved"]]
+    saved, = MemoryManager(tmp_path / "memories.json").memories
+    assert saved.summary == "전시판 조립 취소"
+    assert [(item.role, item.text, item.timestamp) for item in saved.original_messages] == messages
+    fact, = UserProfile(tmp_path / "profile.json").facts
+    assert (fact.content, fact.state, fact.source_memory_id) == (content, "cancelled", saved.id)
+    topic, = KnowledgeMapManager(tmp_path / "topics.json").load().topics
+    clue, = topic.clues
+    assert (topic.keyword, clue.state, clue.source_memory_id) == ("가상 전시판", "cancelled", saved.id)
+    assert [item[1] for item in bridge.conversation_buffer] == [newer]
+    assert rebuilt == history_after_reply + [messages + bridge.conversation_buffer]
+
+
+def test_auto_summary_does_not_race_manual_worker(bridge, tmp_path):
+    started = Event()
+    resume = Event()
+    batches = []
+
+    async def summarize(messages):
+        batches.append(list(messages))
+        if len(batches) == 1:
+            started.set()
+            assert resume.wait(5), "자동 요약 시도 후 수동 요약 작업자를 재개해야 한다"
+        return "가상 판 요약", [], [], {}
+
+    client = bridge.llm_client
+    client.summarize_conversation = summarize
+    bridge.set_memory_manager(MemoryManager(tmp_path / "memories.json"), client)
+    bridge.set_summarize_threshold(4)
+    reviews = QSignalSpy(bridge.summary_review_ready)
+    finished = QSignalSpy(bridge.summary_review_finished)
+    bridge.send_to_ai("가상 판을 펼칩니다.")
+    bridge.worker.reply("네 칸을 표시했습니다.")
+    messages = list(bridge.conversation_buffer)
+    bridge.summarize_now()
+    try:
+        assert started.wait(5), "수동 요약이 시작되어야 한다"
+        bridge.send_to_ai("칸 하나에 원을 놓습니다.")
+        bridge.worker.reply("원을 표시했습니다.")
+        # 자동 요약 임계치와 구형 비동기 호출이 겹쳐도 요청은 하나여야 한다.
+        asyncio.run(bridge._auto_summarize())
+    finally:
+        resume.set()
+
+    assert len(reviews) or reviews.wait(5000)
+    assert len(reviews) == 1
+    assert batches == [messages]
+    bridge.cancel_summary_review()
+    assert list(finished) == [["manual", "cancelled"]]
+    assert len(bridge.conversation_buffer) == 4
+    assert MemoryManager(tmp_path / "memories.json").memories == []
 
 
 def test_auto_summary_cancel_rearms_after_one_full_threshold():

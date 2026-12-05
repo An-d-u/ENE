@@ -8,35 +8,23 @@ from src.core.promise_runtime import (
 )
 
 
-def test_promise_fire_signature_uses_title_and_minute_precision():
-    assert (
-        promise_fire_signature(
-            {
-                "title": "기업 조사",
-                "trigger_at": "2026-04-08T20:00:33+09:00",
-            }
-        )
-        == "기업 조사|2026-04-08T20:00"
-    )
-    assert promise_fire_signature({"title": "", "trigger_at": "2026-04-08T20:00:00+09:00"}) == ""
-
-
 def test_should_suppress_duplicate_promise_fire_checks_queue_and_recent_history():
-    payload = {"title": "기업 조사", "trigger_at": "2026-04-08T20:00:00+09:00"}
+    payload = {"title": "Calibrate", "trigger_at": "2032-06-01T10:00:00+09:00"}
+    repeated = dict(payload, title="CALIBRATE", trigger_at="2032-06-01T10:00:33+09:00")
 
     assert should_suppress_duplicate_promise_fire(
-        payload,
+        repeated,
         active_signature="",
         queued_payloads=[payload],
         recent_signatures={},
-        now_dt=datetime(2026, 4, 8, 20, 0, 0),
+        now_dt=datetime(2032, 6, 1, 10),
     ) is True
     assert should_suppress_duplicate_promise_fire(
-        payload,
+        repeated,
         active_signature="",
         queued_payloads=[],
-        recent_signatures={"기업 조사|2026-04-08T20:00": datetime(2026, 4, 8, 19, 49, 0)},
-        now_dt=datetime(2026, 4, 8, 20, 0, 0),
+        recent_signatures={promise_fire_signature(payload): datetime(2032, 6, 1, 10)},
+        now_dt=datetime(2032, 6, 1, 10, 11),
     ) is False
 
 

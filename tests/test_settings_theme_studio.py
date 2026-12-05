@@ -1,13 +1,17 @@
 import pytest
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QSignalSpy, QTest
+from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QLineEdit, QPushButton
 
 from src.core.system_theme import THEME_VARIANT_PRESETS
-from tests.test_ui_i18n_smoke import _stub_prompt_module
+from tests.settings_ui_helpers import stub_prompt_module, visible_control
 
 
 @pytest.fixture
 def theme_dialog(tmp_path, monkeypatch):
-    monkeypatch.setenv("ENE_USER_DATA_DIR", str(tmp_path))
-    with _stub_prompt_module():
+    for name in ("ENE_USER_DATA_DIR", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    with stub_prompt_module():
         from src.ui.settings_dialog import SettingsDialog
 
         monkeypatch.setattr("src.ui.settings_dialog.tiktoken", None)
@@ -52,8 +56,6 @@ def test_color_editor_cancel_apply_and_preset_reset(theme_dialog):
     dialog.theme_color_dialog.reject()
     assert edit.text() == original
     dialog.theme_edit_button.click()
-    edit.setText("#12")
-    assert not dialog.theme_color_apply_button.isEnabled()
     edit.setText("#123456")
     dialog.theme_color_apply_button.click()
     assert dialog._get_current_values()[key] == "#123456"
@@ -63,6 +65,45 @@ def test_color_editor_cancel_apply_and_preset_reset(theme_dialog):
     assert edit.text() == original
     dialog.theme_color_apply_button.click()
     assert dialog._get_current_values()[key] == original
+
+
+def test_invalid_color_stays_in_editor_until_corrected_and_saved(theme_dialog):
+    dialog = theme_dialog
+    committed = []
+    changes = QSignalSpy(dialog.settings_changed)
+
+    def accept(values, _baseline):
+        committed.append(values["theme_accent_color"])
+        return {"status": "accepted", "values": values}
+
+    dialog.set_save_handler(accept)
+    dialog.show()
+    dialog.focus_section("theme")
+    visible_control(dialog, QPushButton, "세부 색상 조정").click()
+    editor = QApplication.activeModalWidget()
+    assert editor in dialog.findChildren(QDialog)
+    try:
+        field = visible_control(editor, QLabel, "포인트 색상").buddy()
+        assert isinstance(field, QLineEdit)
+        apply = visible_control(editor, QPushButton, "적용")
+        field.selectAll()
+        QTest.keyClicks(field, "#12")
+        assert not apply.isEnabled()
+        assert any(label.isVisible() and "#RRGGBB" in label.text() for label in editor.findChildren(QLabel))
+        QTest.mouseClick(apply, Qt.MouseButton.LeftButton)
+        assert editor.isVisible() and not committed and not changes
+
+        field.selectAll()
+        QTest.keyClicks(field, "#1255AA")
+        assert apply.isEnabled()
+        apply.click()
+        assert not editor.isVisible() and not committed and not changes
+        visible_control(dialog, QPushButton, "변경사항 저장").click()
+        assert committed == ["#1255AA"]
+        assert len(changes) == 1 and changes[0][0]["theme_accent_color"] == "#1255AA"
+        assert not dialog.isVisible()
+    finally:
+        editor.close()
 
 
 def test_saved_custom_palette_survives_mode_switch_and_save(theme_dialog):

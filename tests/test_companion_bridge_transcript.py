@@ -7,71 +7,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import asyncio
 
-from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtWidgets import QApplication
 import pytest
 
-from src.ai.response_protocol import ResponseDeliveryMetadata
-from src.core.bridge import WebBridge
-from src.core.bridge_mixins import chat_flow
 from src.core.companion.requests import RequestRef
-
-
-class FakeWorker(QObject):
-    response_ready = pyqtSignal(str, str, str, list)
-    error_occurred = pyqtSignal(str)
-    finished = pyqtSignal()
-
-    def __init__(self, *args, **kwargs):
-        super().__init__()
-        self.running = False
-        self.response_metadata = ResponseDeliveryMetadata.empty()
-
-    def start(self):
-        self.running = True
-
-    def isRunning(self):
-        return self.running
-
-    def reply(self, text="가상 정원에 둥근 화분을 배치했습니다.", spoken=""):
-        self.response_ready.emit(text, "normal", spoken, [])
-        self.running = False
-        self.finished.emit()
-
-
-@pytest.fixture
-def bridge(tmp_path, monkeypatch):
-    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    app = QApplication.instance() or QApplication([])
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(chat_flow, "AIWorker", FakeWorker)
-    result = WebBridge(settings={"enable_life_records": False})
-    result.llm_client = SimpleNamespace(clear_context=lambda: None)
-    result._build_general_chat_prompt = lambda text, **kwargs: "가상 도형 배치 지시"
-    result._build_memory_search_inputs = lambda *args, **kwargs: {
-        "memory_search_text": "",
-        "latest_user_message": "",
-        "recent_context_text": "",
-    }
-    yield result
-    for timer in (result.promise_timer, result.proactive_timer, result.away_timer):
-        timer.stop()
-    result.deleteLater()
-    app.processEvents()
+from tests.bridge_fixtures import prepare
 
 
 def capture(bridge):
     transcript = getattr(bridge.chat_state, "public_transcript", None)
     assert transcript is not None, "공개 기록은 모바일 연결 이전부터 브리지가 소유해야 한다"
     return transcript.capture()
-
-
-def prepare(bridge, text="가상 정원의 화분은 둥근 모양입니다."):
-    return bridge._prepare_chat_request(
-        received_at=datetime(2030, 2, 3, tzinfo=timezone.utc),
-        request_type="text",
-        message=text,
-    )
 
 
 def commit(bridge, text="가상 정원의 화분은 둥근 모양입니다."):
@@ -82,6 +27,21 @@ def commit(bridge, text="가상 정원의 화분은 둥근 모양입니다."):
 
 def test_public_record_exists_before_mobile_connection(bridge):
     assert capture(bridge).messages == ()
+
+
+def test_bridge_fixture_keeps_obsidian_selections_out_of_the_callers_data(tmp_path, monkeypatch, request):
+    caller_root = tmp_path / "caller-profile"
+    caller_root.mkdir()
+    settings_file = caller_root / "obs_config.json"
+    original = {"checked_files": ["shapes/circle.md"]}
+    settings_file.write_text(json.dumps(original), encoding="utf-8")
+    monkeypatch.setenv("ENE_USER_DATA_DIR", str(caller_root))
+
+    bridge = request.getfixturevalue("bridge")
+    assert json.loads(bridge.get_obs_checked_files_json())["checked_files"] == []
+    bridge.set_obs_file_checked("shapes/square.md", True)
+    assert json.loads(bridge.get_obs_checked_files_json())["checked_files"] == ["shapes/square.md"]
+    assert json.loads(settings_file.read_text(encoding="utf-8")) == original
 
 
 def test_preparation_captures_immutable_request_without_publishing(bridge):

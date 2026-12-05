@@ -26,8 +26,7 @@ class ScreenBridgeMixin:
 
     def _vision_available(self):
         client = self.llm_client
-        return (getattr(client, "supports_image_input", False)
-                and getattr(client, "supports_screen_input", True)
+        return (getattr(client, "supports_screen_input", getattr(client, "supports_image_input", False))
                 and getattr(client, "screen_model_supported", True)
                 and callable(getattr(client, "send_screen_question", None))
                 and callable(getattr(client, "observe_screen_once", None)))

@@ -10,7 +10,6 @@ from src.core.companion.input_uploads import UploadStore
 from src.core.companion.protocol import decode_message, encode_message
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission  # noqa: F401
-from tests.test_companion_bridge_transcript import bridge  # noqa: F401
 from tests.test_companion_input_uploads import picture
 
 
