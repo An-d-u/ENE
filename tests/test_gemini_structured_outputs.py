@@ -240,17 +240,42 @@ def test_gemini_invalid_primary_restores_pre_turn_history_before_regeneration(
     assert "not-json" not in str(history)
 
 
-def test_gemini_policy_retry_uses_safe_appendix_and_reuses_preview_id(gemini_harness):
+def test_gemini_keeps_first_concern_reply_and_history_after_correcting_stance(gemini_harness):
+    user_content = "합성 타일의 모양을 설명해 주세요."
+    first_reply = "합성 타일은 삼각형입니다."
+    client = gemini_harness.client(
+        [
+            valid_envelope_json(
+                reply=first_reply, mood_analysis=_policy_mood_analysis(risk="concern", stance="distance")
+            ),
+            valid_envelope_json(mood_analysis=_policy_mood_analysis(risk="concern")),
+        ],
+        settings={"enable_response_analysis": True, "enable_mood_system": True},
+    )
+
+    payload = client.send_message(user_content)
+
+    assert len(gemini_harness.sdk.send_message_configs) == 1
+    assert not gemini_harness.repair_calls
+    assert payload[0] == first_reply
+    assert payload[10] == _policy_mood_analysis(risk="concern")
+    assert client.get_conversation_history() == [
+        {"role": "user", "parts": [{"text": user_content}]},
+        {"role": "model", "parts": [{"text": first_reply}]},
+    ]
+
+
+def test_gemini_urgent_retry_uses_safe_appendix_and_reuses_preview_id(gemini_harness):
     user_content = "Synthetic policy request marker."
     client = gemini_harness.client(
         [
             valid_envelope_json(
                 reply="First policy reply.",
-                mood_analysis=_policy_mood_analysis(stance="distance"),
+                mood_analysis=_policy_mood_analysis(risk="urgent", stance="distance"),
             ),
             valid_envelope_json(
                 reply="Second policy reply.",
-                mood_analysis=_policy_mood_analysis(stance="distance"),
+                mood_analysis=_policy_mood_analysis(risk="urgent"),
             ),
         ],
         settings={
@@ -269,12 +294,13 @@ def test_gemini_policy_retry_uses_safe_appendix_and_reuses_preview_id(gemini_har
     appendix = retry_system_prompt[len(first_system_prompt):]
     assert retry_system_prompt != first_system_prompt
     assert retry_system_prompt.startswith(first_system_prompt)
-    assert "mood_stance_not_allowed" in appendix
-    assert "cooperative, brief" in appendix
+    assert len(gemini_harness.sdk.send_message_configs) == 2
+    assert "mood_stance_safety_not_allowed" in appendix
+    assert "proactive, cooperative, brief" in appendix
     assert user_content not in appendix
     assert "0.731" not in appendix
     assert "boundary_violation" not in appendix
-    assert result[0] == "Second policy reply."
+    assert result[0].startswith("Second policy reply.\n\n")
     assert result[10]["proposed_stance"] == "cooperative"
     assert manager.peek_calls == 0
     assert len(manager.preview_calls) == 2
@@ -282,7 +308,7 @@ def test_gemini_policy_retry_uses_safe_appendix_and_reuses_preview_id(gemini_har
     assert manager.preview_calls[0][2] == manager.preview_calls[1][2] == MOOD_CONTEXT["occurred_at_utc"]
     history = client.get_conversation_history()
     assert "First policy reply." not in str(history)
-    assert "mood_stance_not_allowed" not in str(history)
+    assert history[-1]["parts"] == [{"text": result[0]}]
 
 
 def test_gemini_disabled_mood_analysis_does_not_touch_manager(gemini_harness):
@@ -382,7 +408,7 @@ def test_gemini_manager_attribute_failure_uses_neutral_policy(gemini_harness, mo
     assert result[10]["proposed_stance"] == "cooperative"
 
 
-def test_gemini_policy_regeneration_keeps_expanded_request_budget(gemini_harness):
+def test_gemini_clamps_first_complete_reply_after_token_limit_retry(gemini_harness):
     incomplete = gemini_harness.response(
         '{"reply":',
         finish_reason="MAX_TOKENS",
@@ -393,9 +419,6 @@ def test_gemini_policy_regeneration_keeps_expanded_request_budget(gemini_harness
             valid_envelope_json(
                 mood_analysis=_policy_mood_analysis(stance="distance")
             ),
-            valid_envelope_json(
-                mood_analysis=_policy_mood_analysis(stance="cooperative")
-            ),
         ],
         settings={
             "enable_response_analysis": True,
@@ -404,13 +427,14 @@ def test_gemini_policy_regeneration_keeps_expanded_request_budget(gemini_harness
         max_tokens=256,
     )
 
-    client.send_message("Synthetic expanded Gemini policy request.")
+    result = client.send_message("Synthetic expanded Gemini policy request.")
 
     assert gemini_harness.sdk.send_message_configs[0] is None
     assert [
         config["max_output_tokens"]
         for config in gemini_harness.sdk.send_message_configs[1:]
-    ] == [8192, 8192]
+    ] == [8192]
+    assert result[10] == _policy_mood_analysis()
 
 
 def test_gemini_success_history_stores_visible_reply_not_raw_envelope(

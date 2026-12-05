@@ -161,11 +161,11 @@ def test_response_requirements_map_mood_toggle_combinations(
     assert requirements.enable_mood_analysis is expected_analysis
 
 
-def _valid_mood_analysis():
+def _mood_analysis(intensity=2):
     return {
         "event": {
             "kind": "connection", "target_scope": "relationship",
-            "relation_category": "none", "intensity": 2, "clarity": "explicit",
+            "relation_category": "none", "intensity": intensity, "clarity": "explicit",
             "certainty": "high", "controllability": "medium", "repair_signal": "none",
         },
         "risk_class": "none",
@@ -173,63 +173,49 @@ def _valid_mood_analysis():
     }
 
 
-def test_strict_mood_analysis_enabled_accepts_exact_object():
+@pytest.mark.parametrize(("enabled", "value"), [(True, _mood_analysis()), (False, None)])
+def test_decoder_accepts_mood_analysis_for_current_setting(enabled, value):
     decoded = decode_response_envelope(
-        valid_envelope_json(mood_analysis=_valid_mood_analysis()),
-        requirements=make_requirements(enable_mood=True, enable_mood_analysis=True),
+        valid_envelope_json(mood_analysis=value),
+        requirements=make_requirements(enable_mood=enabled, enable_mood_analysis=enabled),
     )
     assert decoded.payload is not None
-    assert decoded.payload[10] == _valid_mood_analysis()
+    assert decoded.payload[10] == value
+    assert decoded.invalid_paths == ()
 
 
 @pytest.mark.parametrize(
-    "bad_value",
+    ("enabled", "mood_fields"),
     [
-        None,
-        {"event": {}},
-        {"reason": "금지된 합성 설명"},
-        {
-            **_valid_mood_analysis(),
-            "event_id": "synthetic-event",
-        },
+        (True, {}),
+        (True, {"mood_analysis": None}),
+        (True, {"mood_analysis": {"event": {}}}),
+        (True, {"mood_analysis": {"reason": "금지된 합성 설명"}}),
+        (True, {"mood_analysis": {**_mood_analysis(), "event_id": "synthetic-event"}}),
+        (True, {"mood_analysis": _mood_analysis(intensity=True)}),
+        (False, {"mood_analysis": _mood_analysis()}),
     ],
+    ids=("missing", "null", "empty-event", "unknown-field", "extra-field", "bool-intensity", "disabled"),
 )
-def test_strict_mood_analysis_enabled_rejects_invalid_whole_payload(bad_value):
-    decoded = decode_response_envelope(
-        valid_envelope_json(mood_analysis=bad_value),
-        requirements=make_requirements(enable_mood=True, enable_mood_analysis=True),
-    )
-    assert decoded.payload is None
-    assert decoded.root_error == "mood_analysis_invalid"
-
-
-def test_strict_mood_analysis_rejects_bool_intensity():
-    value = _valid_mood_analysis()
-    value["event"]["intensity"] = True
-    decoded = decode_response_envelope(
-        valid_envelope_json(mood_analysis=value),
-        requirements=make_requirements(enable_mood=True, enable_mood_analysis=True),
-    )
-    assert decoded.payload is None
-
-
-def test_strict_mood_analysis_enabled_rejects_missing_field():
-    envelope = make_valid_envelope(mood_analysis=_valid_mood_analysis())
+def test_decoder_keeps_reply_and_other_fields_when_mood_analysis_is_unusable(enabled, mood_fields):
+    envelope = make_valid_envelope(thought="종이 표본의 각을 세었다.", tts_text="Four paper corners.")
     del envelope["mood_analysis"]
+    envelope.update(mood_fields)
     decoded = decode_response_envelope(
         json.dumps(envelope, ensure_ascii=False),
-        requirements=make_requirements(enable_mood=True, enable_mood_analysis=True),
+        requirements=make_requirements(
+            enable_mood=enabled, enable_mood_analysis=enabled,
+            require_thought=True, tts_language="en", require_tts_text=True,
+        ),
     )
-    assert decoded.payload is None
-    assert decoded.root_error == "mood_analysis_invalid"
-
-
-def test_strict_mood_analysis_disabled_accepts_only_null():
-    requirements = make_requirements(enable_mood=False, enable_mood_analysis=False)
-    assert decode_response_envelope(valid_envelope_json(), requirements=requirements).payload[10] is None
-    assert decode_response_envelope(
-        valid_envelope_json(mood_analysis=_valid_mood_analysis()), requirements=requirements
-    ).payload is None
+    assert decoded.payload is not None
+    assert decoded.payload[0] == envelope["reply"]
+    assert decoded.payload[2] == envelope["tts_text"]
+    assert decoded.payload[6] == envelope["thought"]
+    assert decoded.payload[10] is None
+    assert decoded.invalid_paths == ("mood_analysis",)
+    assert decoded.missing_required_fields == ()
+    assert decoded.root_error == ""
 
 
 @pytest.mark.parametrize(

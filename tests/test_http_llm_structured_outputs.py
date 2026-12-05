@@ -254,26 +254,23 @@ def test_openai_responses_final_reply_uses_strict_json_schema(monkeypatch):
     }
 
 
-def test_http_policy_retry_changes_only_system_prompt_and_uses_preview(monkeypatch):
+@pytest.mark.parametrize(
+    ("analysis", "expected"),
+    [
+        (_policy_mood_analysis(stance="distance"), _policy_mood_analysis()),
+        ({"risk_class": "none"}, None),
+    ],
+    ids=["none-stance", "malformed-analysis"],
+)
+def test_http_keeps_first_reply_and_only_corrects_mood_metadata(monkeypatch, analysis, expected):
+    first_reply = "합성 격자의 너비는 네 칸입니다."
     captured = _install_http_sequence(
         monkeypatch,
         [
-            DummyHTTPResponse(
-                _openai_output_text_body(
-                    valid_envelope_json(
-                        reply="First HTTP policy reply.",
-                        mood_analysis=_policy_mood_analysis(stance="distance"),
-                    )
-                )
-            ),
-            DummyHTTPResponse(
-                _openai_output_text_body(
-                    valid_envelope_json(
-                        reply="Second HTTP policy reply.",
-                        mood_analysis=_policy_mood_analysis(stance="cooperative"),
-                    )
-                )
-            ),
+            DummyHTTPResponse(_openai_output_text_body(
+                valid_envelope_json(reply=first_reply, mood_analysis=analysis)
+            )),
+            DummyHTTPResponse(_openai_output_text_body(valid_envelope_json(mood_analysis=_policy_mood_analysis()))),
         ],
     )
     manager = _PreviewingMoodManager()
@@ -288,24 +285,16 @@ def test_http_policy_retry_changes_only_system_prompt_and_uses_preview(monkeypat
 
     payload = client.send_message(user_content, mood_event_context=MOOD_CONTEXT)
 
-    first_prompt = captured[0]["json"]["instructions"]
-    retry_prompt = captured[1]["json"]["instructions"]
-    appendix = retry_prompt[len(first_prompt):]
-    assert retry_prompt.startswith(first_prompt)
-    assert retry_prompt != first_prompt
-    assert "mood_stance_not_allowed" in appendix
-    assert "cooperative, brief" in appendix
-    assert user_content not in appendix
-    assert "0.842" not in appendix
-    assert "boundary_violation" not in appendix
-    assert captured[0]["json"]["input"] == captured[1]["json"]["input"]
-    assert payload[0] == "Second HTTP policy reply."
-    assert manager.peek_calls == 0
-    assert len(manager.preview_calls) == 2
-    assert manager.preview_calls[0][0] == manager.preview_calls[1][0] == MOOD_CONTEXT["event_id"]
-    assert manager.preview_calls[0][2] == manager.preview_calls[1][2] == MOOD_CONTEXT["occurred_at_utc"]
-    assert "First HTTP policy reply." not in str(client._history)
-    assert "mood_stance_not_allowed" not in str(client._history)
+    assert len(captured) == 1
+    assert payload[0] == first_reply
+    assert payload[10] == expected
+    assert client.get_conversation_history() == [
+        {"role": "user", "content": user_content},
+        {"role": "assistant", "content": first_reply},
+    ]
+    assert manager.preview_calls == (
+        [(MOOD_CONTEXT["event_id"], analysis, MOOD_CONTEXT["occurred_at_utc"])] if expected else []
+    )
 
 
 def test_http_disabled_mood_analysis_does_not_touch_manager(monkeypatch):
@@ -2304,7 +2293,7 @@ def test_ollama_unknown_done_reason_regenerates_without_budget_expansion(
     ]
 
 
-def test_openai_policy_regeneration_keeps_expanded_wire_budget(monkeypatch):
+def test_openai_urgent_retry_keeps_expanded_wire_budget(monkeypatch):
     incomplete = _openai_output_text_body('{"reply":')
     incomplete["output"][0]["status"] = "incomplete"
     incomplete["output"][0]["incomplete_details"] = {
@@ -2317,14 +2306,14 @@ def test_openai_policy_regeneration_keeps_expanded_wire_budget(monkeypatch):
             DummyHTTPResponse(
                 _openai_output_text_body(
                     valid_envelope_json(
-                        mood_analysis=_policy_mood_analysis(stance="distance")
+                        mood_analysis=_policy_mood_analysis(risk="urgent", stance="distance")
                     )
                 )
             ),
             DummyHTTPResponse(
                 _openai_output_text_body(
                     valid_envelope_json(
-                        mood_analysis=_policy_mood_analysis(stance="cooperative")
+                        mood_analysis=_policy_mood_analysis(risk="urgent")
                     )
                 )
             ),
@@ -2339,16 +2328,22 @@ def test_openai_policy_regeneration_keeps_expanded_wire_budget(monkeypatch):
     )
     monkeypatch.setattr(client, "_response_output_token_cap", lambda: 1536)
 
-    client.send_message("Synthetic expanded policy request.")
+    user_content = "Synthetic expanded policy request."
+    client.send_message(user_content)
 
     assert [request["json"]["max_output_tokens"] for request in captured] == [
         256,
         768,
         768,
     ]
+    original, retry = (request["json"] for request in captured[1:])
+    assert original["input"] == retry["input"]
+    assert retry["instructions"].startswith(original["instructions"])
+    appendix = retry["instructions"].removeprefix(original["instructions"])
+    assert "mood_stance_safety_not_allowed" in appendix and user_content not in appendix
 
 
-def test_anthropic_policy_regeneration_keeps_expanded_wire_budget(monkeypatch):
+def test_anthropic_accepts_first_complete_reply_after_token_limit_retry(monkeypatch):
     captured = _install_adapter_sequence(
         monkeypatch,
         "src.ai.http_llm_anthropic.requests.post",
@@ -2363,13 +2358,6 @@ def test_anthropic_policy_regeneration_keeps_expanded_wire_budget(monkeypatch):
                     )
                 )
             ),
-            DummyHTTPResponse(
-                _anthropic_body(
-                    valid_envelope_json(
-                        mood_analysis=_policy_mood_analysis(stance="cooperative")
-                    )
-                )
-            ),
         ],
     )
     client = _anthropic_structured_client(
@@ -2381,16 +2369,13 @@ def test_anthropic_policy_regeneration_keeps_expanded_wire_budget(monkeypatch):
     )
     monkeypatch.setattr(client, "_response_output_token_cap", lambda: 1536)
 
-    client.send_message("Synthetic expanded Anthropic policy request.")
+    payload = client.send_message("Synthetic expanded Anthropic policy request.")
 
-    assert [request["json"]["max_tokens"] for request in captured] == [
-        256,
-        768,
-        768,
-    ]
+    assert [request["json"]["max_tokens"] for request in captured] == [256, 768]
+    assert payload[10] == _policy_mood_analysis()
 
 
-def test_ollama_policy_regeneration_keeps_expanded_wire_budget(monkeypatch):
+def test_ollama_drops_invalid_analysis_after_token_limit_retry(monkeypatch):
     captured = _install_adapter_sequence(
         monkeypatch,
         "src.ai.http_llm_ollama.requests.post",
@@ -2400,16 +2385,7 @@ def test_ollama_policy_regeneration_keeps_expanded_wire_budget(monkeypatch):
             ),
             DummyHTTPResponse(
                 _ollama_body(
-                    valid_envelope_json(
-                        mood_analysis=_policy_mood_analysis(stance="distance")
-                    )
-                )
-            ),
-            DummyHTTPResponse(
-                _ollama_body(
-                    valid_envelope_json(
-                        mood_analysis=_policy_mood_analysis(stance="cooperative")
-                    )
+                    valid_envelope_json(reply="합성 격자를 복원했습니다.", mood_analysis={"risk_class": "none"})
                 )
             ),
         ],
@@ -2423,11 +2399,12 @@ def test_ollama_policy_regeneration_keeps_expanded_wire_budget(monkeypatch):
     )
     monkeypatch.setattr(client, "_response_output_token_cap", lambda: 1536)
 
-    client.send_message("Synthetic expanded Ollama policy request.")
+    payload = client.send_message("Synthetic expanded Ollama policy request.")
 
     assert [
         request["json"]["options"]["num_predict"] for request in captured
-    ] == [256, 768, 768]
+    ] == [256, 768]
+    assert payload[0] == "합성 격자를 복원했습니다." and payload[10] is None
 
 
 def test_ollama_unknown_done_reason_during_repair_is_not_merged(monkeypatch):

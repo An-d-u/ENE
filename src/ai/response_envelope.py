@@ -663,8 +663,8 @@ def _normalize_response_tuple(
         if requirements.enable_gesture and gesture_candidate in ALLOWED_GESTURES
         else ""
     )
-    mood_analysis, mood_fatal = _normalize_mood_analysis(payload[10], requirements)
-    if mood_fatal:
+    mood_analysis, mood_invalid = _normalize_mood_analysis(payload[10], requirements)
+    if mood_invalid:
         _add_invalid(invalid_paths, "mood_analysis")
     return (
         reply,
@@ -753,14 +753,6 @@ def decode_response_envelope(
         preserve_none_goal=False,
         exact_objects=True,
     )
-    if "mood_analysis" in invalid_paths:
-        return ResponseEnvelopeDecodeResult(
-            payload=None,
-            present_fields=present_fields,
-            missing_required_fields=(),
-            invalid_paths=tuple(sorted(set(invalid_paths))),
-            root_error="mood_analysis_invalid",
-        )
     if not payload[0]:
         _add_invalid(invalid_paths, "reply")
         return ResponseEnvelopeDecodeResult(
