@@ -92,7 +92,16 @@ const overlayNoticeStack = document.getElementById('overlay-notice-stack');
 const tokenUsageBubble = document.getElementById('token-usage-bubble');
 const promiseNoticeBubble = document.getElementById('promise-notice-bubble');
 const MAX_ATTACHMENT_COUNT = 5;
-const SUPPORTED_DOCUMENT_EXTENSIONS = new Set(['txt', 'md', 'pdf', 'docx']);
+const DOCUMENT_MIME_TYPES = new Map([
+    ['txt', 'text/plain'],
+    ['md', 'text/markdown'],
+    ['py', 'text/x-python'],
+    ['json', 'application/json'],
+    ['csv', 'text/csv'],
+    ['log', 'text/plain'],
+    ['pdf', 'application/pdf'],
+    ['docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
+]);
 const MESSAGE_TYPING_BASE_INTERVAL_MS = 28;
 const MESSAGE_TYPING_MAX_DURATION_MS = 2400;
 const MESSAGE_TYPING_MIN_INTERVAL_MS = 10;

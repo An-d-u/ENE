@@ -13,21 +13,18 @@ function getFileExtension(name) {
     return normalized.slice(index + 1).toLowerCase();
 }
 
-function inferMimeTypeFromName(name) {
-    const extension = getFileExtension(name);
-    if (extension === 'txt') return 'text/plain';
-    if (extension === 'md') return 'text/markdown';
-    if (extension === 'pdf') return 'application/pdf';
-    if (extension === 'docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-    return 'application/octet-stream';
+function getAttachmentMimeType(fileLike) {
+    const mimeType = String(fileLike?.type || '').split(';', 1)[0].trim().toLowerCase();
+    if (mimeType && mimeType !== 'application/octet-stream') return mimeType;
+    return DOCUMENT_MIME_TYPES.get(getFileExtension(fileLike?.name)) || 'application/octet-stream';
 }
 
 function classifyAttachment(fileLike) {
-    const mimeType = String(fileLike?.type || '').toLowerCase();
-    const extension = getFileExtension(fileLike?.name || '');
+    const mimeType = getAttachmentMimeType(fileLike);
     if (mimeType.startsWith('image/')) return 'image';
     if (mimeType.startsWith('text/')) return 'document';
-    if (extension && SUPPORTED_DOCUMENT_EXTENSIONS.has(extension)) return 'document';
+    if (DOCUMENT_MIME_TYPES.has(getFileExtension(fileLike?.name))) return 'document';
+    if (mimeType === 'application/json') return 'document';
     if (mimeType === 'application/pdf') return 'document';
     if (mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') return 'document';
     return '';

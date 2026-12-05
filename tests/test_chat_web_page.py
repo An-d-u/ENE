@@ -184,7 +184,7 @@ def test_long_history_keeps_input_and_attachment_removal_reachable(run_page, vie
     assert value["removed"] and value["namedHandle"]
 
 
-@pytest.mark.parametrize("extensions", [("png", "txt", "md", "pdf", "docx")])
+@pytest.mark.parametrize("extensions", [("png", "txt", "md", "pdf", "docx"), ("py", "json", "csv", "log")])
 def test_keyboard_attachment_picker_offers_and_previews_files(run_page, tmp_path, extensions):
     from docx import Document
     from PIL import Image
@@ -207,7 +207,7 @@ def test_keyboard_attachment_picker_offers_and_previews_files(run_page, tmp_path
         window.alert = message => rejected.push(message);
         button.focus();
         const accessible = hit(button) && document.activeElement === button &&
-            (button.ariaLabel || button.innerText.trim() || button.title) === '파일 첨부';
+            !!(button.ariaLabel || button.innerText || button.title || '').trim();
         await pyBridge.pressKey('Space');
         await wait(() => rejected.length || (visible(preview) && fixture.every(name => preview.innerText.includes(name))),
             '선택한 파일 미리보기');

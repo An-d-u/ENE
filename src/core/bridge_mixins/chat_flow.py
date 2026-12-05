@@ -722,7 +722,7 @@ class ChatFlowBridgeMixin:
         return compose_general_chat_prompt(
             message,
             obsidian_context=obs_context,
-            attachment_context=str(attachment_context or "").strip(),
+            attachment_context=attachment_context,
             language=(
                 language
                 if language in {"ko", "en", "ja"}

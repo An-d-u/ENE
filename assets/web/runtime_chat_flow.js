@@ -36,7 +36,7 @@ imageInput.addEventListener('change', async (e) => {
     for (const file of files) {
         const category = classifyAttachment(file);
         if (!category) {
-            alert('현재는 이미지, TXT, MD, PDF, DOCX 파일만 첨부할 수 있어요.');
+            alert('이미지, TXT, MD, PY, JSON, CSV, LOG, PDF, DOCX 파일을 첨부할 수 있어요.');
             continue;
         }
         if (attachedAttachments.length >= MAX_ATTACHMENT_COUNT) {
@@ -50,7 +50,7 @@ imageInput.addEventListener('change', async (e) => {
                 id: createAttachmentId(),
                 dataUrl,
                 name: file.name,
-                type: file.type || inferMimeTypeFromName(file.name),
+                type: getAttachmentMimeType(file),
                 category,
                 tokenEstimate: null,
                 width: 0,
