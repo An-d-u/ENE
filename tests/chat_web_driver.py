@@ -44,9 +44,9 @@ class Bridge(QObject):
     def recordedCount(self):
         return len(self.calls)
 
-    @pyqtSlot()
-    def pressTab(self):
-        QTest.keyClick(self.view.focusProxy(), Qt.Key.Key_Tab)
+    @pyqtSlot(str)
+    def pressKey(self, key):
+        QTest.keyClick(self.view.focusProxy(), Qt.Key[f"Key_{key}"])
 
     @pyqtSlot(float, float)
     def movePointer(self, x, y):
@@ -132,6 +132,10 @@ class LocalAssets(QWebEngineUrlRequestInterceptor):
 
 
 class Page(QWebEnginePage):
+    def chooseFiles(self, mode, old_files, accepted_types):
+        self.picker_filters.append(list(accepted_types))
+        return self.chosen_files if mode == self.FileSelectionMode.FileSelectOpenMultiple else self.chosen_files[:1]
+
     def javaScriptConfirm(self, origin, message):
         self.confirmations.append(message)
         return False
@@ -151,6 +155,7 @@ def run_page(case):
     view = QWebEngineView()
     page = Page(profile, view)
     page.logs, page.errors, page.confirmations = [], [], []
+    page.picker_filters, page.chosen_files = [], case.get("files", [])
     errors = QWebEngineScript()
     errors.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
     errors.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
@@ -259,7 +264,8 @@ def run_page(case):
     timer.stop()
     if not result:
         result["error"] = "브라우저 응답 시간 초과"
-    result.update(calls=bridge.calls, errors=page.errors, logs=page.logs, confirmations=page.confirmations)
+    result.update(calls=bridge.calls, errors=page.errors, logs=page.logs, confirmations=page.confirmations,
+                  picker_filters=page.picker_filters)
     sip.delete(view)
     sip.delete(profile)
     return result
