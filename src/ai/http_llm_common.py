@@ -49,6 +49,7 @@ from .response_envelope import (
 from .mood_policy import build_mood_policy_retry_appendix
 from .response_pipeline import ResponseAttempt, execute_final_response
 from .response_protocol import (
+    ImageRequestRejected,
     InvalidFinalResponseError,
     LIFE_RECORD_SCHEMA_ID,
     LIFE_RECORD_SCHEMA_VERSION,
@@ -1198,7 +1199,7 @@ def _build_summary_prompt(conversation_text: str) -> str:
     return build_summary_prompt_from_text(conversation_text).prompt
 
 
-def _extract_error_detail(response) -> str:
+def _extract_error_detail(response, *, allow_raw_body: bool = True) -> str:
     try:
         data = response.json()
     except Exception:
@@ -1206,17 +1207,26 @@ def _extract_error_detail(response) -> str:
 
     if isinstance(data, dict):
         error = data.get("error")
-        if isinstance(error, dict):
-            message = error.get("message")
+        nested = error.get("message") if isinstance(error, dict) else error
+        detail = data.get("detail")
+        for message in (nested, data.get("message"), detail):
             if isinstance(message, str) and message.strip():
                 return message.strip()
-        message = data.get("message")
-        if isinstance(message, str) and message.strip():
-            return message.strip()
+        if not allow_raw_body and isinstance(detail, list):
+            for entry in detail:
+                message = entry.get("msg") if isinstance(entry, dict) else None
+                if isinstance(message, str) and message.strip():
+                    return message.strip()
+    elif not allow_raw_body and isinstance(data, str):
+        return data.strip()
 
     text = getattr(response, "text", "")
     if isinstance(text, str) and text.strip():
-        return text.strip()
+        if allow_raw_body:
+            return text.strip()
+        content_type = getattr(response, "headers", {}).get("Content-Type", "")
+        if content_type.partition(";")[0].strip().lower() == "text/plain":
+            return text.strip().splitlines()[0]
     return ""
 
 
@@ -1261,6 +1271,24 @@ def _raise_for_status_with_detail(response, provider_name: str) -> None:
     ) from None
 
 
+def _payload_has_chat_images(payload: dict) -> bool:
+    """이전 대화에 남은 첨부까지 실제 전송되는 이미지 블록을 확인한다."""
+    messages = payload.get("messages", payload.get("input", payload.get("contents", ())))
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("images"):
+            return True
+        parts = message.get("content", message.get("parts"))
+        if isinstance(parts, list) and any(
+            isinstance(part, dict)
+            and (part.get("type") in {"image", "input_image", "image_url"} or "inlineData" in part)
+            for part in parts
+        ):
+            return True
+    return False
+
+
 def _post_with_safe_errors(
     provider_name: str,
     url: str,
@@ -1282,7 +1310,9 @@ def _post_with_safe_errors(
             if debug_logging_enabled():
                 try:
                     if isinstance(response.status_code, int) and response.status_code >= 400:
-                        record_debug_error(error_body=response.text, status_code=response.status_code)
+                        # 이미지가 오류 본문에 반사될 수 있으므로 상태만 저장한다.
+                        body = None if _payload_has_chat_images(payload) else response.text
+                        record_debug_error(error_body=body, status_code=response.status_code)
                 except Exception:
                     # 진단 본문을 읽는 실패는 기존 응답 처리를 방해하지 않는다.
                     pass
@@ -1717,6 +1747,15 @@ class _CommonMixin:
                         attempt.mode,
                         provider=profile.provider,
                     ) from failure
+                if (
+                    profile.provider == "custom_api" and context.attachments_metadata
+                    and isinstance(failure, requests.HTTPError) and failure.response is not None
+                ):
+                    response = failure.response
+                    raise ImageRequestRejected(
+                        _safe_error_status(response),
+                        _extract_error_detail(response, allow_raw_body=False),
+                    ) from None
                 raise
 
             if isinstance(raw_response, str):

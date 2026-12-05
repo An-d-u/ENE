@@ -15,6 +15,7 @@ from ...ai.persona_names import role_label_for_prompt
 from ...ai.prompt_language import resolve_prompt_language
 from ...ai.response_cleanup import sanitize_visible_response_text
 from ...ai.response_protocol import (
+    IMAGE_REQUEST_REJECTED_PREFIX,
     RESPONSE_ENVELOPE_SCHEMA_VERSION,
     ResponseDeliveryMetadata,
     ResponseMode,
@@ -1834,8 +1835,13 @@ class ChatFlowBridgeMixin:
             attempt(lambda: proactive_manager.set_status(proactive_id, "expired"))
         def display_error():
             text = "음... 무슨 일이 있었나봐요."
+            image_status = None
+            if error_msg.startswith(IMAGE_REQUEST_REJECTED_PREFIX):
+                reason = error_msg.removeprefix(IMAGE_REQUEST_REJECTED_PREFIX)
+                text = tr("chat.image_request_rejected", reason=reason)
+                image_status = reason.removeprefix("HTTP ").partition(" — ")[0]
             display = getattr(self, "_display_companion_error", None)
-            if callable(display) and display(text, request_ref=request_ref):
+            if callable(display) and display(text, request_ref=request_ref, image_status=image_status):
                 return
             self.message_received.emit(text, "confused", "")
 

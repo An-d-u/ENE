@@ -1043,6 +1043,14 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
 class MistralClient(OpenAICompatibleClient):
     wire_format = "mistral"
 
+    @staticmethod
+    def _merge_content(left, right):
+        if isinstance(left, str) and isinstance(right, str):
+            return f"{left}\n{right}".strip()
+        left_parts = left if isinstance(left, list) else [{"type": "text", "text": left}]
+        right_parts = right if isinstance(right, list) else [{"type": "text", "text": right}]
+        return [*left_parts, *right_parts]
+
     def _mistral_messages(
         self,
         user_content,
@@ -1060,9 +1068,13 @@ class MistralClient(OpenAICompatibleClient):
             role = str(msg.get("role", "user"))
             content = msg.get("content", "")
             if isinstance(content, list):
-                text_parts = [str(p.get("text", "")) for p in content if isinstance(p, dict)]
-                content = "\n".join([t for t in text_parts if t]).strip()
-            content = str(content)
+                parts = [p for p in content if isinstance(p, dict)]
+                if role == "user" and any(p.get("type") == "image_url" for p in parts):
+                    content = [p for p in parts if p.get("type") in {"text", "image_url"}]
+                else:
+                    content = "\n".join(str(p["text"]) for p in parts if p.get("text")).strip()
+            else:
+                content = str(content)
 
             if idx == 0:
                 if role in {"user", "system"}:
@@ -1073,11 +1085,11 @@ class MistralClient(OpenAICompatibleClient):
 
             prev = reformatted[-1] if reformatted else None
             if prev and prev.get("role") == role:
-                prev["content"] = f"{prev.get('content', '')}\n{content}".strip()
+                prev["content"] = self._merge_content(prev["content"], content)
                 continue
             if role == "system":
                 if prev and prev.get("role") == "user":
-                    prev["content"] = f"{prev.get('content', '')}\nSystem:{content}".strip()
+                    prev["content"] = self._merge_content(prev["content"], f"System:{content}")
                 else:
                     reformatted.append({"role": "user", "content": f"System:{content}"})
             elif role in {"function", "tool"}:

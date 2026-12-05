@@ -3,11 +3,13 @@
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
+import re
 from types import MappingProxyType
 
 
 RESPONSE_ENVELOPE_SCHEMA_VERSION = "1"
 RESPONSE_ENVELOPE_SCHEMA_ID = "response_envelope"
+IMAGE_REQUEST_REJECTED_PREFIX = "image_request_rejected:"
 LIFE_RECORD_SCHEMA_ID = "life_record_output"
 LIFE_RECORD_SCHEMA_VERSION = "1"
 
@@ -186,6 +188,47 @@ class StructuredOutputUnsupported(RuntimeError):
         super().__init__("structured_output_unsupported")
         self.mode = mode
         self.provider = provider
+
+
+class ImageRequestRejected(RuntimeError):
+    """수동 첨부 요청의 HTTP 상태와 서버가 지정한 메시지 한 개를 전달한다."""
+
+    def __init__(self, status: str, detail: str):
+        super().__init__("image_request_rejected")
+        self.status = status
+        self._detail = detail
+
+    def public_message(self, api_key: str, images: list) -> str:
+        summary = f"{IMAGE_REQUEST_REJECTED_PREFIX}HTTP {self.status}"
+        detail = self._detail
+        if (
+            not detail or detail.startswith(("{", "[{"))
+            or re.search(r"<(?:!doctype|html|body|script)\b|</[\w-]+\s*>", detail, re.IGNORECASE)
+        ):
+            return summary
+        image_payloads = []
+        for image in images:
+            url = image.get("dataUrl", "")
+            if url.startswith("data:") and "," in url:
+                encoded = url.split(",", 1)[1]
+                detail = detail.replace(url, "[…]")
+                if encoded:
+                    image_payloads.append(encoded)
+                    detail = detail.replace(encoded, "[…]")
+        detail = re.sub(r"data:image/[\w.+-]+;base64,[A-Za-z0-9+/=_-]+", "[…]", detail, flags=re.IGNORECASE)
+
+        def mask_image_fragment(match):
+            token = match.group()
+            return "[…]" if any(token in payload for payload in image_payloads) else token
+
+        detail = re.sub(r"[A-Za-z0-9+/]{16,}={0,2}", mask_image_fragment, detail)
+        if len(api_key) >= 8:
+            detail = detail.replace(api_key, "[…]")
+        elif api_key:
+            detail = re.sub(rf"(?<![a-zA-Z0-9_-]){re.escape(api_key)}(?![a-zA-Z0-9_-])", "[…]", detail)
+        detail = re.sub(r"\b(Bearer|Basic)\s+\S+", r"\1 […]", detail, flags=re.IGNORECASE)
+        detail = " ".join(detail.split())
+        return f"{summary} — {detail[:240]}"
 
 
 class ProviderRefusalError(RuntimeError):

@@ -1,4 +1,5 @@
 {
+  "chat.image_request_rejected": "The server rejected the image attachment. {reason}",
   "screen.frame_missing": "The shared screen is unavailable. Answering from text only.",
   "screen.no_sources": "No monitors or windows are available to share.",
   "screen.select_source": "Choose what to share",

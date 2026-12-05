@@ -45,7 +45,7 @@ def make_client(cls):
 
 
 def response(wire, text):
-    if wire == "openai_chat":
+    if wire in {"openai_chat", "mistral"}:
         body = {"choices": [{"message": {"content": text}}]}
     elif wire == "openai_responses":
         body = {"output_text": text, "status": "completed", "id": "synthetic-response-id"}
@@ -121,11 +121,79 @@ def test_screen_question_only_attaches_at_current_transmission(monkeypatch, api_
     assert ENCODED not in str(wire[-1])
     assert "synthetic-response-id" not in str(wire[-1])
 
-    if api_format != "ollama":
-        attachment = AIWorker(client, QUESTION, images=[{"dataUrl": "data:image/jpeg;base64," + ENCODED}])
-        attachment.error_occurred.connect(errors.append)
-        attachment.run()
-        assert len(errors) == 1 and len(wire) == 2
+
+@pytest.mark.parametrize("api_format", [
+    "openai_compatible", "openai_response_api", "anthropic", "google_cloud", "mistral", "ollama",
+])
+def test_custom_manual_image_reaches_sender_and_returns_server_reason(monkeypatch, capsys, tmp_path, api_format):
+    key = "x" if api_format == "mistral" else "synthetic-image-credential"
+    client = create_llm_client(
+        LLMProviderConfig(provider="custom_api", model_name="synthetic-unverified", api_key=key),
+        settings=structured_settings(custom_api_format=api_format, custom_api_url="https://example.invalid/api",
+                                     ollama_image_input_enabled=True, structured_response_mode="legacy"),
+    )
+    client._history = [{"role": "user", "content": "합성 이전 질문"}]
+    images = [{"dataUrl": "data:image/jpeg;base64," + ENCODED}]
+    reason = "합성 타일의 maximum pixel size는 3입니다."
+    wire = []
+
+    def post(url, **kwargs):
+        wire.append(kwargs["json"])
+        if len(wire) == 1:
+            detail = f"{reason} {key}는 확인했습니다. {images[0]['dataUrl']} {ENCODED} {ENCODED[:40]}…"
+            error = detail if api_format == "ollama" else {"message": detail}
+            return DummyHTTPResponse({"error": error, "debug": "합성 내부 기록"}, status_code=422)
+        return response(client.wire_format, legacy_final_reply(ANSWER))
+
+    monkeypatch.setattr(requests, "post", post)
+    worker = AIWorker(client, QUESTION, images=images)
+    replies, errors = [], []
+    worker.response_ready.connect(lambda text, *_: replies.append(text))
+    worker.error_occurred.connect(errors.append)
+    configure_debug_logging({"debug_mode": True}, root=tmp_path)
+    try:
+        worker.run()
+    finally:
+        configure_debug_logging({"debug_mode": False}, root=tmp_path)
+    assert len(wire) == 1
+    assert_current_image(client.wire_format, wire[0])
+    assert len(errors) == 1 and not replies
+    assert errors[0].startswith("image_request_rejected:HTTP 422")
+    assert reason in errors[0]
+    assert f"{key}는" not in errors[0]
+    for private in (ENCODED[:22], ENCODED[-22:], "합성 내부 기록"):
+        assert private not in errors[0]
+    assert reason not in capsys.readouterr().out
+    log, = tmp_path.rglob("*.jsonl")
+    events = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
+    result, = [event for event in events if event["event"] == "result"]
+    assert result["status"] == "error" and result["status_code"] == 422
+    assert "error_body" not in result
+    assert all(value not in str(events) for value in (ENCODED, reason, "합성 내부 기록"))
+    assert client.get_conversation_history() == [{"role": "user", "content": "합성 이전 질문"}]
+
+    worker.run()
+    assert len(wire) == 2 and len(errors) == 1 and replies == [ANSWER]
+    assert_current_image(client.wire_format, wire[1])
+
+
+@pytest.mark.parametrize(("body", "text", "content_type", "detail"), [
+    (None, "<html>합성 프록시 페이지</html>", "text/html", ""),
+    (None, "합성 타일 한도를 넘었습니다.\n합성 프록시 진단", "text/plain; charset=utf-8", "합성 타일 한도를 넘었습니다."),
+    ("합성 타일 색상이 지원되지 않습니다.", "", "application/json", "합성 타일 색상이 지원되지 않습니다."),
+    ({"detail": [{"msg": "합성 타일 너비가 부족합니다.", "input": "합성 비공개 입력"}]},
+     "", "application/json", "합성 타일 너비가 부족합니다."),
+])
+def test_image_rejection_extracts_one_message_or_only_http_status(monkeypatch, body, text, content_type, detail):
+    client = create_llm_client(LLMProviderConfig(provider="custom_api", api_key="synthetic"))
+    response = DummyHTTPResponse(body, status_code=413, text=text)
+    response.headers = {"Content-Type": content_type}
+    monkeypatch.setattr(requests, "post", lambda *a, **kw: response)
+    errors = []
+    worker = AIWorker(client, QUESTION, images=[{"dataUrl": "data:image/jpeg;base64," + ENCODED}])
+    worker.error_occurred.connect(errors.append)
+    worker.run()
+    assert errors == ["image_request_rejected:HTTP 413" + (f" — {detail}" if detail else "")]
 
 
 @pytest.mark.parametrize("cls", FORMATS)
@@ -191,7 +259,8 @@ def test_revoke_while_preparing_wire_cancels_observation_and_degrades_question(m
     assert SCREEN_UNAVAILABLE_HINT in str(wire)
 
 
-def test_screen_error_cannot_echo_original_bytes_into_diagnostics(monkeypatch, tmp_path):
+@pytest.mark.parametrize("image_source", ["screen", "history"])
+def test_image_error_cannot_echo_original_bytes_into_diagnostics(monkeypatch, tmp_path, image_source):
     client = make_client(OpenAICompatibleClient)
     configure_debug_logging({"debug_mode": True}, root=tmp_path)
     monkeypatch.setattr(requests, "post", lambda *a, **kw: DummyHTTPResponse(
@@ -199,7 +268,13 @@ def test_screen_error_cannot_echo_original_bytes_into_diagnostics(monkeypatch, t
     ))
     try:
         with pytest.raises(requests.HTTPError) as error:
-            asyncio.run(client.send_screen_question(QUESTION, ScreenFrame(JPEG, lambda: True)))
+            if image_source == "history":
+                client._history = [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + ENCODED}},
+                ]}]
+                client.send_message(QUESTION)
+            else:
+                asyncio.run(client.send_screen_question(QUESTION, ScreenFrame(JPEG, lambda: True)))
     finally:
         configure_debug_logging({"debug_mode": False}, root=tmp_path)
     assert ENCODED not in str(error.value)
@@ -254,7 +329,7 @@ def test_supported_wire_formats_also_obey_model_image_capability(cls):
 
 
 @pytest.mark.parametrize("cls", (CohereClient, MistralClient))
-def test_text_only_wire_formats_do_not_offer_screen(cls):
+def test_wire_formats_without_screen_transport_do_not_offer_screen(cls):
     assert not getattr(make_client(cls), "supports_screen_input", False)
 
 

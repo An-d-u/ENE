@@ -1,4 +1,5 @@
 {
+  "chat.image_request_rejected": "サーバーが画像の添付を拒否しました。{reason}",
   "screen.frame_missing": "共有した画面を確認できないため、テキストのみで回答します。",
   "screen.no_sources": "共有できるモニターやウィンドウがありません。",
   "screen.select_source": "共有する画面を選択",

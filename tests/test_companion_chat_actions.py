@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from src.ai.response_protocol import ImageRequestRejected
 from src.core.companion.protocol import decode_message, encode_message
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission, mobile_message  # noqa: F401
@@ -94,6 +95,20 @@ def test_mobile_retry_of_provider_error(admission, kind):
     assert bridge.submit_extension(context, action(bridge, context, kind)).fields["state"] == "accepted"
     bridge.worker.reply("가상 배치를 복구했습니다.")
     assert [item.id for item in state(bridge).messages] == [item.id for item in before]
+
+
+def test_mobile_retry_reports_image_error_without_sharing_pc_detail(admission):
+    bridge, context, _ = completed_pair(admission)
+    before = state(bridge).messages
+    notices = []
+    bridge.summary_notice.connect(lambda text, level: notices.append(text))
+    retry = action(bridge, context)
+    assert bridge.submit_extension(context, retry).fields["state"] == "accepted"
+    reason = "합성 도형 자료의 픽셀 수를 줄여 주세요."
+    bridge.worker.error_occurred.emit(ImageRequestRejected("413", reason).public_message("", []))
+    assert any(reason in text for text in notices)
+    assert bridge.submit_extension(context, retry).fields["code"] == "image_http_413"
+    assert state(bridge).messages == before
 
 
 def test_older_pair_and_duplicate_conflict_have_no_side_effects(admission):
