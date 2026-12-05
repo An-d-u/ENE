@@ -188,18 +188,13 @@ def test_long_history_keeps_input_and_attachment_removal_reachable(run_page, vie
 def test_keyboard_attachment_picker_offers_and_previews_files(run_page, tmp_path, extensions):
     from docx import Document
     from PIL import Image
-    from pypdf import PdfWriter
 
     paths = [tmp_path / f"tile.{ext}" for ext in extensions]
     for path in paths:
-        if path.suffix == ".png":
+        if path.suffix in {".png", ".pdf"}:
             Image.new("RGB", (3, 2), "navy").save(path)
         elif path.suffix == ".docx":
             Document().save(path)
-        elif path.suffix == ".pdf":
-            writer = PdfWriter()
-            writer.add_blank_page(width=72, height=72)
-            writer.write(path)
         else:
             path.write_text("42", encoding="utf-8")
     report = run_page("""

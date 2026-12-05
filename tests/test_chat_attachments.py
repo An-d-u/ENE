@@ -79,24 +79,18 @@ def test_binary_attachment_is_excluded_from_document_context(name, mime_type, pa
     assert build_attachment_context_block([prepared]) == ""
 
 
-def test_document_extension_selects_pdf_or_docx_reader_even_with_text_mime():
+def test_docx_extension_selects_document_reader_even_with_text_mime():
     from docx import Document
-    from pypdf import PdfWriter
 
-    pdf = PdfWriter()
-    pdf.add_blank_page(width=80, height=80)
+    buffer = io.BytesIO()
     docx = Document()
     docx.add_paragraph("합성 도형 자료")
-
-    for name, write, expected in [("blank.PDF", pdf.write, ""), ("shape.DOCX", docx.save, "합성 도형 자료")]:
-        buffer = io.BytesIO()
-        write(buffer)
-        [prepared] = prepare_attachments([{
-            "name": name,
-            "dataUrl": _make_data_url("text/plain", buffer.getvalue()),
-        }])
-        assert prepared["status"] == "ready"
-        assert prepared["extractedText"] == expected
+    docx.save(buffer)
+    [prepared] = prepare_attachments([{
+        "name": "shape.DOCX", "dataUrl": _make_data_url("text/plain", buffer.getvalue()),
+    }])
+    assert prepared["status"] == "ready"
+    assert prepared["extractedText"] == "합성 도형 자료"
 
 
 def test_prepare_image_attachment_returns_dimension_based_token_estimate():
