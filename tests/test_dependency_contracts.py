@@ -1,16 +1,11 @@
-"""실제 설치 패키지와 첨부·SDK의 경계 계약을 유료 API 호출 없이 확인한다."""
+"""실제 설치된 SDK와 코덱을 통한 ENE의 첨부 처리를 확인한다."""
 
 from __future__ import annotations
 
 import base64
-from importlib.metadata import version
 import io
-from pathlib import Path
-import sys
 
 from google.genai import _transformers, types
-from packaging.requirements import Requirement
-from packaging.version import Version
 from PIL import Image
 from pypdf import PdfWriter
 from pypdf.generic import (
@@ -22,40 +17,6 @@ import pytest
 
 from src.core.chat_attachments import prepare_attachments
 from tests.gemini_structured_fixtures import valid_envelope_json
-
-
-_REQUIREMENTS = [
-    Requirement(line)
-    for raw in (Path(__file__).parents[1] / "requirements.txt").read_text(
-        encoding="utf-8"
-    ).splitlines()
-    if (line := raw.split("#", 1)[0].strip())
-]
-
-
-@pytest.mark.parametrize("requirement", _REQUIREMENTS, ids=lambda item: item.name)
-def test_installed_runtime_satisfies_declared_requirement(requirement):
-    if requirement.marker is not None and not requirement.marker.evaluate():
-        pytest.skip("현재 플랫폼에 적용되지 않는 의존성입니다.")
-    installed = version(requirement.name)
-    assert requirement.specifier.contains(installed), (
-        f"설치 환경 불일치: {requirement.name} {installed}, 선언 {requirement}"
-    )
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows 고정 DLL 조합을 검증합니다.")
-def test_windows_qt_runtime_includes_webengine_security_fixes():
-    from PyQt6.QtCore import qVersion
-    from PyQt6.QtWebEngineCore import (
-        qWebEngineChromiumSecurityPatchVersion,
-        qWebEngineVersion,
-    )
-
-    assert Version(qVersion()) == Version(version("PyQt6-Qt6"))
-    assert Version(qWebEngineVersion()) == Version(version("PyQt6-WebEngine-Qt6"))
-    assert Version(qWebEngineVersion()) >= Version("6.140.0")
-    # 같은 패키지 버전의 wheel도 재빌드에 따라 보안 패치 수준이 달라질 수 있다.
-    assert Version(qWebEngineChromiumSecurityPatchVersion()) >= Version("153.0.8010.48")
 
 
 def test_gemini_length_retry_config_is_accepted_by_installed_sdk(gemini_harness):

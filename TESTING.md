@@ -20,13 +20,14 @@ Ubuntu에서 Qt 위젯과 멀티미디어 모듈을 불러오려면 `sudo apt-ge
 
 ## 의존성 환경 검증
 
-`tests/test_dependency_contracts.py`는 설치된 모든 직접 런타임 의존성이
-`requirements.txt`의 버전 조건을 만족하는지 확인한다. 또한 정상 합성 PNG·JPEG·JPEG2000의
-첨부 처리와 SDK 이미지 변환, PDF 텍스트 추출, Gemini 길이 복구 설정을 실제 설치 패키지로 검증한다.
-모델 API나 실제 사용자 파일은 사용하지 않는다. 테스트 전에는 위 설치 명령으로 가상 환경을 맞춘다.
+일반 PR에서는 합성 PNG·JPEG·JPEG2000 첨부와 SDK 이미지 변환, PDF 텍스트 추출, Gemini 길이 복구 설정을 검증한다.
+pytest는 수집 전에 전용 임시 사용자 폴더를 지정한다. 파일을 변경하는 사례는 개별 임시 폴더도 사용할 수 있다.
+
+`Dependency checks`는 의존성 목록 또는 환경 검사가 바뀐 PR과 수동 배포 검증에서 Windows·Linux로 실행된다.
+설치된 버전, Windows Chromium 패치 하한, aiohttp 내부 동작을 로컬에서 확인하려면 다음 파일을 명시한다.
 
 ```powershell
-python -m pytest tests/test_dependency_contracts.py tests/test_dependency_security_regressions.py tests/test_chat_attachments.py tests/test_gemini_structured_outputs.py tests/test_companion_tls_identity.py tests/test_companion_tls_storage.py tests/test_companion_tls_gateway.py tests/test_tts_client.py -q
+python -m pytest -q tests/dependency_environment.py
 ```
 
 Pillow 하한 13.0.0은 [번들 OpenJPEG 보안 수정](https://github.com/python-pillow/Pillow/security/advisories/GHSA-78g4-xqwv-q3g8)을 포함한다.
@@ -63,8 +64,7 @@ python -m pytest tests/test_gemini_sdk_transport.py tests/test_gemini_screen_tra
 cryptography는 선언된 정확한 버전으로 TLS 인증서·키 저장·연결 테스트를 수행해야 한다.
 
 `tests/test_dependency_security_regressions.py`는 수십 바이트의 합성 불완전 PDF가 첨부 오류로 종료되는지
-별도 프로세스에서 10초 제한으로 확인한다. 빈 WebSocket 메시지도 수신 큐의 읽기 중단을 유발하고,
-큐를 비우면 읽기가 재개되는지 실제 설치된 aiohttp 구현으로 확인한다. 외부 서버나 사용자 파일을 사용하지 않는다.
+별도 프로세스에서 10초 제한으로 확인한다. 이 첨부 검사는 일반 PR에서 실행한다.
 
 ## 정적 검사
 

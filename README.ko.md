@@ -308,8 +308,8 @@ python -m ruff check . --select E9,F63,F7,F82
 CI와 같은 커버리지 게이트:
 
 ```powershell
-python -m coverage run --source=src --omit="src/core/app.py,src/core/audio_player.py,src/core/global_ptt.py,src/core/overlay_window.py,src/core/bridge_workers.py,src/core/bridge_mixins/attachments.py,src/core/bridge_mixins/away.py,src/core/bridge_mixins/memory_summary.py,src/core/bridge_mixins/mood.py,src/core/bridge_mixins/obsidian.py,src/ui/drag_bar.py,src/ui/settings_dialog_hotkeys.py,src/ui/settings_dialog_profile.py,src/ui/settings_dialog_prompt.py,src/ui/settings_dialog_theme.py,src/ui/settings_dialog_tts.py,src/ui/settings_dialog_widgets.py,src/ai/http_llm_clients.py,src/ai/http_llm_common.py,src/ai/http_llm_openai.py,src/ai/http_llm_custom_providers.py,src/ai/http_llm_anthropic.py,src/ai/http_llm_ollama.py,src/ai/llm_client.py" -m pytest -q
-python -m coverage report --show-missing --skip-empty --fail-under=80
+python -m coverage run --source=src -m pytest -q
+python -m coverage report --show-missing --skip-empty --precision=6 --fail-under=80
 ```
 
 유지되는 테스트 가이드와 집중 회귀 묶음은 [TESTING.md](TESTING.md)를 참고하세요.
