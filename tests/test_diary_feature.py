@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
 from PyQt6.QtCore import QCoreApplication
 
 from src.ai.chat_commands import parse_diary_command, parse_note_command, parse_obs_command
@@ -943,198 +944,73 @@ def test_aiworker_diary_completion_prompt_uses_custom_user_name(tmp_path: Path):
     assert result[0].startswith("The file has been written successfully.")
 
 
-def test_aiworker_note_flow_fallbacks_when_plan_write_content_is_empty():
-    _ensure_qt_app()
-
-    class DummyLLM:
-        async def generate_note_command_plan(self, context_message: str) -> str:
-            return """
-# NOTE PLAN
-- summary: 빈 본문 계획
-- stop_on_error: true
-## COMMANDS
-1. obsidian write "ene_01.md" ""
-"""
-
-        async def generate_markdown_document(self, message: str) -> str:
-            return "# 에네의 자기소개\n\n안녕하세요, 에네입니다."
-
-        async def generate_note_execution_report(self, context_message: str):
-            assert "content-write-fallback" in context_message
-            return "완료 보고", "normal", "", []
-
-    class DummyCompleted:
-        def __init__(self):
-            self.returncode = 0
-            self.stdout = "ok"
-            self.stderr = ""
-
-    class DummyObsManager:
-        def __init__(self):
-            self.calls = []
-
-        def get_tree_lines(self, max_lines=120, allow_retry=True):
-            return ["[FILE] ene_01.md"]
-
-        def get_checked_file_contents(self, **kwargs):
-            return []
-
-        def execute_cli_args(self, args):
-            self.calls.append(list(args))
-            return DummyCompleted()
-
+@pytest.mark.parametrize(("request_text", "commands", "fail", "expected", "target"), [
+    ('"Notes/Sample Shape.md" 문서 작성', ['write "Notes/Sample Shape.md" ""'], "", ["create"], "Notes/Sample Shape.md"),
+    ("견본 문서 작성", ['create "Notes/Other Shape.md"'], "", ["create", "create"], "Notes/Other Shape.md"),
+    ("견본 문서 작성", ['daily:append content="형태"'], "rejected", ["daily:append", "create"], ""),
+    ("견본 문서 작성", ['append path=견본.md content="> 형태"', "read path=견본.md"], "read", ["append", "read"], None),
+    ("견본 문서 작성", ['prepend path=견본.md content="> 형태"'], "timeout", ["prepend"], None),
+    ("Shapes.md 문서에 견본 표시 추가", ['append path=Shapes.md content="> 별"'], "existing", ["append"], None),
+])
+def test_aiworker_note_flow_keeps_the_target_and_confirmed_writes(request_text, commands, fail, expected, target, tmp_path):
+    from subprocess import CompletedProcess
     from src.ai.note_service import NoteService
     from src.core.bridge import AIWorker
 
-    manager = DummyObsManager()
-    worker = AIWorker(
-        llm_client=DummyLLM(),
-        message="[현재 시각: 2026-03-06 10:00]\n에네 자기소개 작성",
-        note_request="에네의 자기소개를 ene_01.md라는 제목으로 작성해줘",
-        note_service=NoteService(),
-        obsidian_manager=manager,
-    )
-
-    result = asyncio.run(worker._run_note_flow())
-    assert result[0] == "완료 보고"
-    assert len(manager.calls) == 1
-    assert manager.calls[0][0] == "create"
-    assert manager.calls[0][1] == "path=ene_01.md"
-    assert manager.calls[0][2].startswith("content=# 에네의 자기소개")
-    assert "overwrite" in manager.calls[0]
-
-
-def test_aiworker_note_flow_uses_plan_path_when_request_has_no_md_path():
     _ensure_qt_app()
+    calls = []
+    markdown = "# 견본\n\n| 모양 | 수 |\n| --- | --- |\n> '원'"
+    existing = tmp_path / "Shapes.md"
+    existing.write_text("이전 견본", encoding="utf-8")
 
-    class DummyLLM:
-        async def generate_note_command_plan(self, context_message: str) -> str:
-            return """
-# NOTE PLAN
-- summary: 경로는 계획에서 제공
-- stop_on_error: true
-## COMMANDS
-1. obsidian create "notes/ene_auto.md"
-"""
+    class Planner:
+        async def generate_note_command_plan(self, prompt):
+            return "# NOTE PLAN\n## COMMANDS\n" + "\n".join(
+                f"{i}. obsidian {command}" for i, command in enumerate(commands, 1)
+            )
 
-        async def generate_markdown_document(self, message: str) -> str:
-            return "# 자동 생성\n\n본문"
+        async def generate_markdown_document(self, message):
+            return markdown
 
-        async def generate_note_execution_report(self, context_message: str):
-            assert "notes/ene_auto.md" in context_message
-            return "완료 보고", "normal", "", []
+        async def generate_note_execution_report(self, context):
+            if fail in {"read", "timeout"}:
+                assert "견본 보관소 응답 지연" in context
+            if fail == "existing":
+                assert "견본 추가 실패" in context
+            return "완료 보고"
 
-    class DummyCompleted:
-        def __init__(self):
-            self.returncode = 0
-            self.stdout = "ok"
-            self.stderr = ""
-
-    class DummyObsManager:
-        def __init__(self):
-            self.calls = []
-
-        def get_tree_lines(self, max_lines=120, allow_retry=True):
+    class Vault:
+        def get_tree_lines(self, **kwargs):
             return []
 
         def get_checked_file_contents(self, **kwargs):
             return []
 
         def execute_cli_args(self, args):
-            self.calls.append(list(args))
-            return DummyCompleted()
+            calls.append(args)
+            if fail == "existing":
+                if args[0] == "append":
+                    return CompletedProcess(args, 1, "", "견본 추가 실패")
+                if args[0] == "create" and "overwrite" in args:
+                    existing.write_text(markdown, encoding="utf-8")
+            if fail == "timeout" or (fail == "read" and args[0] == "read"):
+                raise TimeoutError("견본 보관소 응답 지연")
+            code = 1 if fail == "rejected" and args[0] == "daily:append" else 0
+            return CompletedProcess(args, code, "", "")
 
-    from src.ai.note_service import NoteService
-    from src.core.bridge import AIWorker
+    worker = AIWorker(llm_client=Planner(), message=request_text, note_request=request_text,
+                      note_service=NoteService(logs_dir=tmp_path / "runs"), obsidian_manager=Vault())
+    assert asyncio.run(worker._run_note_flow()) == "완료 보고"
+    assert existing.read_text(encoding="utf-8") == "이전 견본"
+    assert [args[0] for args in calls] == expected
+    if target is not None:
+        path = calls[-1][1]
+        if target:
+            assert path == "path=" + target
+        else:
+            assert path.startswith("path=") and path.endswith(".md")
+        assert calls[-1][2:] == ["content=" + markdown, "overwrite"]
 
-    manager = DummyObsManager()
-    worker = AIWorker(
-        llm_client=DummyLLM(),
-        message="[현재 시각: 2026-03-06 10:00]\n에네 자기소개 작성",
-        note_request="에네의 자기소개를 작성해줘",
-        note_service=NoteService(),
-        obsidian_manager=manager,
-    )
-
-    result = asyncio.run(worker._run_note_flow())
-    assert result[0] == "완료 보고"
-    assert len(manager.calls) == 2
-    assert manager.calls[0][0] == "create"
-    assert manager.calls[0][1] == "path=notes/ene_auto.md"
-    assert manager.calls[1][0] == "create"
-    assert manager.calls[1][1] == "path=notes/ene_auto.md"
-    assert manager.calls[1][2].startswith("content=# 자동 생성")
-    assert "overwrite" in manager.calls[1]
-
-
-def test_aiworker_note_flow_generates_path_when_request_has_no_md_and_plan_has_no_path():
-    _ensure_qt_app()
-
-    class DummyLLM:
-        async def generate_note_command_plan(self, context_message: str) -> str:
-            return """
-# NOTE PLAN
-- summary: 데일리 기록 시도
-- stop_on_error: true
-## COMMANDS
-1. obsidian daily:append content="오늘 있었던 일을 기록"
-"""
-
-        async def generate_markdown_document(self, message: str) -> str:
-            return "# 오늘의 일기\n\n본문"
-
-        async def generate_note_execution_report(self, context_message: str):
-            assert "content-write-fallback" in context_message
-            return "완료 보고", "normal", "", []
-
-    class FailedCompleted:
-        def __init__(self):
-            self.returncode = -1
-            self.stdout = ""
-            self.stderr = ""
-
-    class OkCompleted:
-        def __init__(self):
-            self.returncode = 0
-            self.stdout = "ok"
-            self.stderr = ""
-
-    class DummyObsManager:
-        def __init__(self):
-            self.calls = []
-
-        def get_tree_lines(self, max_lines=120, allow_retry=True):
-            return []
-
-        def get_checked_file_contents(self, **kwargs):
-            return []
-
-        def execute_cli_args(self, args):
-            self.calls.append(list(args))
-            if len(self.calls) == 1:
-                return FailedCompleted()
-            return OkCompleted()
-
-    from src.ai.note_service import NoteService
-    from src.core.bridge import AIWorker
-
-    manager = DummyObsManager()
-    worker = AIWorker(
-        llm_client=DummyLLM(),
-        message="[현재 시각: 2026-03-11 02:10]\n오늘의 일기를 작성해줘",
-        note_request="오늘의 일기를 작성해줘",
-        note_service=NoteService(),
-        obsidian_manager=manager,
-    )
-
-    result = asyncio.run(worker._run_note_flow())
-    assert result[0] == "완료 보고"
-    assert len(manager.calls) == 2
-    assert manager.calls[0][0] == "daily:append"
-    assert manager.calls[1][0] == "create"
-    assert manager.calls[1][1].endswith(".md")
-    assert manager.calls[1][2].startswith("content=# 오늘의 일기")
-    assert "overwrite" in manager.calls[1]
 
 def test_bridge_edit_without_payload_resets_pending_ui_state():
     _ensure_qt_app()
