@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 import numpy as np
-from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 
 from .hotkey_utils import hotkey_to_spec, normalize_hotkey_text
 
@@ -205,7 +205,7 @@ class _RawAudioRecorder:
         return _RecorderResult(pcm_bytes=raw, duration_sec=duration_sec)
 
 
-from .stt_service import _FasterWhisperService, shared_stt_service
+from .stt_service import _FasterWhisperService, recording_limits, shared_stt_service
 
 
 class _STTWorker(QThread):
@@ -280,7 +280,6 @@ class GlobalPTTController(QObject):
 
     _request_start_record = pyqtSignal()
     _request_stop_record = pyqtSignal()
-    _MAX_RECORD_SEC = 30.0
 
     def __init__(self, settings_dict: dict | None = None, parent=None):
         super().__init__(parent)
@@ -297,14 +296,14 @@ class GlobalPTTController(QObject):
         self._pressed_lock = threading.Lock()
         self._required_modifiers: set[str] = set()
         self._trigger_key = "alt"
-        self._min_record_sec = 0.25
-        self._max_record_sec = self._MAX_RECORD_SEC
+        self._min_record_ms, self._max_record_ms = recording_limits(self._settings)
         self._enabled = False
         self._deps_error_notified = False
         self._effective_config = None
         self._is_shutdown = False
         self._record_timeout_timer = QTimer(self)
         self._record_timeout_timer.setSingleShot(True)
+        self._record_timeout_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._record_timeout_timer.timeout.connect(self._on_record_timeout)
 
         self._request_start_record.connect(self._start_recording)
@@ -359,16 +358,7 @@ class GlobalPTTController(QObject):
         compute_type = str(self._settings.get("stt_compute_type", "int8"))
         language = str(self._settings.get("stt_language", "ko"))
 
-        try:
-            min_sec = float(self._settings.get("stt_min_record_sec", 0.25))
-        except Exception:
-            min_sec = 0.25
-        min_record_sec = min(3.0, max(0.1, min_sec))
-        try:
-            max_sec_raw = float(self._settings.get("stt_max_record_sec", self._MAX_RECORD_SEC))
-        except Exception:
-            max_sec_raw = self._MAX_RECORD_SEC
-        max_record_sec = min(self._MAX_RECORD_SEC, max(1.0, max_sec_raw))
+        min_record_ms, max_record_ms = recording_limits(self._settings)
 
         effective = (
             enabled,
@@ -379,8 +369,8 @@ class GlobalPTTController(QObject):
             device,
             compute_type,
             language,
-            min_record_sec,
-            max_record_sec,
+            min_record_ms,
+            max_record_ms,
         )
         if self._effective_config == effective:
             return
@@ -389,8 +379,8 @@ class GlobalPTTController(QObject):
         self._enabled = enabled
         self._required_modifiers = required_modifiers
         self._trigger_key = trigger_key
-        self._min_record_sec = min_record_sec
-        self._max_record_sec = max_record_sec
+        self._min_record_ms = min_record_ms
+        self._max_record_ms = max_record_ms
         self._stt_service.configure(
             model_size=model_size,
             device=device,
@@ -524,7 +514,7 @@ class GlobalPTTController(QObject):
             self._is_recording = True
             self._utterance_token = str(uuid4())
             self.recording_started.emit(self._utterance_token)
-            self._record_timeout_timer.start(int(self._max_record_sec * 1000))
+            self._record_timeout_timer.start(self._max_record_ms)
             self.notice.emit("PTT 녹음을 시작했습니다.", "info")
             print("[PTT] recording started")
         except Exception as e:
@@ -546,7 +536,7 @@ class GlobalPTTController(QObject):
             self.notice.emit(f"마이크 종료 실패: {e}", "error")
             return
 
-        if result.duration_sec < self._min_record_sec or len(result.pcm_bytes) < 1600:
+        if result.duration_sec < self._min_record_ms / 1000 or len(result.pcm_bytes) < 1600:
             self._discard_utterance()
             self.notice.emit("녹음 길이가 짧아 인식을 건너뜁니다.", "info")
             return
@@ -584,7 +574,7 @@ class GlobalPTTController(QObject):
     def _on_record_timeout(self):
         if not self._is_recording:
             return
-        self.notice.emit("최대 녹음 시간(30초)에 도달해 자동 종료합니다.", "info")
+        self.notice.emit(f"최대 녹음 시간({self._max_record_ms / 1000:g}초)에 도달해 자동 종료합니다.", "info")
         self._request_stop_record.emit()
 
     def _on_transcription_ready(self, text: str):

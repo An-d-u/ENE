@@ -53,3 +53,4 @@ def test_shorter_pc_limit_and_invalid_settings_are_bounded():
     assert recording_limits({"stt_max_record_sec": 2, "stt_min_record_sec": .5}) == (500, 2000)
     assert recording_limits({"stt_max_record_sec": 500}) == (250, 30000)
     assert recording_limits({"stt_min_record_sec": 3, "stt_max_record_sec": 1}) == (1000, 1000)
+    assert recording_limits({"stt_min_record_sec": 10**400, "stt_max_record_sec": float("nan")}) == (250, 30000)

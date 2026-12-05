@@ -184,6 +184,32 @@ def test_settings_bound_recording_length_and_transcribe_audio_at_timeout(
     assert not devices.deadline.isActive()
 
 
+@pytest.mark.parametrize("limit_ms", [1000, 1001])
+def test_conflicting_limits_transcribe_at_the_announced_deadline(input_devices, qapp, limit_ms):
+    devices = input_devices
+    controller = devices.controller
+    limit_sec = limit_ms / 1000
+    controller.apply_settings({"stt_min_record_sec": 3, "stt_max_record_sec": limit_sec})
+    notices, transcripts, completed = [], [], []
+    controller.notice.connect(lambda text, level: notices.append((text, level)))
+    controller.recording_completed.connect(completed.append)
+    controller.transcription_ready.connect(lambda text, token: transcripts.append((text, token)))
+
+    listener, = devices.listeners
+    listener.on_press(SimpleNamespace(name="alt_l"))
+    assert devices.deadline.interval() == limit_ms
+    pcm = b"\x10\x00" * (16 * limit_ms)
+    devices.mic.call_args.kwargs["callback"](pcm, len(pcm) // 2, None, None)
+    devices.clock.now += limit_sec
+    devices.deadline.timeout.emit()
+
+    assert len(completed) == 1
+    _process_events_until(qapp, lambda: bool(transcripts))
+    assert transcripts == [("합성 음성", completed[0])]
+    devices.service.transcribe_pcm16.assert_called_once_with(pcm)
+    assert any(f"({limit_sec:g}초)" in text and level == "info" for text, level in notices)
+
+
 def test_shutdown_does_not_call_qthread_wait_and_returns_promptly(qapp, monkeypatch):
     controller, worker, service = _running_controller()
     original_wait = worker.wait
