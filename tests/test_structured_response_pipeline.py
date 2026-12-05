@@ -1205,40 +1205,30 @@ def test_null_mood_analysis_skips_snapshot_and_preview_callbacks():
     assert [attempt.phase for attempt in result.attempts] == ["primary"]
 
 
-def test_disallowed_stance_retries_once_then_clamps_second_reply():
+@pytest.mark.parametrize("analysis", [
+    _mood_analysis(risk="none", stance="distance"),
+    _mood_analysis(risk="concern", stance="distance"),
+    {"event": {}},
+], ids=["none", "concern", "invalid"])
+def test_mood_metadata_preserves_complete_first_response_in_one_call(analysis):
+    fields = {"tts_text": "Three squares.", "thought": "도형을 세었다."}
     requester = RecordingRequester(
         [
-            provider_response(
-                valid_envelope_json(
-                    reply="First synthetic reply.",
-                    mood_analysis=_mood_analysis(stance="distance"),
-                )
-            ),
-            provider_response(
-                valid_envelope_json(
-                    reply="Second synthetic reply.",
-                    mood_analysis=_mood_analysis(stance="distance"),
-                )
-            ),
+            provider_response(valid_envelope_json(reply="네모 세 개입니다.", mood_analysis=analysis, **fields)),
+            provider_response(valid_envelope_json(reply="다른 모의 답변입니다.", mood_analysis=_mood_analysis(), **fields)),
         ]
     )
 
     result = execute_final_response(
         requester,
-        requirements=_mood_requirements(),
-        mood_snapshot_provider=lambda: {
-            "background": {"energy": 0.0},
-            "ruptures": [],
-        },
+        requirements=_mood_requirements(tts_language="en", require_tts_text=True, require_thought=True),
     )
 
-    assert [attempt.phase for attempt in requester.attempts] == [
-        "primary",
-        "policy_regenerate",
-    ]
-    assert requester.attempts[1].policy_error_code == "mood_stance_not_allowed"
-    assert result.payload[0] == "Second synthetic reply."
-    assert result.payload[10]["proposed_stance"] == "cooperative"
+    assert [attempt.phase for attempt in requester.attempts] == ["primary"]
+    assert result.payload[0] == "네모 세 개입니다."
+    assert (result.payload[2], result.payload[6]) == (fields["tts_text"], fields["thought"])
+    expected = {**analysis, "proposed_stance": "cooperative"} if "risk_class" in analysis else None
+    assert result.payload[10] == expected
     assert result.metadata.repair_performed is False
 
 
@@ -1319,12 +1309,12 @@ def test_schema_and_policy_regeneration_budgets_are_independent():
         [
             provider_response("not-json"),
             provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(stance="distance"))
+                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="distance"))
             ),
             provider_response(
                 valid_envelope_json(
                     reply="Synthetic policy retry reply.",
-                    mood_analysis=_mood_analysis(stance="cooperative"),
+                    mood_analysis=_mood_analysis(risk="urgent", stance="cooperative"),
                 )
             ),
         ]
@@ -1341,20 +1331,20 @@ def test_schema_and_policy_regeneration_budgets_are_independent():
         "regenerate",
         "policy_regenerate",
     ]
-    assert result.payload[0] == "Synthetic policy retry reply."
+    assert result.payload[0].startswith("Synthetic policy retry reply.")
 
 
 def test_policy_retry_schema_failure_can_use_remaining_schema_budget_once():
     requester = RecordingRequester(
         [
             provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(stance="distance"))
+                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="distance"))
             ),
             provider_response("not-json"),
             provider_response(
                 valid_envelope_json(
                     reply="Synthetic schema recovery reply.",
-                    mood_analysis=_mood_analysis(stance="distance"),
+                    mood_analysis=_mood_analysis(risk="concern", stance="distance"),
                 )
             ),
         ]
@@ -1373,7 +1363,7 @@ def test_policy_retry_schema_failure_can_use_remaining_schema_budget_once():
     ]
     assert [attempt.policy_error_code for attempt in result.attempts] == [
         "",
-        "mood_stance_not_allowed",
+        "mood_stance_safety_not_allowed",
         "",
     ]
     assert result.payload[0] == "Synthetic schema recovery reply."
@@ -1528,10 +1518,10 @@ def test_expanded_schema_budget_is_preserved_for_following_policy_regeneration()
                 finish_reason="max_tokens",
             ),
             provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(stance="distance"))
+                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="distance"))
             ),
             provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(stance="cooperative"))
+                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="cooperative"))
             ),
         ]
     )
@@ -1558,10 +1548,10 @@ def test_primary_policy_regeneration_does_not_expand_output_budget():
     requester = RecordingRequester(
         [
             provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(stance="distance"))
+                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="distance"))
             ),
             provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(stance="cooperative"))
+                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="cooperative"))
             ),
         ]
     )
@@ -1582,7 +1572,7 @@ def test_policy_retry_length_failure_expands_following_schema_regeneration():
     requester = RecordingRequester(
         [
             provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(stance="distance"))
+                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="distance"))
             ),
             provider_response(
                 "truncated",
@@ -1590,7 +1580,7 @@ def test_policy_retry_length_failure_expands_following_schema_regeneration():
                 finish_reason="max_tokens",
             ),
             provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(stance="cooperative"))
+                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="cooperative"))
             ),
         ]
     )
