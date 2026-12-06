@@ -1238,7 +1238,7 @@ def _extract_error_detail(response, *, allow_raw_body: bool = True) -> str:
     if isinstance(text, str) and text.strip():
         if allow_raw_body:
             return text.strip()
-        content_type = getattr(response, "headers", {}).get("Content-Type", "")
+        content_type = (getattr(response, "headers", None) or {}).get("Content-Type") or ""
         if content_type.partition(";")[0].strip().lower() == "text/plain":
             return text.strip().splitlines()[0]
     return ""

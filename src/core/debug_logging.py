@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import traceback
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 from uuid import uuid4
 
 from .app_paths import get_bundle_root
@@ -34,10 +34,17 @@ _CREDENTIAL_NAME = (
 _CREDENTIAL_FIELD = re.compile(_CREDENTIAL_NAME, re.IGNORECASE)
 _CREDENTIAL_REDACTION = "[인증 정보 삭제]"
 _CREDENTIAL_ASSIGNMENT = re.compile(
-    rf"""((?<![\w-]){_CREDENTIAL_NAME}["']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?"""
-    r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)""",
+    rf"""((?<![\w?&-]){_CREDENTIAL_NAME}["']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?"""
+    r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|\[(?:인증 정보 삭제|…)\]|[^\s,;}]+)""",
     re.IGNORECASE,
 )
+_QUERY_KEY = rf"(?:key|{_CREDENTIAL_NAME})"
+_QUERY_CREDENTIAL = re.compile(
+    rf"""([?&]{_QUERY_KEY}=)[^&#\s<>'"\[\]{{}}]+|"""
+    rf"""((?:%3f|%26){_QUERY_KEY}%3d)(?:(?!%26|%23)[^&#\s<>'"\[\]{{}}])+""", re.IGNORECASE,
+)
+_BASIC_CREDENTIAL = re.compile(r"\b(Basic\s+)([A-Za-z0-9+/]+={0,2})", re.IGNORECASE)
+_LOCAL_DUMMY_KEYS = {"ollama", "none", "1"}
 _CREDENTIAL_TOKEN = re.compile(
     r"(?<![A-Za-z0-9])(?:(?:sk[-_]|hf_|gsk_|xai-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{16,}"
     r"|AIza[A-Za-z0-9_-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}"
@@ -68,10 +75,14 @@ def _url_credentials(address) -> list[str]:
         parts = urlsplit(address)
     except ValueError:
         return []
-    values = [value for name, value in parse_qsl(parts.query)
-              if value and (name.lower() == "key" or _CREDENTIAL_FIELD.fullmatch(name))]
+    values = []
+    for field in parts.query.split("&"):
+        name, _, raw = field.partition("=")
+        name = unquote_plus(name)
+        if raw and (name.lower() == "key" or _CREDENTIAL_FIELD.fullmatch(name)):
+            values.extend((raw, unquote_plus(raw)))
     if parts.password:
-        values.append(unquote(parts.password))
+        values.extend((parts.password, unquote(parts.password)))
     return values
 
 
@@ -111,34 +122,56 @@ def debug_logging_enabled() -> bool:
     return _enabled
 
 
-def _mask_credentials(text, credentials, replacement):
+def _mask_credentials(text, credentials, replacement, *, fields=False):
+    # 원문에서 범위를 모아 한 번만 가린다. 키 일부가 먼저 지워져 나머지가 남지 않게 한다.
+    spans = [m.span() for m in _CREDENTIAL_TOKEN.finditer(text)]
+    for match in _QUERY_CREDENTIAL.finditer(text):
+        spans.append((match.end(match.lastindex), match.end()))
+    for match in re.finditer(r"(?i)\bBearer\s+([A-Za-z0-9._~+/:@%=-]+)", text):
+        spans.append(match.span(1))
+    for match in _BASIC_CREDENTIAL.finditer(text):
+        # Basic으로 시작하는 설명이나 모델 별칭은 그대로 둔다.
+        try:
+            token = match[2]
+            decoded = b64decode(token, validate=True)
+            if b":" in decoded or token.endswith("=") or (decoded.isascii() and decoded.decode().isprintable()):
+                spans.append(match.span(2))
+        except ValueError:
+            pass
+    if fields:
+        spans.extend((m.end(1), m.end()) for m in _CREDENTIAL_ASSIGNMENT.finditer(text))
     for secret in credentials:
-        if len(secret) >= 8:
-            text = text.replace(secret, replacement)
-        elif secret:
-            # 짧은 로컬 키가 일반 단어 안에 들어 있어도 진단 문장을 보존한다.
-            text = re.sub(rf"(?<![A-Za-z0-9_-]){re.escape(secret)}(?![A-Za-z0-9_-])", replacement, text)
-    text = re.sub(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+", rf"\1{replacement}", text)
-    return re.sub(r"\bsk-[A-Za-z0-9_-]{16,}", replacement, text)
+        if not secret or secret not in text:
+            continue
+        pattern = re.escape(secret)
+        if len(secret) < 8:
+            # 더미 키와 같은 공급자명·모델 버전은 보존한다. 인증 필드와 헤더는 별도로 가린다.
+            dummy = secret.casefold() in _LOCAL_DUMMY_KEYS
+            if dummy and text == secret:
+                continue
+            letters = "A-Za-z0-9_./:@-" if dummy else "A-Za-z0-9_-"
+            pattern = rf"(?<![{letters}]){pattern}(?![{letters}])"
+        spans.extend(m.span() for m in re.finditer(pattern, text))
+    if not spans:
+        return text
+    chunks, offset = [], 0
+    for start, end in sorted(spans):
+        if start >= offset:
+            chunks.extend((text[offset:start], replacement))
+        offset = max(offset, end)
+    return "".join(chunks) + text[offset:]
 
 
 def contains_log_credentials(text: str) -> bool:
     """기존 로그를 공유할 때도 설정된 키와 인증 표기를 다시 검사한다."""
-    # Basic으로 시작하는 모델 별칭은 실제 사용자명:비밀번호 인코딩일 때만 제외한다.
-    for token in re.findall(r"\bBasic\s+([A-Za-z0-9+/]+={0,2})", text, re.IGNORECASE):
-        try:
-            if b":" in b64decode(token, validate=True):
-                return True
-        except ValueError:
-            pass
     return (_CREDENTIAL_REDACTION in text or _CREDENTIAL_ASSIGNMENT.search(text) is not None
-            or _CREDENTIAL_TOKEN.search(text) is not None or _mask_credentials(text, _secrets, "") != text)
+            or _mask_credentials(text, _secrets, "") != text)
 
 
 def http_error_text_redactor(url, headers, images, sent_request):
     """실제 요청에 실린 인증 값과 이미지에 맞춰 응답 문자열을 가린다."""
     credentials = set(_secrets)
-    for source in (headers, getattr(sent_request, "headers", {})):
+    for source in (headers or {}, getattr(sent_request, "headers", None) or {}):
         for name, value in source.items():
             if _CREDENTIAL_FIELD.fullmatch(name) and isinstance(value, str) and value:
                 credentials.add(value)
@@ -151,8 +184,7 @@ def http_error_text_redactor(url, headers, images, sent_request):
     ordered = sorted(credentials, key=len, reverse=True)
 
     def redact(text):
-        text = _CREDENTIAL_ASSIGNMENT.sub(r"\1[…]", text)
-        text = _mask_credentials(text, ordered, "[…]")
+        text = _mask_credentials(text, ordered, "[…]", fields=True)
         text = re.sub(r"data:image/[\w.+-]+;base64,[A-Za-z0-9+/=_-]+", "[…]", text, flags=re.IGNORECASE)
         if not images:
             return text
@@ -200,6 +232,10 @@ def _clean(value, redact_text=None):
             name = redact_text(key) if redact_text else key
             if _CREDENTIAL_FIELD.fullmatch(key) and (redact_text is None or isinstance(item, str)):
                 result[name] = _CREDENTIAL_REDACTION
+            elif redact_text is None and name in {
+                "error_message", "traceback", "original_error_message", "original_traceback",
+            } and isinstance(item, str):
+                result[name] = _mask_credentials(item, _secrets, _CREDENTIAL_REDACTION, fields=True)
             elif redact_text is None and (name in {"inline_data", "inlineData", "thought_signature", "thoughtSignature"}
                                           or (name == "data" and value.get("type") == "base64")):
                 result[name] = "[바이너리 첨부 생략]"
