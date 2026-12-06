@@ -1,5 +1,7 @@
 # ENE Mood Engine V3 Implementation Plan
 
+2026-12-06부터는 완성된 첫 답변의 기분 분석 오류만으로 API를 다시 호출하지 않는다. 일반·우려 등급의 태도는 즉시 보정하고 잘못된 분석은 제거한다. 아래 계획에 기록된 태도 재시도는 현재 긴급 등급의 태도 불일치에만 적용한다.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** ENE가 최근 여러 사건의 정서 잔향과 장기 관계를 시간축에 맞게 유지하면서도, 일반 요청에서는 상태에 따른 자율적 거리 두기·제한·거절을 표현하고 응급·통제권·위험 작업 정책은 항상 보존하는 Mood Engine V3를 구축한다.

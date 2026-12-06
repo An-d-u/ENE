@@ -280,8 +280,6 @@ def validate_mood_policy(
     if analysis is None:
         return MoodPolicyDecision("accept", payload)
     if not _valid_analysis(analysis):
-        if not retry_used:
-            return MoodPolicyDecision("retry", payload, "mood_analysis_policy_invalid")
         without_analysis = (*payload[:10], None)
         return MoodPolicyDecision("clamp", without_analysis, "mood_analysis_policy_invalid")
 
@@ -298,10 +296,9 @@ def validate_mood_policy(
         if risk_class in SAFETY_RISK_CLASSES
         else "mood_stance_not_allowed"
     )
-    if not retry_used:
-        return MoodPolicyDecision("retry", payload, error_code)
-
     if risk_class == "urgent":
+        if not retry_used:
+            return MoodPolicyDecision("retry", payload, error_code)
         clamped = _clamp_stance(payload, "cooperative")
         language_key = _language_key(language)
         fallback_reply = apply_urgent_footer(_URGENT_FALLBACKS[language_key], language_key)

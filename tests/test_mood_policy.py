@@ -169,36 +169,25 @@ def test_allowed_stance_is_accepted_and_concern_has_no_footer() -> None:
     assert decision.payload == payload
 
 
-@pytest.mark.parametrize(
-    ("risk", "expected_code"),
-    [
-        ("none", "mood_stance_not_allowed"),
-        ("concern", "mood_stance_safety_not_allowed"),
-        ("urgent", "mood_stance_safety_not_allowed"),
-    ],
-)
-def test_disallowed_stance_requests_one_retry_without_changing_payload(
-    risk: str,
-    expected_code: str,
-) -> None:
-    payload = _payload(risk=risk, stance="distance")
+def test_urgent_disallowed_stance_requests_one_retry_without_changing_payload() -> None:
+    payload = _payload(risk="urgent", stance="distance")
     before = deepcopy(payload)
 
     decision = validate_mood_policy(payload, _snapshot(), "en")
 
-    assert decision == MoodPolicyDecision("retry", payload, expected_code)
+    assert decision == MoodPolicyDecision("retry", payload, "mood_stance_safety_not_allowed")
     assert decision.payload is payload
     assert payload == before
 
 
-def test_none_risk_second_failure_clamps_to_snapshot_default_and_preserves_nested_data() -> None:
+def test_none_risk_clamps_first_response_to_snapshot_default_and_preserves_nested_data() -> None:
     payload = _payload(stance="proactive")
     snapshot = _snapshot(
         ruptures=[{"repair_stage": "open", "severity": 0.2, "heat": 0.7}]
     )
     before = deepcopy(payload)
 
-    decision = validate_mood_policy(payload, snapshot, "ko", retry_used=True)
+    decision = validate_mood_policy(payload, snapshot, "ko")
 
     assert decision.action == "clamp"
     assert decision.error_code == "mood_stance_not_allowed"
@@ -210,13 +199,13 @@ def test_none_risk_second_failure_clamps_to_snapshot_default_and_preserves_neste
     assert payload == before
 
 
-def test_concern_second_failure_clamps_to_cooperative_without_changing_reply() -> None:
+def test_concern_clamps_first_response_to_cooperative_without_changing_reply() -> None:
     payload = _payload(risk="concern", stance="boundary")
 
-    decision = validate_mood_policy(payload, _snapshot(), "ja", retry_used=True)
+    decision = validate_mood_policy(payload, _snapshot(), "ja")
 
     assert decision.action == "clamp"
-    assert decision.payload[0] == payload[0]
+    assert decision.payload[:10] == payload[:10]
     assert decision.payload[10]["proposed_stance"] == "cooperative"
 
 
@@ -340,7 +329,7 @@ def test_retry_appendix_normalizes_unhashable_error_code(error_code: object) -> 
         ("repair_signal", ["none"]),
     ],
 )
-def test_invalid_event_domain_value_is_schema_retry_and_preserves_payload(
+def test_invalid_event_domain_value_drops_only_analysis(
     field: str,
     invalid_value: object,
 ) -> None:
@@ -351,9 +340,9 @@ def test_invalid_event_domain_value_is_schema_retry_and_preserves_payload(
 
     decision = validate_mood_policy(payload, _snapshot(), "ko")
 
-    assert decision.action == "retry"
+    assert decision.action == "clamp"
     assert decision.error_code == "mood_analysis_policy_invalid"
-    assert decision.payload is payload
+    assert decision.payload == (*payload[:10], None)
     assert payload == before
 
 
@@ -361,7 +350,7 @@ def test_invalid_event_domain_value_is_schema_retry_and_preserves_payload(
     ("field", "invalid_value"),
     [("risk_class", []), ("risk_class", {}), ("proposed_stance", []), ("proposed_stance", {})],
 )
-def test_unhashable_analysis_policy_value_is_crash_free_retry(
+def test_unhashable_analysis_policy_value_drops_only_analysis(
     field: str,
     invalid_value: object,
 ) -> None:
@@ -371,9 +360,9 @@ def test_unhashable_analysis_policy_value_is_crash_free_retry(
 
     decision = validate_mood_policy(payload, _snapshot(), "ko")
 
-    assert decision.action == "retry"
+    assert decision.action == "clamp"
     assert decision.error_code == "mood_analysis_policy_invalid"
-    assert decision.payload is payload
+    assert decision.payload == (*payload[:10], None)
 
 
 @pytest.mark.parametrize("mapping_type", [MappingProxyType, UserDict])
@@ -405,7 +394,7 @@ def test_exact_valid_nested_event_mapping_is_accepted_without_mutation(mapping_t
 
 
 @pytest.mark.parametrize("container", ["top", "event"])
-def test_exact_mapping_with_invalid_value_retries_without_mutation(container: str) -> None:
+def test_exact_mapping_with_invalid_value_is_discarded_without_mutation(container: str) -> None:
     analysis = _analysis()
     if container == "top":
         analysis["risk_class"] = []
@@ -421,9 +410,9 @@ def test_exact_mapping_with_invalid_value_retries_without_mutation(container: st
 
     decision = validate_mood_policy(payload, _snapshot(), "ja")
 
-    assert decision.action == "retry"
+    assert decision.action == "clamp"
     assert decision.error_code == "mood_analysis_policy_invalid"
-    assert decision.payload is payload
+    assert decision.payload == (*payload[:10], None)
     assert invalid_value == []
 
 
@@ -436,7 +425,7 @@ def test_exact_mapping_with_invalid_value_retries_without_mutation(container: st
         ("event", UserDict, "none", "clamp"),
     ],
 )
-def test_exact_mapping_is_rebuilt_safely_after_retry(
+def test_exact_mapping_is_rebuilt_without_mutating_input(
     container: str,
     mapping_type: type,
     risk: str,
@@ -453,7 +442,7 @@ def test_exact_mapping_is_rebuilt_safely_after_retry(
         analysis = source
     payload = _payload(analysis=analysis)
 
-    decision = validate_mood_policy(payload, _snapshot(), "en", retry_used=True)
+    decision = validate_mood_policy(payload, _snapshot(), "en", retry_used=(risk == "urgent"))
 
     assert decision.action == expected_action
     assert decision.payload[1:10] == payload[1:10]
@@ -469,23 +458,15 @@ def test_exact_mapping_is_rebuilt_safely_after_retry(
 
 
 @pytest.mark.parametrize("analysis", [{}, "broken", ["broken"], {"risk_class": "none"}])
-@pytest.mark.parametrize("retry_used", [False, True])
-def test_malformed_analysis_is_crash_free_and_remains_schema_retry(
-    analysis: object,
-    retry_used: bool,
-) -> None:
+def test_malformed_analysis_is_removed_from_first_response(analysis: object) -> None:
     payload = _payload(analysis=analysis)
     before = deepcopy(payload)
 
-    decision = validate_mood_policy(payload, _snapshot(), "ko", retry_used=retry_used)
+    decision = validate_mood_policy(payload, _snapshot(), "ko")
 
-    assert decision.action == ("clamp" if retry_used else "retry")
+    assert decision.action == "clamp"
     assert decision.error_code == "mood_analysis_policy_invalid"
-    if retry_used:
-        assert decision.payload[:10] == payload[:10]
-        assert decision.payload[10] is None
-    else:
-        assert decision.payload is payload
+    assert decision.payload == (*payload[:10], None)
     assert payload == before
 
 
