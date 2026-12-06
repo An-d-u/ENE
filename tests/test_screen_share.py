@@ -16,6 +16,17 @@ def capture(monkeypatch):
         starts = 0
         stops = 0
         reads = 0
+        wake = 1
+        unlocked = True
+
+        def interactive(self):
+            return self.state != "locked"
+
+        def last_wake(self):
+            return self.wake
+
+        def session_unlocked(self):
+            return self.unlocked
 
         def status(self, target):
             return self.state
@@ -176,6 +187,95 @@ def test_overlapping_session_lock_and_sleep_block_capture_until_target_rechecked
     assert not share.can_send(epoch) and frame.read() is None
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_resume_retries_transient_window_surface_without_restarting_on_duplicate_wakes(capture, monkeypatch, recovers):
+    from src.core import screen_share as mod
+
+    share, api, _ = capture
+    clock = [100.0]
+    monkeypatch.setattr(mod, "monotonic", lambda: clock[0], raising=False)
+    share.choose(None)
+    share.set_modes(True, False)
+    epoch, notify, factory = share.generation, share._events.notify, mod._WindowStream
+    notify(0x0218, 4)
+    attempts = []
+
+    def start(target, failed):
+        attempts.append(failed)
+        if not recovers or len(attempts) == 1:
+            raise RuntimeError("합성 표면 준비 중")
+        return factory(target, failed)
+
+    monkeypatch.setattr(mod, "_WindowStream", start)
+    notify(0x0218, 18)
+    notify(0x0218, 7)
+    assert share.title and share.snapshot() is None and len(attempts) == 1
+    assert not share.can_send(share.generation) and not share.can_send(epoch) and not api.reads
+    clock[0] += 0.6
+    assert (share.snapshot() is not None) == recovers and len(attempts) == 2
+    attempts[0]()  # 폐기된 시도의 비동기 오류
+    if recovers:
+        notify(0x0218, 7)
+        assert share.snapshot() is not None and api.starts == 2 and not share.error
+    else:
+        clock[0] += 10
+        assert share.snapshot() is None and not share.title and share.error == "capture_unavailable"
+
+
+@pytest.mark.parametrize("reason", ["sleep", "lock"])
+def test_lost_resume_needs_native_recovery_and_an_interactive_desktop(capture, monkeypatch, reason):
+    from src.core import screen_share as mod
+
+    share, api, _ = capture
+    clock = [100.0]
+    monkeypatch.setattr(mod, "monotonic", lambda: clock[0], raising=False)
+    share.choose(None)
+    share.set_modes(True, False)
+    epoch = share.generation
+    share._events.notify(0x0218 if reason == "sleep" else 0x02B1, 4 if reason == "sleep" else 7)
+    assert share.snapshot() is None
+    api.unlocked = False
+    clock[0] += 10
+    assert share.snapshot() is None and not api.reads
+    api.state = "locked"
+    api.wake += 1
+    api.unlocked = True
+    assert share.snapshot() is None and not api.reads
+    api.state = "ready"
+    assert share.snapshot() is not None and not share.can_send(epoch)
+
+
+def test_relock_while_the_capture_backend_opens_discards_the_new_stream(capture, monkeypatch):
+    from src.core import screen_share as mod
+    share, api, _ = capture
+    share.choose(None)
+    share.set_modes(True, False)
+    notify, factory = share._events.notify, mod._WindowStream
+    notify(0x02B1, 7)
+
+    def start(target, failed):
+        notify(0x02B1, 7)
+        return factory(target, failed)
+
+    monkeypatch.setattr(mod, "_WindowStream", start)
+    notify(0x02B1, 8)
+    assert api.stops == api.starts == 2 and share.snapshot() is None and not api.reads
+
+
+def test_window_stream_releases_the_qt_window_wrapper():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from PyQt6 import sip
+    from PyQt6.QtCore import QCoreApplication, QEvent
+    from PyQt6.QtGui import QWindow
+    from src.core.screen_share import _WindowStream
+
+    window = QWindow()
+    _WindowStream.close(SimpleNamespace(capture=Mock(), session=Mock(), window=window))
+    QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(window)
+
+
 @pytest.mark.parametrize("code", [2, 4, 6])
 def test_disconnect_or_logoff_while_paused_ends_sharing(capture, code):
     share, api, _ = capture
@@ -318,6 +418,26 @@ def test_mixed_dpi_resolves_physical_displays_and_composes_checked_frames(monito
     assert [image.pixelColor(x, image.height() // 2) for x in (0, 640, 1279)] == [
         QColor("red"), QColor("black"), QColor("blue")]
     assert [s.calls for s in screens] == [1, 0, 1]
+
+
+def test_neighbor_scale_does_not_hide_displays_with_distinct_native_origins(monitor_layout):
+    api, screens = monitor_layout(
+        ("고해상도 화면", (-3840, 0, 1920, 1080), 2, (-3840, 0, 3840, 2160), "red"),
+        ("보조 화면", (1920, 0, 1920, 1080), 1, (1920, 0, 1920, 1080), "green"),
+        ("보조 화면", (3840, 0, 1920, 1080), 1, (3840, 0, 1920, 1080), "blue"))
+    assert [(m.handle, m.screen) for m in api.options()] == list(enumerate(screens, 1))
+
+
+@pytest.mark.parametrize(("right_x", "handles"), [(3840, (1, 2, 3)), (6400, (1,))])
+def test_same_sized_panels_require_a_consistent_capture_mapping(monitor_layout, right_x, handles):
+    from src.core.screen_monitors import MonitorSelection
+    rows = [(0, 2, 0, "red"), (960, 2, 1920, "green"), (1920, 1, right_x, "blue")]
+    api, _ = monitor_layout(*[("합성 패널", (x, 0, 1920 // ratio, 1080 // ratio), ratio,
+                               (native_x, 0, 1920, 1080), color) for x, ratio, native_x, color in rows])
+    available = api.options()
+    assert tuple(m.handle for m in available) == handles
+    for monitor in available:
+        assert MonitorSelection((monitor,)).image().pixelColor(0, 0) == QColor(rows[monitor.handle - 1][-1])
 
 
 def test_monitor_names_or_positions_must_identify_one_device(monitor_layout):

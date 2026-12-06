@@ -7,7 +7,9 @@ from ctypes import wintypes as wt
 from dataclasses import dataclass, field
 import os
 import sys
+from struct import Struct
 from threading import Lock
+from time import monotonic
 
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QGuiApplication, QImage, QWindow
@@ -16,6 +18,12 @@ from PyQt6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QListWidget, QLi
 
 from .i18n import tr
 from .screen_monitors import Monitor, MonitorSelection, WindowsMonitors
+
+
+# WTSINFOEXW의 Level 뒤에는 64비트 정렬 union이 온다. ID·연결 상태·잠금 상태까지만 읽는다.
+_WTS_INFO_PREFIX = Struct("@I0QIII")
+_RETRY_INTERVAL = 0.5
+_RESUME_GRACE = 2.5
 
 
 @dataclass(frozen=True)
@@ -43,6 +51,8 @@ class _Windows:
             fn.argtypes, fn.restype = args, result
             return fn
 
+        self.power_info = bind(ctypes.WinDLL("powrprof"), "CallNtPowerInformation", wt.LONG,
+                               ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, wt.DWORD)
         self.enum = bind(user, "EnumWindows", wt.BOOL, self.callback, wt.LPARAM)
         self.owner = bind(user, "GetWindowThreadProcessId", wt.DWORD, wt.HWND, ptr(wt.DWORD))
         self.visible = bind(user, "IsWindowVisible", wt.BOOL, wt.HWND)
@@ -86,6 +96,24 @@ class _Windows:
             return bool(data.value and size.value == 4 and wt.DWORD.from_address(data.value).value == 0)
         finally:
             self.free(data)
+
+    def session_unlocked(self):
+        data, size = ctypes.c_void_p(), wt.DWORD()
+        if not self.query_session(None, 0xFFFFFFFF, 25, ctypes.byref(data), ctypes.byref(size)):
+            return False
+        try:
+            if not data.value or size.value < _WTS_INFO_PREFIX.size:
+                return False
+            level, _, state, flags = _WTS_INFO_PREFIX.unpack(ctypes.string_at(data, _WTS_INFO_PREFIX.size))
+            return level == 1 and state == 0 and flags == 1
+        finally:
+            self.free(data)
+
+    def last_wake(self):
+        ticks = ctypes.c_uint64()
+        if self.power_info(14, None, 0, ctypes.byref(ticks), ctypes.sizeof(ticks)) == 0:
+            return ticks.value
+        return None
 
     def eligible(self, hwnd):
         if not self.visible(hwnd) or self.root(hwnd, 2) != hwnd:
@@ -270,6 +298,7 @@ class _WindowStream:
             raise RuntimeError("선택한 창을 열 수 없습니다.")
         selected = QCapturableWindow(self.window)
         if not selected.isValid():
+            self.window.deleteLater()
             raise RuntimeError("선택한 창이 닫혔습니다.")
         self.session = QMediaCaptureSession()
         self.capture = QWindowCapture(self.session)
@@ -291,6 +320,7 @@ class _WindowStream:
         self.session.setWindowCapture(None)
         self.session.setVideoSink(None)
         self.session.deleteLater()
+        self.window.deleteLater()
 
 
 class ScreenShare(QObject):
@@ -302,7 +332,8 @@ class ScreenShare(QObject):
         self._api = _Windows()
         self._target = self._stream = self._events = None
         self._paused = self.question = self.observe = False
-        self._session_blocks = set()
+        self._session_blocks = {}
+        self._resume_until = self._retry_after = 0.0
         self._epoch_lock = Lock()
         self._pause_pending.connect(self._finish_pause, Qt.ConnectionType.QueuedConnection)
         self._observation_allowed = True
@@ -350,12 +381,13 @@ class ScreenShare(QObject):
         if stream:
             stream.close()
 
-    def _mark_paused(self, generation):
+    def _mark_paused(self, generation, *, transition=False):
         # 전송 스레드가 먼저 잠금을 봐도 GUI가 복구되기 전에 이전 세대를 즉시 폐기한다.
         with self._epoch_lock:
-            if self._target is None or self._paused or generation != self.generation:
+            if self._target is None or generation != self.generation or (self._paused and not transition):
                 return False
             self._paused = True
+            self._resume_until = self._retry_after = 0.0
             self.generation += 1
             return True
 
@@ -364,37 +396,65 @@ class ScreenShare(QObject):
             self._close_stream()
             self.changed.emit()
 
-    def _pause_capture(self):
-        if self._mark_paused(self.generation) or (self._paused and self._stream):
+    def _pause_capture(self, *, transition=False):
+        self._resume_until = self._retry_after = 0.0
+        if self._mark_paused(self.generation, transition=transition) or (self._paused and self._stream):
             self._finish_pause()
 
     def _session_changed(self, reason, blocked):
         if self._target is None:
             self.generation += 1  # 대상 선택 창이 열린 사이의 전환도 무효화한다.
             return
-        if blocked:
-            self._session_blocks.add(reason)
-        elif blocked is False:
-            self._session_blocks.discard(reason)
-        self._pause_capture()
         if blocked is False:
-            self.validate()
+            if reason in self._session_blocks:
+                del self._session_blocks[reason]
+                self.validate()
+            return
+        if blocked:
+            if reason in self._session_blocks:
+                return
+            self._session_blocks[reason] = None if reason == "sleep" else monotonic() + _RETRY_INTERVAL
+        self._pause_capture(transition=True)
+        if reason == "sleep" and reason in self._session_blocks:
+            self._session_blocks[reason] = self._api.last_wake()
+
+    def _session_blocked(self):
+        if self._session_blocks and self._api.interactive():
+            # 두 알림 사이에도 입력 데스크톱은 잠시 활성일 수 있다. OS가 확인한 복귀만 인정한다.
+            if ("lock" in self._session_blocks and monotonic() >= self._session_blocks["lock"]
+                    and self._api.session_unlocked()):
+                del self._session_blocks["lock"]
+            previous = self._session_blocks.get("sleep")
+            if previous is not None and (wake := self._api.last_wake()) is not None and wake > previous:
+                del self._session_blocks["sleep"]
+        return bool(self._session_blocks)
 
     def _start_stream(self):
         epoch = self.generation
 
         def failed(*_):
             if epoch == self.generation:
-                if self._api.status(self._target) in {"locked", "minimized"}:
-                    self._pause_capture()
+                state = self._api.status(self._target)
+                if epoch != self.generation:
                     return
-                self.stop()
-                self.error = "capture_unavailable"
-                self.changed.emit()
+                if state in {"locked", "minimized"}:
+                    self._pause_capture()
+                elif state != "ready":
+                    self.stop()
+                elif monotonic() < self._resume_until:
+                    with self._epoch_lock:
+                        self._paused = True
+                        self.generation += 1
+                    self._retry_after = monotonic() + _RETRY_INTERVAL
+                    self._finish_pause()
+                else:
+                    self.stop()
+                    self.error = "capture_unavailable"
+                    self.changed.emit()
 
         try:
             stream = _WindowStream(self._target, failed)
-            if epoch == self.generation:
+            if epoch == self.generation and not self._session_blocks:
                 self._stream = stream
             else:
                 stream.close()
@@ -423,7 +483,7 @@ class ScreenShare(QObject):
 
     def validate(self) -> bool:
         """GUI에서 만료된 캡처를 폐기하고 복원된 창에는 새 스트림을 연다."""
-        if self._target is None or self._session_blocks:
+        if self._target is None or self._session_blocked():
             return False
         epoch = self.generation
         state = self._api.status(self._target)
@@ -440,21 +500,27 @@ class ScreenShare(QObject):
                 return False
         if self._paused:
             self._close_stream()
-            with self._epoch_lock:
-                if self.generation != epoch:
-                    return False
-                self._paused = False
-            self.changed.emit()
         if not self.question and not (self.observe and self._observation_allowed):
             if self._stream:
                 self.generation += 1
                 self._close_stream()
             return False
-        if isinstance(self._target, MonitorSelection):
-            return True
-        if not self._stream:
+        if not isinstance(self._target, MonitorSelection) and not self._stream:
+            now = monotonic()
+            if now < self._retry_after:
+                return False
+            if self._paused and not self._resume_until:
+                self._resume_until = now + _RESUME_GRACE
             self._start_stream()
-        return bool(self._stream)
+            if not self._stream:
+                return False
+        if self._paused:
+            with self._epoch_lock:
+                if self.generation != epoch:
+                    return False
+                self._paused = False
+            self.changed.emit()
+        return True
 
     def can_send(self, generation: int) -> bool:
         """전송 직전의 중단은 즉시 반영하고 Qt 스트림 정리는 GUI에 맡긴다."""
@@ -481,6 +547,7 @@ class ScreenShare(QObject):
             image = self._stream.image()
         if image is None or image.isNull() or not self.can_send(generation):
             return None
+        self._resume_until = self._retry_after = 0.0
         if max(image.width(), image.height()) > 1280:
             return image.scaled(1280, 1280, Qt.AspectRatioMode.KeepAspectRatio,
                                 Qt.TransformationMode.SmoothTransformation)
@@ -495,6 +562,7 @@ class ScreenShare(QObject):
         self.observe_epoch += int(self.observe)
         self.question = self.observe = False
         self._session_blocks.clear()
+        self._resume_until = self._retry_after = 0.0
         self.error = ""
         self._timer.stop()
         self._close_stream()
