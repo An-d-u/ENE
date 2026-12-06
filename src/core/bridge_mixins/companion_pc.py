@@ -208,7 +208,7 @@ class CompanionPCBridgeMixin:
                     and self.chat_state.request_ledger.lookup(ref.key) is None):
                 result = AdmissionResult(ref, "rejected", code="stale_session")
             elif file_command:
-                result = self._submit_pc_file_command(ref, text)
+                result = self._submit_pc_file_command(ref, text, self._capture_life_received_at())
             else:
                 result = self.submit_chat_request(
                     text.strip() or ("첨부한 자료를 확인해 줘." if attachments else ""),
@@ -232,7 +232,7 @@ class CompanionPCBridgeMixin:
             if voice_token is not None:
                 self.discard_screen_voice(voice_token)
 
-    def _submit_pc_file_command(self, ref, text):
+    def _submit_pc_file_command(self, ref, text, received_at):
         """파일 명령은 PC에서만 실행하고 사용자 원문은 공개 기록에 넣지 않는다."""
 
         def reject(code):
@@ -289,6 +289,7 @@ class CompanionPCBridgeMixin:
             "attachments": [],
         }
         ledger.mark_accepted(ref.key, message["id"])
+        self._note_life_activity(received_at, existing_chat_only=True)
         self._publish_pc_only_message(message)
         self._emit_companion_request_status(ref)
         try:

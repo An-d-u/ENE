@@ -365,20 +365,28 @@ def test_claim_complete_failure_keeps_record_for_startup_reconciliation(
         assert reconciled["active_anchor"] is None
 
 
-def test_message_before_threshold_closes_gate_without_consuming_anchor(
+def test_early_chat_keeps_the_exit_anchor_during_a_later_running_idle_gap(
     resumed_session, session_path
 ):
-    with resumed_session(STOPPED_AT + timedelta(minutes=30)) as bridge:
+    early = STOPPED_AT + timedelta(minutes=30)
+    with resumed_session(early) as bridge:
         bridge.send_to_ai("아직 이른 합성 요청")
+        assert not LifeWorker.instances
+        restart_anchor = _read_session(session_path)["active_anchor"]
+        assert restart_anchor is not None
         bridge._capture_life_received_at = lambda: RETURNED_AT
         bridge.send_to_ai("같은 실행의 늦은 합성 요청")
 
-        assert LifeWorker.instances == []
-        assert bridge._start_ai_worker.call_count == 2
+        worker, = LifeWorker.instances
+        assert worker.request.inactive_started_at == early
+        assert bridge._start_ai_worker.call_count == 1
         assert bridge.life_record_state.life_gate_open is False
         persisted = _read_session(session_path)
-        assert persisted["active_anchor"] is not None
-        assert persisted["generation_claim"] is None
+        assert persisted["active_anchor"] == restart_anchor
+        assert persisted["generation_claim"]["idle_started_at"] == early.isoformat()
+        _finish(worker, error_code="synthetic_failure")
+        assert bridge._start_ai_worker.call_count == 2
+        assert _read_session(session_path)["active_anchor"] == restart_anchor
 
 
 @pytest.mark.parametrize(

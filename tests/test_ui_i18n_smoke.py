@@ -1031,12 +1031,12 @@ def test_settings_dialog_renders_goal_items_and_calls_bridge_handlers(make_setti
 
 
 @pytest.mark.parametrize(("language", "tab", "label", "meaning"), [
-    ("ko", "감지·기록", "세션 종료 후 최소 시간:", ("승인·저장된 요약", "세션이 종료된 시점부터", "첫 일반 메시지")),
-    ("en", "Detection & logs", "Minimum time after session end:",
-     ("approved, saved summary", "from the end of a session", "first normal message")),
-    ("ja", "検知・記録", "セッション終了後の最小時間:", ("承認・保存された要約", "セッションが終了した時点から", "最初の通常メッセージ")),
+    ("ko", "감지·기록", "최소 비활성 시간:", ("마지막 일반 메시지", "승인·저장된 요약", "첫 일반 메시지")),
+    ("en", "Detection & logs", "Minimum inactive time:",
+     ("last chat message", "approved, saved summary", "first normal message")),
+    ("ja", "検知・記録", "最小不在時間:", ("最後の通常メッセージ", "承認・保存された要約", "最初の通常メッセージ")),
 ])
-def test_life_record_settings_describe_summary_anchored_timing(open_localized_settings, language, tab, label, meaning):
+def test_life_record_settings_describe_restart_and_in_session_timing(open_localized_settings, language, tab, label, meaning):
     dialog = open_localized_settings(ui_language=language)
     dialog.focus_section("behavior")
     _select_visible_tab(dialog, tab)

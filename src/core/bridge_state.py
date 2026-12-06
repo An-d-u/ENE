@@ -4,6 +4,7 @@ WebBridge의 런타임 상태를 도메인별 객체로 묶는다.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
 from typing import Any, Literal
 
@@ -203,6 +204,7 @@ class LifeRecordBridgeState:
     prior_token_usage: Any = None
     generation_claim: Any = None
     generation_claim_operation_id: int | None = None
+    last_chat_activity_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if (

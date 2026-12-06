@@ -135,7 +135,7 @@ def test_model_output_parses_exact_contract_and_canonicalizes_seconds():
         (lambda value: value["entries"][0].update(place=" "), "invalid_text"),
         (lambda value: value["ending_state"].update(extra=True), "extra_field"),
         (lambda value: value["ending_state"].update(summary=""), "invalid_text"),
-        (lambda value: value["ending_state"].update(place="다른 장소"), "invalid_ending_state"),
+        (lambda value: value["ending_state"].update(place=" "), "invalid_text"),
     ],
 )
 def test_model_output_rejects_shape_and_text_violations(mutation, code):
@@ -162,26 +162,73 @@ def test_parser_only_strips_an_exact_json_code_fence(raw, valid):
         (
             lambda start, end: [
                 _entry(start, start + timedelta(minutes=20)),
-                _entry(start + timedelta(minutes=21), end),
+                _entry(start + timedelta(minutes=25, seconds=1), end),
             ],
             "gap",
         ),
         (
             lambda start, end: [
-                _entry(start, start + timedelta(minutes=21)),
+                _entry(start, start + timedelta(minutes=25, seconds=1)),
                 _entry(start + timedelta(minutes=20), end),
             ],
             "overlap",
         ),
         (lambda start, end: [_entry(end, start)], "invalid_range"),
-        (lambda start, end: [_entry(start - timedelta(seconds=1), end)], "out_of_range"),
-        (lambda start, end: [_entry(start, end - timedelta(seconds=1))], "out_of_range"),
+        (lambda start, end: [_entry(start, start)], "invalid_range"),
+        (lambda start, end: [_entry(start - timedelta(minutes=5, seconds=1), end)], "out_of_range"),
+        (lambda start, end: [_entry(start, end - timedelta(minutes=5, seconds=1))], "out_of_range"),
+        (lambda start, end: [
+            _entry(start + timedelta(minutes=2), start + timedelta(minutes=4)),
+            _entry(start + timedelta(minutes=1), end),
+        ], "invalid_range"),
+        (lambda start, end: [
+            _entry(start - timedelta(minutes=5), start), _entry(start, end),
+        ], "invalid_range"),
     ],
 )
 def test_model_output_rejects_invalid_utc_continuity(entries, code):
     value = _output()
     value["entries"] = entries(START, END)
     _assert_code(code, _parse, value)
+
+
+@pytest.mark.parametrize("drift", [timedelta(minutes=5), -timedelta(minutes=5)])
+def test_model_output_repairs_five_minute_drift_at_host_and_internal_boundaries(drift):
+    middle = START + timedelta(minutes=30)
+    value = _output()
+    value["entries"] = [_entry(START + drift, middle), _entry(middle + drift, END - drift)]
+
+    left, right = _parse(value).entries
+
+    assert left.started_at == START and right.ended_at == END
+    assert min(middle, middle + drift) <= left.ended_at <= max(middle, middle + drift)
+    assert left.ended_at == right.started_at
+
+
+def test_model_output_preserves_a_one_second_entry_inside_a_short_overlap():
+    middle = START + timedelta(minutes=20)
+    later = middle + timedelta(seconds=1)
+    value = _output()
+    value["entries"] = [
+        _entry(START, middle + timedelta(minutes=5)),
+        _entry(middle, later),
+        _entry(later, END),
+    ]
+
+    left, short, right = _parse(value).entries
+
+    assert left.ended_at == short.started_at == middle
+    assert short.ended_at == right.started_at == later
+
+
+def test_model_output_aligns_ending_place_with_last_entry_and_preserves_summary():
+    middle = START + timedelta(minutes=30)
+    value = _output()
+    value["entries"] = [_entry(START, middle), _entry(middle, END, "가상 자료실")]
+
+    ending = _parse(value).ending_state
+
+    assert (ending.place, ending.summary) == ("가상 자료실", value["ending_state"]["summary"])
 
 
 @pytest.mark.parametrize(("stamp", "code"), [
@@ -209,6 +256,22 @@ def test_new_york_accepts_folds_and_rejects_spring_gap_and_wrong_offset():
     wrong = _output(start, end)
     wrong["entries"][0]["started_at"] = "2099-01-02T09:00:00-04:00"
     _assert_code("invalid_timezone_offset", _parse, wrong, start, end, "America/New_York")
+
+
+def test_model_output_repairs_internal_gap_across_new_york_clock_change():
+    start = datetime(2099, 11, 1, 0, 30, tzinfo=NEW_YORK)
+    end = datetime(2099, 11, 1, 2, 30, tzinfo=NEW_YORK)
+    left_end = start.replace(hour=1, minute=58)
+    right_start = end.replace(hour=1, minute=3, fold=1)
+    value = _output(start, end)
+    value["entries"] = [_entry(start, left_end), _entry(right_start, end)]
+
+    left, right = _parse(value, start, end, "America/New_York").entries
+
+    joined = left.ended_at.astimezone(timezone.utc)
+    assert joined == right.started_at.astimezone(timezone.utc)
+    assert left_end.astimezone(timezone.utc) <= joined <= right_start.astimezone(timezone.utc)
+    assert left.ended_at.tzinfo == right.started_at.tzinfo == NEW_YORK
 
 
 def test_stable_id_uses_utc_integer_second_instants():
@@ -255,6 +318,9 @@ def test_store_round_trips_exact_envelope_and_records():
         (lambda envelope: envelope["records"][0].update(extra=True), "extra_field"),
         (lambda envelope: envelope["records"][0].update(id="0" * 64), "invalid_id"),
         (lambda envelope: envelope["records"][0].update(timezone="Invalid/Zone"), "invalid_timezone"),
+        (lambda envelope: envelope["records"][0]["entries"][0].update(
+            started_at=(START + timedelta(seconds=1)).isoformat()), "out_of_range"),
+        (lambda envelope: envelope["records"][0]["ending_state"].update(place="가상 자료실"), "invalid_ending_state"),
         (lambda envelope: envelope["records"][0].update(inactive_start_source="manual"), "invalid_source"),
         (lambda envelope: envelope["records"][0].update(inactive_start_source=[]), "invalid_source"),
         (lambda envelope: envelope["records"][0].update(inactive_start_source={}), "invalid_source"),

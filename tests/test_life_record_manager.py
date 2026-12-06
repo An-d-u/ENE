@@ -115,8 +115,8 @@ def test_dst_day_bounds_are_real_next_midnight_and_end_exclusive(manager, day):
 
 @pytest.mark.parametrize(
     "payload",
-    ["{broken", json.dumps({"version": 1, "records": [{"id": "invalid"}]})],
-    ids=["invalid_json", "invalid_record"],
+    ["{broken", '{"version": 1, "records": {}}', '{"version": 2, "records": []}'],
+    ids=["invalid_json", "invalid_envelope", "unknown_version"],
 )
 def test_bad_store_exposes_read_error_and_rejects_writes(store_path, payload):
     store_path.write_text(payload, encoding="utf-8")
@@ -131,16 +131,55 @@ def test_bad_store_exposes_read_error_and_rejects_writes(store_path, payload):
     assert store_path.read_bytes() == original
 
 
-def test_duplicate_id_store_is_read_error_and_preserved(store_path):
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_no_usable_rows_never_selects_an_invalid_or_duplicate_record(store_path, duplicate):
     record = _hourly()
-    store_path.write_text(json.dumps(life_record_store_to_dict([record, record])), encoding="utf-8")
-    original = store_path.read_bytes()
+    data = life_record_store_to_dict([record, record]) if duplicate else {"version": 1, "records": [None]}
+    original = json.dumps(data).encode()
+    store_path.write_bytes(original)
     manager = LifeRecordManager(store_path)
-
-    assert manager.store_status == "read_error"
-    with pytest.raises(LifeRecordStoreError, match="read_error"):
+    assert (manager.store_status, manager.records, manager.invalid_record_count) == ("partial", (), len(data["records"]))
+    with pytest.raises(LifeRecordStoreError, match="not_latest"):
         manager.replace_latest(record.id, replacement_output(record), record.updated_at)
     assert store_path.read_bytes() == original
+
+
+@pytest.mark.parametrize("operation", ["add", "replace", "backup_error", "backup_mismatch"])
+def test_partial_store_reads_valid_records_and_backs_up_before_writing(store_bridge, monkeypatch, operation):
+    runtime, visible = store_bridge
+    valid, duplicate = _hourly(8), _hourly(9)
+    data = life_record_store_to_dict([valid, duplicate, duplicate])
+    data["records"].insert(1, {"id": "invalid"})
+    original = ("\ufeff" + json.dumps(data, ensure_ascii=False, indent=1) + "\r\n").encode()
+    visible.write_bytes(original)
+
+    manager = LifeRecordManager(runtime)
+    assert manager.records_overlapping_date(date(2099, 6, 1), "Asia/Seoul") == [valid]
+    assert (manager.store_status, manager.invalid_record_count) == ("partial", 3)
+    assert not manager.add(valid)
+    assert visible.read_bytes() == original
+    assert not list(visible.parent.glob("*.bak"))
+    original += b"\n"
+    visible.write_bytes(original)
+    if operation.startswith("backup_"):
+        write = (Mock(side_effect=OSError("가상 백업 실패")) if operation == "backup_error" else
+                 lambda path, data: (visible.parent / path.name).write_bytes(b"{}"))
+        monkeypatch.setattr(app_paths, "write_bytes_data_atomic", write)
+        with pytest.raises(LifeRecordStoreError, match="backup"):
+            manager.add(_hourly(10))
+        assert visible.read_bytes() == original
+        assert manager.records == (valid,)
+        return
+    if operation == "replace":
+        record = manager.replace_latest(valid.id, replacement_output(valid), _at(11))
+        expected = (record,)
+    else:
+        assert manager.add(_hourly(10))
+        expected = (_hourly(10), valid)
+    backup, = visible.parent.glob("*.bak")
+    assert backup.read_bytes() == original
+    restored = LifeRecordManager(runtime)
+    assert (restored.store_status, restored.records) == ("ready", expected)
 
 
 def test_store_visible_missing_and_read_error_never_use_stale_runtime(store_bridge, monkeypatch):

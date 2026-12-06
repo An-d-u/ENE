@@ -443,7 +443,7 @@ def _detection_records(self):
     )
     life_record_layout.addRow(
         self._build_hint_label(
-            "이 시간 이상 비활성 상태였을 때만 다음 첫 대화에서 생활 기록을 만듭니다.",
+            "앱을 켜 둔 동안에는 마지막 일반 메시지나 이후에 쓴 대화 명령부터 이 시간이 지나면 다음 대화에서 생활 기록을 만듭니다. 앱을 다시 열면 승인·저장된 요약이 있는 세션의 종료 시각을 기준으로 빈 대화의 첫 일반 메시지에서 확인합니다.",
             key="settings.behavior.life_records.hint",
         )
     )
