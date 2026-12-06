@@ -1,20 +1,41 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from src.ai.llm_client import GeminiClient
+from tests.privacy_assertions import assert_private, console_output
 
 
-def _combined_output(capsys) -> str:
-    captured = capsys.readouterr()
-    return captured.out + captured.err
+class _UnprintableError(RuntimeError):
+    def __str__(self):
+        print(self.args[0])
+        raise RuntimeError("합성 예외의 문자열 변환을 호출했습니다.")
 
 
-def _legacy_client(response_text: str):
+class HostileProviderError(_UnprintableError):
+    pass
+
+
+class HostileSummaryError(_UnprintableError):
+    pass
+
+
+class HostileHistoryError(_UnprintableError):
+    pass
+
+
+def _client():
     client = GeminiClient.__new__(GeminiClient)
+    client.settings = {}
+    return client
+
+
+def _legacy_client(response_text="", error=None):
+    client = _client()
     response = SimpleNamespace(text=response_text, usage_metadata=None)
-    client.chat = SimpleNamespace(send_message=lambda _contents: response)
+    client.chat = SimpleNamespace(send_message=Mock(return_value=response, side_effect=error))
     client._refresh_chat_session_for_runtime_prompt_if_needed = lambda: None
     client._log_turn_token_usage = lambda _response, label="": None
     client._extract_response_text_or_empty = lambda response, label="": response.text
@@ -22,18 +43,8 @@ def _legacy_client(response_text: str):
 
 
 def test_text_turn_logs_omit_prompt_carrier_and_all_parsed_content(capsys):
-    sentinels = {
-        "prompt": "SYNTHETIC-GEMINI-PRIVATE-PROMPT",
-        "carrier": "SYNTHETIC-GEMINI-PRIVATE-CARRIER",
-        "reply": "SYNTHETIC-GEMINI-PRIVATE-REPLY",
-        "tts": "SYNTHETIC-GEMINI-PRIVATE-TTS",
-        "event": "SYNTHETIC-GEMINI-PRIVATE-EVENT",
-        "analysis": "SYNTHETIC-GEMINI-PRIVATE-ANALYSIS",
-        "promise": "SYNTHETIC-GEMINI-PRIVATE-PROMISE",
-        "thought": "SYNTHETIC-GEMINI-PRIVATE-THOUGHT",
-        "goal": "SYNTHETIC-GEMINI-PRIVATE-GOAL",
-        "proactive": "SYNTHETIC-GEMINI-PRIVATE-PROACTIVE",
-    }
+    fields = ("prompt", "carrier", "reply", "tts", "event", "analysis", "promise", "thought", "goal", "proactive")
+    sentinels = {key: f"SYNTHETIC-GEMINI-PRIVATE-{key.upper()}" for key in fields}
     client = _legacy_client(sentinels["carrier"])
     client._parse_response = lambda _carrier: (
         sentinels["reply"],
@@ -51,11 +62,7 @@ def test_text_turn_logs_omit_prompt_carrier_and_all_parsed_content(capsys):
     result = client.send_message(sentinels["prompt"])
 
     assert result[0] == sentinels["reply"]
-    combined = _combined_output(capsys)
-    for sentinel in sentinels.values():
-        assert sentinel not in combined
-    assert "category=final_response" in combined
-    assert "event_count=1" in combined
+    assert_private(console_output(capsys), sentinels.values(), contains=("category=final_response", "event_count=1"))
 
 
 def test_empty_response_diagnostics_omit_sdk_repr_and_log_normalized_categories(
@@ -66,8 +73,7 @@ def test_empty_response_diagnostics_omit_sdk_repr_and_log_normalized_categories(
         "finish_message": "SYNTHETIC-GEMINI-PRIVATE-FINISH-MESSAGE",
         "safety": "SYNTHETIC-GEMINI-PRIVATE-SAFETY",
     }
-    client = GeminiClient.__new__(GeminiClient)
-    client.settings = {}
+    client = _client()
     response = SimpleNamespace(
         text=None,
         prompt_feedback=SimpleNamespace(
@@ -85,37 +91,22 @@ def test_empty_response_diagnostics_omit_sdk_repr_and_log_normalized_categories(
 
     assert client._extract_response_text_or_empty(response, label="최종 응답") == ""
 
-    combined = _combined_output(capsys)
-    for sentinel in sentinels.values():
-        assert sentinel not in combined
-    assert "category=empty_response" in combined
-    assert "candidate_count=1" in combined
-    assert "finish_category=max_tokens" in combined
-    assert "block_category=safety" in combined
+    assert_private(console_output(capsys), sentinels.values(), contains=(
+        "category=empty_response", "candidate_count=1", "finish_category=max_tokens", "block_category=safety",
+    ))
 
 
 def test_empty_response_diagnostics_never_invoke_hostile_magic_methods(capsys):
     sentinel = "SYNTHETIC-GEMINI-HOSTILE-MAGIC-METHOD"
 
     class HostileValue:
-        def _fail(self):
+        def _fail(self, *_args):
             print(sentinel)
-            raise RuntimeError("hostile hook")
+            raise RuntimeError("합성 SDK 값이 표시됐습니다.")
 
-        def __repr__(self):
-            return self._fail()
+        __repr__ = __str__ = __len__ = __format__ = _fail
 
-        def __str__(self):
-            return self._fail()
-
-        def __len__(self):
-            return self._fail()
-
-        def __format__(self, _spec):
-            return self._fail()
-
-    client = GeminiClient.__new__(GeminiClient)
-    client.settings = {}
+    client = _client()
     response = SimpleNamespace(
         text=HostileValue(),
         prompt_feedback=HostileValue(),
@@ -123,259 +114,106 @@ def test_empty_response_diagnostics_never_invoke_hostile_magic_methods(capsys):
     )
 
     assert client._extract_response_text_or_empty(response, label=HostileValue()) == ""
-    assert sentinel not in _combined_output(capsys)
+    assert sentinel not in console_output(capsys)
 
 
-def test_provider_exception_log_omits_string_and_traceback_content(capsys):
-    sentinel = "SYNTHETIC-GEMINI-PRIVATE-PROVIDER-EXCEPTION"
-
-    class HostileProviderError(RuntimeError):
-        def __str__(self):
-            print(sentinel)
-            raise RuntimeError("exception string hook")
-
-    client = GeminiClient.__new__(GeminiClient)
-    client.chat = SimpleNamespace(
-        send_message=lambda _message: (_ for _ in ()).throw(
-            HostileProviderError(sentinel)
-        )
-    )
-    client._refresh_chat_session_for_runtime_prompt_if_needed = lambda: None
-    client._log_turn_token_usage = lambda _response, label="": None
-
-    with pytest.raises(HostileProviderError):
-        client.send_message("SYNTHETIC-GEMINI-PRIVATE-ERROR-PROMPT")
-
-    combined = _combined_output(capsys)
-    assert sentinel not in combined
-    assert "SYNTHETIC-GEMINI-PRIVATE-ERROR-PROMPT" not in combined
-    assert "category=provider_error" in combined
-    assert "exception_class=HostileProviderError" in combined
-    assert "Traceback" not in combined
+@pytest.mark.parametrize(("multimodal", "prompt", "error"), [
+    (False, "SYNTHETIC-GEMINI-PRIVATE-ERROR-PROMPT", "SYNTHETIC-GEMINI-PRIVATE-PROVIDER-EXCEPTION"),
+    (True, "SYNTHETIC-GEMINI-PRIVATE-IMAGE-PROMPT", "SYNTHETIC-GEMINI-PRIVATE-IMAGE-ERROR"),
+], ids=["text", "images"])
+def test_provider_error_omits_exception_and_prompt(monkeypatch, capsys, multimodal, prompt, error):
+    client = _legacy_client(error=HostileProviderError(error))
+    if multimodal:
+        client._last_token_usage = {}
+        client._response_turn_usage_stack = []
+        client._build_memory_context = AsyncMock(return_value="")
+        client._create_web_search_decision_provider = lambda: None
+        monkeypatch.setattr("PIL.Image.open", lambda _stream: SimpleNamespace(size=(1, 1)))
+        images = [{"dataUrl": "data:image/png;base64,QUJD", "name": "synthetic.png"}]
+        result = asyncio.run(client.send_message_with_images(prompt, images))
+        assert result[0] == "이미지를 처리하는 중에 문제가 생겼어요."
+        category = "multimodal_error"
+    else:
+        with pytest.raises(HostileProviderError):
+            client.send_message(prompt)
+        category = "provider_error"
+    assert_private(console_output(capsys), (prompt, error, "Traceback"), contains=(
+        f"category={category}", "exception_class=HostileProviderError",
+    ))
 
 
-def test_multimodal_provider_error_returns_fixed_safe_fallback(monkeypatch, capsys):
-    prompt_secret = "SYNTHETIC-GEMINI-PRIVATE-IMAGE-PROMPT"
-    error_secret = "SYNTHETIC-GEMINI-PRIVATE-IMAGE-ERROR"
-
-    class HostileProviderError(RuntimeError):
-        def __str__(self):
-            print(error_secret)
-            raise RuntimeError("exception string hook")
-
-    client = GeminiClient.__new__(GeminiClient)
-    client.settings = {}
-    client._last_token_usage = {}
-    client._response_turn_usage_stack = []
-    client.chat = SimpleNamespace(
-        send_message=lambda _contents: (_ for _ in ()).throw(
-            HostileProviderError(error_secret)
-        )
-    )
-    client._build_memory_context = lambda *_args, **_kwargs: asyncio.sleep(
-        0, result=""
-    )
-    client._create_web_search_decision_provider = lambda: None
-    client._refresh_chat_session_for_runtime_prompt_if_needed = lambda: None
-    client._log_turn_token_usage = lambda _response, label="": None
-    monkeypatch.setattr(
-        "PIL.Image.open", lambda _stream: SimpleNamespace(size=(1, 1))
-    )
-
-    result = asyncio.run(
-        client.send_message_with_images(
-            prompt_secret,
-            [{"dataUrl": "data:image/png;base64,QUJD", "name": "synthetic.png"}],
-        )
-    )
-
-    assert result[0] == "이미지를 처리하는 중에 문제가 생겼어요."
-    combined = _combined_output(capsys)
-    assert prompt_secret not in combined
-    assert error_secret not in combined
-    assert "category=multimodal_error" in combined
-    assert "exception_class=HostileProviderError" in combined
-    assert "Traceback" not in combined
+@pytest.mark.parametrize("fail", [False, True], ids=["complete", "error"])
+def test_summary_logs_omit_summary_and_exception_content(capsys, fail):
+    summary = "SYNTHETIC-GEMINI-PRIVATE-SUMMARY"
+    error = "SYNTHETIC-GEMINI-PRIVATE-SUMMARY-ERROR"
+    client = _client()
+    client.user_profile = client.ene_profile = None
+    client._request_summary_text = Mock(return_value=summary, side_effect=HostileSummaryError(error) if fail else None)
+    client._parse_summary_response_with_topic_memory = lambda _text: (summary, [], [], {}, [])
+    result = asyncio.run(client.summarize_conversation([("user", "Synthetic input")]))
+    expected_log = ("category=summary_error", "exception_class=HostileSummaryError") if fail else ()
+    if fail:
+        assert result[0] == "대화 1개 메시지"
+    else:
+        assert summary in result[0]
+    assert_private(console_output(capsys), (summary, error, "Traceback"), contains=expected_log)
 
 
-def test_summary_logs_omit_summary_and_exception_content(capsys):
-    summary_secret = "SYNTHETIC-GEMINI-PRIVATE-SUMMARY"
-    exception_secret = "SYNTHETIC-GEMINI-PRIVATE-SUMMARY-ERROR"
-    client = GeminiClient.__new__(GeminiClient)
-    client.settings = {}
-    client.user_profile = None
-    client.ene_profile = None
-    client._request_summary_text = lambda _prompt: summary_secret
-    client._parse_summary_response_with_topic_memory = lambda _response: (
-        summary_secret,
-        [],
-        [],
-        {},
-        [],
-    )
-
-    result = asyncio.run(
-        client.summarize_conversation([("user", "Synthetic input")])
-    )
-    assert summary_secret in result[0]
-    assert summary_secret not in _combined_output(capsys)
-
-    class HostileSummaryError(RuntimeError):
-        def __str__(self):
-            print(exception_secret)
-            raise RuntimeError("exception string hook")
-
-    client._request_summary_text = lambda _prompt: (_ for _ in ()).throw(
-        HostileSummaryError(exception_secret)
-    )
-    fallback = asyncio.run(
-        client.summarize_conversation([("user", "Synthetic failing input")])
-    )
-
-    assert fallback[0] == "대화 1개 메시지"
-    combined = _combined_output(capsys)
-    assert exception_secret not in combined
-    assert "category=summary_error" in combined
-    assert "exception_class=HostileSummaryError" in combined
-    assert "Traceback" not in combined
-
-
-def test_rollback_and_rebuild_errors_omit_exception_content(capsys):
-    sentinel = "SYNTHETIC-GEMINI-PRIVATE-HISTORY-ERROR"
-
-    class HostileHistoryError(RuntimeError):
-        def __str__(self):
-            print(sentinel)
-            raise RuntimeError("exception string hook")
-
-    rollback_client = GeminiClient.__new__(GeminiClient)
-    rollback_client.get_conversation_history = lambda: [
-        {"role": "user"},
-        {"role": "model"},
-    ]
-    rollback_client._create_chat_session = lambda **_kwargs: (
-        (_ for _ in ()).throw(HostileHistoryError(sentinel))
-    )
-    assert rollback_client.rollback_last_assistant_turn() is False
-
-    rebuild_client = GeminiClient.__new__(GeminiClient)
-    rebuild_client._create_chat_session = lambda **_kwargs: (
-        (_ for _ in ()).throw(HostileHistoryError(sentinel))
-    )
-    assert (
-        rebuild_client.rebuild_context_from_conversation(
-            [("user", "Synthetic history content", "2099-01-01 00:00")]
-        )
-        is False
-    )
-
-    combined = _combined_output(capsys)
-    assert sentinel not in combined
-    assert "Traceback" not in combined
-    assert "category=history_rollback_error" in combined
-    assert "category=history_rebuild_error" in combined
-
-
-@pytest.mark.parametrize("failure_stage", ["history_getter", "history_iter", "role"])
-def test_rollback_catches_sdk_history_boundary_errors_without_stringifying(
-    failure_stage,
-    capsys,
-):
-    sentinel = f"SYNTHETIC-GEMINI-ROLLBACK-{failure_stage.upper()}"
-
-    class HostileHistoryError(RuntimeError):
-        def __str__(self):
-            print(sentinel)
-            raise RuntimeError("exception string hook")
+@pytest.mark.parametrize("stage", ["rollback_create", "rebuild_create", "history_getter", "history_iter", "role"])
+def test_history_errors_never_render_original_exception(capsys, stage):
+    secret = ("SYNTHETIC-GEMINI-PRIVATE-HISTORY-ERROR" if stage.endswith("create")
+              else f"SYNTHETIC-GEMINI-ROLLBACK-{stage.upper()}")
+    fail = Mock(side_effect=HostileHistoryError(secret))
 
     class HostileHistory:
         def __bool__(self):
             return True
 
         def __iter__(self):
-            raise HostileHistoryError(sentinel)
+            return fail()
 
     class HostileRoleItem:
-        @property
-        def role(self):
-            raise HostileHistoryError(sentinel)
+        role = property(lambda self: fail())
 
-    client = GeminiClient.__new__(GeminiClient)
-    if failure_stage == "history_getter":
-        client.get_conversation_history = lambda: (_ for _ in ()).throw(
-            HostileHistoryError(sentinel)
-        )
-    elif failure_stage == "history_iter":
-        client.get_conversation_history = lambda: HostileHistory()
+    client = _client()
+    client._create_chat_session = fail
+    if stage == "rebuild_create":
+        assert client.rebuild_context_from_conversation([("user", "Synthetic history content", "2099-01-01 00:00")]) is False
+        category = "history_rebuild_error"
     else:
-        client.get_conversation_history = lambda: [
-            {"role": "user"},
-            HostileRoleItem(),
-        ]
-
-    assert client.rollback_last_assistant_turn() is False
-
-    combined = _combined_output(capsys)
-    assert sentinel not in combined
-    assert "Traceback" not in combined
-    assert combined == "[LLM] category=history_rollback_error\n"
-
-
-@pytest.mark.parametrize(
-    ("goal_update", "expected_count"),
-    [
-        ({}, 0),
-        ({"action": "synthetic"}, 1),
-        ({"action": "synthetic", "title": "neutral"}, 1),
-        (True, 0),
-        (["synthetic"], 0),
-    ],
-)
-def test_final_response_goal_count_matches_exact_nonempty_dict(
-    goal_update,
-    expected_count,
-    capsys,
-):
-    client = GeminiClient.__new__(GeminiClient)
-    payload = ("reply", "normal", None, [], {}, [], "", goal_update, [], "")
-
-    client._log_final_response_metadata(payload, request_kind="text")
-
-    assert f"goal_count={expected_count}" in _combined_output(capsys)
+        histories = {
+            "rollback_create": lambda: [{"role": "user"}, {"role": "model"}],
+            "history_getter": fail,
+            "history_iter": HostileHistory,
+            "role": lambda: [{"role": "user"}, HostileRoleItem()],
+        }
+        client.get_conversation_history = histories[stage]
+        assert client.rollback_last_assistant_turn() is False
+        category = "history_rollback_error"
+    fail.assert_called_once()
+    output = console_output(capsys)
+    assert_private(output, (secret, "Traceback"), contains=(f"category={category}",))
+    if stage in {"history_getter", "history_iter", "role"}:
+        assert output == "[LLM] category=history_rollback_error\n"
 
 
-def test_final_response_goal_count_ignores_hostile_dict_subclass_methods(capsys):
-    sentinel = "SYNTHETIC-GEMINI-HOSTILE-GOAL-DICT"
+class _HostileGoalDict(dict):
+    def _fail(self, *_args):
+        print("SYNTHETIC-GEMINI-HOSTILE-GOAL-DICT")
+        raise RuntimeError("합성 목표 사전의 표시 메서드를 호출했습니다.")
 
-    class HostileGoalDict(dict):
-        def _fail(self):
-            print(sentinel)
-            raise RuntimeError("goal hook")
-
-        def __bool__(self):
-            return self._fail()
-
-        def __len__(self):
-            return self._fail()
-
-        def __str__(self):
-            return self._fail()
-
-        def __format__(self, _spec):
-            return self._fail()
-        def __repr__(self):
-            return self._fail()
+    __bool__ = __len__ = __str__ = __format__ = __repr__ = _fail
 
 
-    client = GeminiClient.__new__(GeminiClient)
-    goal_update = HostileGoalDict(action="synthetic")
-    payload = ("reply", "normal", None, [], {}, [], "", goal_update, [], "")
-
-    client._log_final_response_metadata(payload, request_kind="text")
-
-    combined = _combined_output(capsys)
-    assert sentinel not in combined
-    assert "goal_count=0" in combined
+@pytest.mark.parametrize(("goal", "expected_count"), [
+    ({}, 0), ({"action": "synthetic"}, 1), ({"action": "synthetic", "title": "neutral"}, 1),
+    (True, 0), (["synthetic"], 0), pytest.param(_HostileGoalDict(action="synthetic"), 0, id="dict-subclass"),
+])
+def test_final_response_goal_count_matches_exact_nonempty_dict(capsys, goal, expected_count):
+    payload = ("reply", "normal", None, [], {}, [], "", goal, [], "")
+    _client()._log_final_response_metadata(payload, request_kind="text")
+    assert_private(console_output(capsys), ("SYNTHETIC-GEMINI-HOSTILE-GOAL-DICT",),
+                   contains=(f"goal_count={expected_count}",))
 
 
 def test_token_usage_log_rejects_untrusted_label_formatting(capsys):
@@ -390,7 +228,7 @@ def test_token_usage_log_rejects_untrusted_label_formatting(capsys):
             print(sentinel)
             raise RuntimeError("label string hook")
 
-    client = GeminiClient.__new__(GeminiClient)
+    client = _client()
     client._last_token_usage = None
 
     client._log_turn_token_usage(
@@ -404,9 +242,4 @@ def test_token_usage_log_rejects_untrusted_label_formatting(capsys):
         label=HostileLabel(),
     )
 
-    combined = _combined_output(capsys)
-    assert sentinel not in combined
-    assert "category=token_usage" in combined
-    assert "input=3" in combined
-    assert "output=2" in combined
-    assert "total=5" in combined
+    assert_private(console_output(capsys), (sentinel,), contains=("category=token_usage", "input=3", "output=2", "total=5"))

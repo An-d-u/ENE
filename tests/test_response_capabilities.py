@@ -1,4 +1,6 @@
+from dataclasses import replace
 import hashlib
+import json
 
 import pytest
 import requests
@@ -22,6 +24,26 @@ from src.ai.response_protocol import (
 )
 
 
+SCHEMA = ResponseMode.JSON_SCHEMA
+JSON_OBJECT = ResponseMode.JSON_OBJECT
+TOOL = ResponseMode.STRICT_TOOL
+LEGACY = ResponseMode.LEGACY_TAGS
+
+
+def profile(provider, wire_format, endpoint="", model="synthetic-model"):
+    return ProviderProfile(provider=provider, wire_format=wire_format, endpoint=endpoint, model=model)
+
+
+OPENAI = profile("openai", "openai_responses", "https://api.openai.com/v1/responses")
+OPENROUTER = profile("openrouter", "openai_chat", "https://openrouter.ai/api/v1/chat/completions")
+DEEPSEEK = profile("deepseek", "openai_chat", "https://api.deepseek.com/chat/completions")
+DEEPSEEK_BETA = replace(DEEPSEEK, endpoint="https://api.deepseek.com/beta/chat/completions")
+OLLAMA = profile("ollama", "ollama", "http://127.0.0.1:11434/api/chat")
+CUSTOM = replace(OPENAI, provider="custom_api")
+CUSTOM_URL = "https://synthetic.invalid/v1/generate"
+OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
+
+
 class SyntheticErrorResponse:
     def __init__(self, status_code: int, text: str):
         self.status_code = status_code
@@ -33,417 +55,191 @@ class SyntheticErrorResponse:
         return {"error": {"message": self.text}}
 
 
-def profile(
-    provider: str,
-    wire_format: str,
-    *,
-    endpoint: str = "",
-    model: str = "synthetic-model",
-) -> ProviderProfile:
-    return ProviderProfile(
-        provider=provider,
-        wire_format=wire_format,
-        endpoint=endpoint,
-        model=model,
-    )
+def http_error(status, body):
+    return requests.HTTPError(f"synthetic_http_{status}", response=SyntheticErrorResponse(status, body))
 
 
-def http_error(status_code: int, body: str) -> requests.HTTPError:
-    response = SyntheticErrorResponse(status_code, body)
-    return requests.HTTPError(
-        f"synthetic_http_{status_code}",
-        response=response,
+def unsupported(body, *, status=400, current=None, mode=None):
+    return is_explicit_structured_output_unsupported(
+        http_error(status, body), profile=current, response_mode=mode
     )
 
 
 @pytest.mark.parametrize(
     ("current", "expected"),
     [
-        (profile("openai", "openai_responses"), ResponseMode.JSON_SCHEMA),
-        (profile("openrouter", "openai_chat"), ResponseMode.JSON_SCHEMA),
-        (profile("deepseek", "openai_chat"), ResponseMode.JSON_OBJECT),
-        (profile("anthropic", "anthropic"), ResponseMode.JSON_SCHEMA),
-        (
-            profile(
-                "ollama",
-                "ollama",
-                endpoint="http://127.0.0.1:11434/api/chat",
-            ),
-            ResponseMode.JSON_SCHEMA,
-        ),
+        (profile("openai", "openai_responses"), SCHEMA),
+        (profile("openrouter", "openai_chat"), SCHEMA),
+        (profile("deepseek", "openai_chat"), JSON_OBJECT),
+        (profile("anthropic", "anthropic"), SCHEMA),
+        (OLLAMA, SCHEMA),
+        (replace(OLLAMA, endpoint="http://localhost:11434/api/chat"), SCHEMA),
+        (replace(OLLAMA, endpoint="https://ollama.com/api/chat"), SCHEMA),
+        (CUSTOM, SCHEMA),
+        (profile("custom_api", "openai_chat", OPENAI_CHAT_URL), SCHEMA),
+        (replace(OPENROUTER, provider="custom_api"), SCHEMA),
+        (replace(DEEPSEEK, provider="custom_api"), JSON_OBJECT),
+        (replace(DEEPSEEK_BETA, provider="custom_api"), TOOL),
+        (profile("custom_api", "anthropic", "https://api.anthropic.com/v1/messages"), SCHEMA),
+        (profile("custom_api", "ollama", "http://[::1]:11434/api/chat"), SCHEMA),
+        (profile("custom_api", "synthetic-unimplemented", CUSTOM_URL), LEGACY),
+        (replace(OPENAI, endpoint=OPENROUTER.endpoint), LEGACY),
+        (replace(OPENROUTER, endpoint=OPENAI_CHAT_URL), LEGACY),
+        (profile("anthropic", "anthropic", OPENAI.endpoint), LEGACY),
+        (replace(OPENAI, endpoint="https://synthetic.invalid/v1/responses"), LEGACY),
+    ],
+    ids=[
+        "openai-default",
+        "openrouter-default",
+        "deepseek-default",
+        "anthropic-default",
+        "ollama-ipv4",
+        "ollama-localhost",
+        "ollama-remote",
+        "custom-openai-responses",
+        "custom-openai-chat",
+        "custom-openrouter",
+        "custom-deepseek",
+        "custom-deepseek-beta",
+        "custom-anthropic",
+        "custom-ollama-ipv6",
+        "unknown-wire",
+        "openai-on-router",
+        "router-on-openai",
+        "anthropic-on-openai",
+        "named-unofficial",
     ],
 )
-def test_named_provider_profiles_choose_conservative_native_modes(
-    current,
-    expected,
+def test_resolver_selects_mode_from_provider_wire_and_endpoint_without_network(
+    current, expected, monkeypatch
 ):
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("응답 방식 선택 중 네트워크 요청이 발생했습니다.")
+
+    monkeypatch.setattr(requests.sessions.Session, "request", unexpected_probe)
     assert resolve_response_mode(current) is expected
+    assert resolve_response_mode(current, configured_mode="legacy") is LEGACY
 
 
 @pytest.mark.parametrize(
-    ("wire_format", "endpoint", "expected"),
-    [
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/responses",
-            ResponseMode.JSON_SCHEMA,
-        ),
-        (
-            "openai_chat",
-            "https://api.openai.com/v1/chat/completions",
-            ResponseMode.JSON_SCHEMA,
-        ),
-        (
-            "openai_chat",
-            "https://openrouter.ai/api/v1/chat/completions",
-            ResponseMode.JSON_SCHEMA,
-        ),
-        (
-            "openai_chat",
-            "https://api.deepseek.com/chat/completions",
-            ResponseMode.JSON_OBJECT,
-        ),
-        (
-            "openai_chat",
-            "https://api.deepseek.com/beta/chat/completions",
-            ResponseMode.STRICT_TOOL,
-        ),
-        (
-            "anthropic",
-            "https://api.anthropic.com/v1/messages",
-            ResponseMode.JSON_SCHEMA,
-        ),
-        (
-            "ollama",
-            "http://[::1]:11434/api/chat",
-            ResponseMode.JSON_SCHEMA,
-        ),
-    ],
+    "wire", ["openai_chat", "openai_responses", "anthropic", "mistral", "google_cloud", "cohere", "ollama"]
 )
-def test_custom_official_endpoint_profile_reuses_matching_native_mode(
-    wire_format,
-    endpoint,
-    expected,
-):
-    current = profile(
-        "custom_api",
-        wire_format,
-        endpoint=endpoint,
-    )
-
-    assert resolve_response_mode(current) is expected
-
-
-@pytest.mark.parametrize(
-    "wire_format",
-    [
-        "openai_chat",
-        "openai_responses",
-        "anthropic",
-        "mistral",
-        "google_cloud",
-        "cohere",
-        "ollama",
-    ],
-)
-def test_custom_endpoint_tries_its_selected_wire_format(
-    wire_format,
-):
-    current = profile(
-        "custom_api",
-        wire_format,
-        endpoint="https://synthetic.invalid/v1/generate",
-    )
-
-    assert resolve_response_mode(current) is ResponseMode.JSON_SCHEMA
-
-
-def test_unimplemented_custom_wire_format_stays_in_legacy_mode():
-    current = profile("custom_api", "synthetic-unimplemented", endpoint="https://gateway.example.invalid/")
-    assert resolve_response_mode(current) is ResponseMode.LEGACY_TAGS
-
-
-@pytest.mark.parametrize(
-    ("provider", "wire_format", "endpoint"),
-    [
-        (
-            "openai",
-            "openai_responses",
-            "https://openrouter.ai/api/v1/chat/completions",
-        ),
-        (
-            "openrouter",
-            "openai_chat",
-            "https://api.openai.com/v1/chat/completions",
-        ),
-        (
-            "anthropic",
-            "anthropic",
-            "https://api.openai.com/v1/responses",
-        ),
-    ],
-)
-def test_official_endpoint_requires_matching_provider_and_wire_format(
-    provider,
-    wire_format,
-    endpoint,
-):
-    current = profile(provider, wire_format, endpoint=endpoint)
-
-    assert resolve_response_mode(current) is ResponseMode.LEGACY_TAGS
-
-
-def test_named_provider_with_non_official_endpoint_uses_legacy():
-    current = profile(
-        "openai",
-        "openai_responses",
-        endpoint="https://synthetic.invalid/v1/responses",
-    )
-
-    assert resolve_response_mode(current) is ResponseMode.LEGACY_TAGS
-
-
-def test_remote_ollama_tries_schema():
-    current = profile(
-        "ollama",
-        "ollama",
-        endpoint="https://ollama.com/api/chat",
-    )
-
-    assert resolve_response_mode(current) is ResponseMode.JSON_SCHEMA
-
-
-def test_legacy_setting_forces_legacy_without_probe():
-    current = profile("openai", "openai_responses")
-
-    assert (
-        resolve_response_mode(current, configured_mode="legacy")
-        is ResponseMode.LEGACY_TAGS
-    )
+def test_custom_gateway_tries_each_supported_wire_format(wire):
+    assert resolve_response_mode(profile("custom_api", wire, CUSTOM_URL)) is SCHEMA
 
 
 def test_invalid_configured_mode_is_rejected():
-    current = profile("openai", "openai_responses")
-
     with pytest.raises(ValueError, match="structured response mode"):
-        resolve_response_mode(current, configured_mode="native")
+        resolve_response_mode(OPENAI, configured_mode="native")
 
 
-def test_resolver_never_probes_network(monkeypatch):
-    def fail_if_called(*_args, **_kwargs):
-        raise AssertionError("capability resolver must not use the network")
-
-    monkeypatch.setattr(requests.sessions.Session, "request", fail_if_called)
-    candidates = [
-        profile("openai", "openai_responses"),
-        profile("openrouter", "openai_chat"),
-        profile("deepseek", "openai_chat"),
-        profile("anthropic", "anthropic"),
-        profile(
-            "ollama",
-            "ollama",
-            endpoint="http://localhost:11434/api/chat",
-        ),
-    ]
-
-    for current in candidates:
-        assert resolve_response_mode(current) is not None
-
-    assert (
-        resolve_response_mode(
-            candidates[0],
-            configured_mode="legacy",
-        )
-        is ResponseMode.LEGACY_TAGS
-    )
-
-
-def test_capability_key_uses_process_local_fingerprint_without_raw_endpoint():
-    endpoint = "https://synthetic.invalid/v1/generate?token=synthetic-secret"
-    current = profile(
-        "custom_api",
-        "openai_responses",
-        endpoint=endpoint,
-    )
-
-    key = build_capability_key(current)
+def test_capability_key_uses_process_local_fingerprint_without_raw_endpoint(monkeypatch):
+    endpoint = f"{CUSTOM_URL}?token=synthetic-secret"
+    current = replace(CUSTOM, endpoint=endpoint)
     registry = ResponseCapabilityRegistry()
+    secret_name = "_CAPABILITY_ENDPOINT_FINGERPRINT_KEY"
+    monkeypatch.setattr(response_capabilities, secret_name, b"a" * 32)
+    key = build_capability_key(current)
     registry.mark_legacy(key)
 
     assert key.endpoint_fingerprint
-    assert key.endpoint_fingerprint == build_capability_key(
-        current
-    ).endpoint_fingerprint
-    assert key.endpoint_fingerprint != hashlib.sha256(
-        endpoint.encode("utf-8")
-    ).hexdigest()
+    assert build_capability_key(current).endpoint_fingerprint == key.endpoint_fingerprint
+    assert key.endpoint_fingerprint != hashlib.sha256(endpoint.encode("utf-8")).hexdigest()
     assert endpoint not in key.endpoint_fingerprint
-    assert endpoint not in repr(key)
-    assert endpoint not in repr(current)
-    assert endpoint not in repr(registry)
+    for value in (key, current, registry):
+        assert endpoint not in repr(value)
+
+    monkeypatch.setattr(response_capabilities, secret_name, b"b" * 32)
+    assert build_capability_key(current).endpoint_fingerprint != key.endpoint_fingerprint
 
 
-def test_capability_key_defaults_to_final_reply_and_life_override_is_isolated():
-    current = profile(
-        "openai",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
-    )
-
-    final_key = build_capability_key(current)
-    life_key = build_capability_key(
-        current,
+def test_capability_key_defaults_to_final_reply_and_life_record_is_isolated():
+    final = build_capability_key(OPENAI)
+    life = build_capability_key(
+        OPENAI,
         request_kind=LLMRequestKind.LIFE_RECORD,
         schema_id=LIFE_RECORD_SCHEMA_ID,
         schema_version=LIFE_RECORD_SCHEMA_VERSION,
     )
     registry = ResponseCapabilityRegistry()
-    registry.mark_legacy(final_key)
+    registry.mark_legacy(final)
 
-    assert final_key.request_kind is LLMRequestKind.FINAL_REPLY
-    assert final_key.schema_id == RESPONSE_ENVELOPE_SCHEMA_ID
-    assert final_key.schema_version == RESPONSE_ENVELOPE_SCHEMA_VERSION
-    assert life_key.request_kind is LLMRequestKind.LIFE_RECORD
-    assert life_key.schema_id == LIFE_RECORD_SCHEMA_ID
-    assert life_key.schema_version == LIFE_RECORD_SCHEMA_VERSION
-    assert life_key != final_key
-    assert registry.resolve(current) is ResponseMode.LEGACY_TAGS
-    assert (
-        registry.resolve(current, capability_key=life_key)
-        is ResponseMode.JSON_SCHEMA
+    assert (final.request_kind, final.schema_id, final.schema_version) == (
+        LLMRequestKind.FINAL_REPLY,
+        RESPONSE_ENVELOPE_SCHEMA_ID,
+        RESPONSE_ENVELOPE_SCHEMA_VERSION,
     )
-
-
-def test_endpoint_fingerprint_changes_when_process_secret_changes(monkeypatch):
-    current = profile(
-        "custom_api",
-        "openai_responses",
-        endpoint="https://synthetic.invalid/v1/generate",
+    assert (life.request_kind, life.schema_id, life.schema_version) == (
+        LLMRequestKind.LIFE_RECORD,
+        LIFE_RECORD_SCHEMA_ID,
+        LIFE_RECORD_SCHEMA_VERSION,
     )
-    monkeypatch.setattr(
-        response_capabilities,
-        "_CAPABILITY_ENDPOINT_FINGERPRINT_KEY",
-        b"a" * 32,
-    )
-    first = build_capability_key(current).endpoint_fingerprint
-
-    monkeypatch.setattr(
-        response_capabilities,
-        "_CAPABILITY_ENDPOINT_FINGERPRINT_KEY",
-        b"b" * 32,
-    )
-    second = build_capability_key(current).endpoint_fingerprint
-
-    assert first != second
+    assert life != final
+    assert registry.resolve(OPENAI) is LEGACY
+    assert registry.resolve(OPENAI, capability_key=life) is SCHEMA
 
 
-def test_endpoint_fingerprint_covers_untrimmed_endpoint_value():
-    exact = profile(
-        "custom_api",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
+@pytest.mark.parametrize(
+    ("base", "other", "expected"),
+    [
+        (CUSTOM, OPENAI, SCHEMA),
+        (CUSTOM, replace(CUSTOM, model="synthetic-other"), SCHEMA),
+        (CUSTOM, replace(CUSTOM, wire_format="openai_chat"), SCHEMA),
+        (CUSTOM, replace(CUSTOM, endpoint=CUSTOM.endpoint + " "), SCHEMA),
+        (DEEPSEEK, replace(DEEPSEEK, endpoint="https://api.deepseek.com/v1/chat/completions"), JSON_OBJECT),
+        (OPENROUTER, replace(OPENROUTER, provider="custom_api"), SCHEMA),
+        (OPENROUTER, replace(OPENROUTER, endpoint="https://OPENROUTER.ai/api/v1/chat/completions"), SCHEMA),
+        (OPENROUTER, replace(OPENROUTER, model="synthetic-other"), SCHEMA),
+    ],
+    ids=[
+        "provider",
+        "model",
+        "wire-format",
+        "raw-trailing-space",
+        "deepseek-path",
+        "router-provider",
+        "router-host-case",
+        "router-model",
+    ],
+)
+def test_legacy_cache_isolates_each_profile_dimension_and_clear_restores_default(base, other, expected):
+    base_key, other_key = build_capability_key(base), build_capability_key(other)
+    assert base_key != other_key
+    assert (base_key.endpoint_fingerprint == other_key.endpoint_fingerprint) is (
+        base.endpoint == other.endpoint
     )
-    trailing_space = profile(
-        "custom_api",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses ",
-    )
+    assert base_key.wire_format == base.wire_format and other_key.wire_format == other.wire_format
 
-    assert build_capability_key(exact) != build_capability_key(trailing_space)
-
-
-def test_explicit_unknown_schema_parameter_downgrades_by_full_key_and_clear():
-    current = profile(
-        "custom_api",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
-    )
-    same_endpoint_other_provider = profile(
-        "openai",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
-    )
-    same_endpoint_other_model = profile(
-        "custom_api",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
-        model="synthetic-model-2",
-    )
-    registry = ResponseCapabilityRegistry()
-    key = build_capability_key(current)
-
-    assert is_explicit_structured_output_unsupported(
-        http_error(400, "unknown parameter: response_format.json_schema")
-    )
-    registry.mark_legacy(key)
-
-    assert registry.resolve(current) is ResponseMode.LEGACY_TAGS
-    assert (
-        registry.resolve(same_endpoint_other_provider)
-        is ResponseMode.JSON_SCHEMA
-    )
-    assert (
-        registry.resolve(same_endpoint_other_model)
-        is ResponseMode.JSON_SCHEMA
-    )
-    assert (
-        registry.resolve(current, schema_version="2")
-        is ResponseMode.JSON_SCHEMA
-    )
-
-    registry.clear()
-    assert registry.resolve(current) is ResponseMode.JSON_SCHEMA
-
-
-def test_capability_cache_separates_wire_format_and_endpoint_fingerprint():
-    base = profile(
-        "custom_api",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
-    )
-    changed_wire = profile(
-        "custom_api",
-        "openai_chat",
-        endpoint="https://api.openai.com/v1/responses",
-    )
-    base_key = build_capability_key(base)
-    changed_wire_key = build_capability_key(changed_wire)
     registry = ResponseCapabilityRegistry()
     registry.mark_legacy(base_key)
-
-    assert base_key != changed_wire_key
-    assert base_key.wire_format != changed_wire_key.wire_format
-    assert (
-        base_key.endpoint_fingerprint
-        == changed_wire_key.endpoint_fingerprint
-    )
-    assert registry.resolve(base) is ResponseMode.LEGACY_TAGS
-    assert repr(registry) == "ResponseCapabilityRegistry(legacy_overrides=1)"
-    registry.clear()
-    registry.mark_legacy(changed_wire_key)
-    assert registry.resolve(base) is ResponseMode.JSON_SCHEMA
+    assert registry.resolve(base) is LEGACY
+    assert registry.resolve(other) is expected
     assert repr(registry) == "ResponseCapabilityRegistry(legacy_overrides=1)"
     registry.clear()
     assert repr(registry) == "ResponseCapabilityRegistry(legacy_overrides=0)"
+    registry.mark_legacy(other_key)
+    assert registry.resolve(base) is (JSON_OBJECT if base == DEEPSEEK else SCHEMA)
+    assert repr(registry) == "ResponseCapabilityRegistry(legacy_overrides=1)"
 
-    first_endpoint = profile(
-        "deepseek",
-        "openai_chat",
-        endpoint="https://api.deepseek.com/chat/completions",
-    )
-    second_endpoint = profile(
-        "deepseek",
-        "openai_chat",
-        endpoint="https://api.deepseek.com/v1/chat/completions",
-    )
-    first_key = build_capability_key(first_endpoint)
-    second_key = build_capability_key(second_endpoint)
 
-    assert first_key.endpoint_fingerprint != second_key.endpoint_fingerprint
-    registry.clear()
-    registry.mark_legacy(first_key)
-    assert registry.resolve(first_endpoint) is ResponseMode.LEGACY_TAGS
-    assert registry.resolve(second_endpoint) is ResponseMode.JSON_OBJECT
+@pytest.mark.parametrize("current", [CUSTOM, OPENROUTER], ids=["custom", "router"])
+def test_legacy_cache_isolates_its_schema_version(current):
+    registry = ResponseCapabilityRegistry()
+    key = build_capability_key(current)
+    registry.mark_legacy(key)
+    assert build_capability_key(current, schema_version="2") != key
+    assert registry.resolve(current, schema_version="2") is SCHEMA
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"schema_id": "synthetic-other"}, {"request_kind": LLMRequestKind.LIFE_RECORD}],
+    ids=["schema-id", "request-kind"],
+)
+def test_legacy_cache_isolates_schema_id_and_request_kind_independently(override):
+    registry = ResponseCapabilityRegistry()
+    registry.mark_legacy(build_capability_key(OPENAI))
+    assert registry.resolve(OPENAI, capability_key=build_capability_key(OPENAI, **override)) is SCHEMA
 
 
 @pytest.mark.parametrize(
@@ -478,35 +274,14 @@ def test_capability_cache_separates_wire_format_and_endpoint_fingerprint():
         (400, "unknown field: output_config.format.type"),
     ],
 )
-def test_direct_structured_parameter_errors_are_explicitly_unsupported(
-    status_code,
-    body,
-):
-    assert is_explicit_structured_output_unsupported(
-        http_error(status_code, body)
-    )
-
-
-def test_openai_invalid_response_format_parameter_not_supported_is_explicit():
-    current = profile(
-        "openai",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
-    )
-
-    assert is_explicit_structured_output_unsupported(
-        http_error(
-            400,
-            "Invalid parameter: response_format is not supported with this model.",
-        ),
-        profile=current,
-        response_mode=ResponseMode.JSON_SCHEMA,
-    )
+def test_direct_structured_parameter_errors_are_explicitly_unsupported(status_code, body):
+    assert unsupported(body, status=status_code)
 
 
 @pytest.mark.parametrize(
     "body",
     [
+        "Invalid parameter: response_format is not supported with this model.",
         "Invalid parameter: response_format of type json_schema is not supported with this model.",
         "Invalid parameter: 'response_format' of type 'json_schema' is not supported with this model.",
         'Invalid parameter: "response_format" of type "json_schema" is not supported with this model.',
@@ -514,169 +289,72 @@ def test_openai_invalid_response_format_parameter_not_supported_is_explicit():
         "Invalid parameter: response_format. This parameter is not supported with this model.",
     ],
 )
-def test_openai_direct_response_format_not_supported_variants_are_explicit(body):
-    current = profile(
-        "openai",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
-    )
-
-    assert is_explicit_structured_output_unsupported(
-        http_error(400, body),
-        profile=current,
-        response_mode=ResponseMode.JSON_SCHEMA,
-    )
+def test_openai_reports_unsupported_response_format(body):
+    assert unsupported(body, current=OPENAI, mode=SCHEMA)
 
 
 @pytest.mark.parametrize(
-    "type_name",
-    ["json_schema", "'json_schema'", '"json_schema"', "`json_schema`"],
+    ("type_name", "expected"),
+    [
+        ("json_schema", True),
+        ("'json_schema'", True),
+        ('"json_schema"', True),
+        ("`json_schema`", True),
+        ("xml", False),
+        ("'arbitrary_type'", False),
+        ('"json"', False),
+    ],
 )
-def test_openai_response_format_bounded_type_modifier_is_explicit(type_name):
-    current = profile(
-        "openai",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
-    )
-
-    assert is_explicit_structured_output_unsupported(
-        http_error(
-            400,
-            f"Invalid parameter: response_format of type {type_name} is not supported.",
-        ),
-        profile=current,
-        response_mode=ResponseMode.JSON_SCHEMA,
-    )
+def test_response_format_type_modifier_is_bounded(type_name, expected):
+    body = f"Invalid parameter: response_format of type {type_name} is not supported."
+    assert unsupported(body, current=OPENAI, mode=SCHEMA) is expected
 
 
 def test_deepseek_json_object_type_modifier_is_explicit():
-    current = profile("deepseek", "openai_chat")
-
-    assert is_explicit_structured_output_unsupported(
-        http_error(
-            400,
-            "Invalid parameter: 'response_format' of type 'json_object' is not supported.",
-        ),
-        profile=current,
-        response_mode=ResponseMode.JSON_OBJECT,
-    )
+    body = "Invalid parameter: 'response_format' of type 'json_object' is not supported."
+    assert unsupported(body, current=profile("deepseek", "openai_chat"), mode=JSON_OBJECT)
 
 
-@pytest.mark.parametrize("type_name", ["xml", "'arbitrary_type'", '"json"'])
-def test_response_format_arbitrary_type_modifier_is_not_explicit(type_name):
-    assert not is_explicit_structured_output_unsupported(
-        http_error(
-            400,
-            f"Invalid parameter: response_format of type {type_name} is not supported.",
-        ),
-        profile=profile("openai", "openai_responses"),
-        response_mode=ResponseMode.JSON_SCHEMA,
-    )
-
-
-def test_official_openrouter_404_without_structured_route_is_explicit():
-    current = profile(
-        "openrouter",
-        "openai_chat",
-        endpoint="https://openrouter.ai/api/v1/chat/completions",
-    )
-
-    assert is_explicit_structured_output_unsupported(
-        http_error(
-            404,
-            '{"error":{"message":"No endpoints found that support the requested parameters."}}',
-        ),
-        profile=current,
-        response_mode=ResponseMode.JSON_SCHEMA,
-    )
+NO_ROUTE = "No endpoints found that support the requested parameters."
 
 
 @pytest.mark.parametrize(
-    ("current", "status_code", "body", "response_mode"),
+    ("current", "status", "body", "mode", "expected"),
     [
+        (OPENROUTER, 404, json.dumps({"error": {"message": NO_ROUTE}}), SCHEMA, True),
+        (replace(OPENROUTER, provider="openai"), 404, NO_ROUTE, SCHEMA, False),
+        (OPENROUTER, 429, NO_ROUTE, SCHEMA, False),
+        (OPENROUTER, 503, NO_ROUTE, SCHEMA, False),
+        (OPENROUTER, 404, "No endpoints found.", SCHEMA, False),
         (
-            profile(
-                "openai",
-                "openai_chat",
-                endpoint="https://openrouter.ai/api/v1/chat/completions",
-            ),
-            404,
-            "No endpoints found that support the requested parameters.",
-            ResponseMode.JSON_SCHEMA,
-        ),
-        (
-            profile(
-                "openrouter",
-                "openai_chat",
-                endpoint="https://openrouter.ai/api/v1/chat/completions",
-            ),
-            429,
-            "No endpoints found that support the requested parameters.",
-            ResponseMode.JSON_SCHEMA,
-        ),
-        (
-            profile(
-                "openrouter",
-                "openai_chat",
-                endpoint="https://openrouter.ai/api/v1/chat/completions",
-            ),
-            503,
-            "No endpoints found that support the requested parameters.",
-            ResponseMode.JSON_SCHEMA,
-        ),
-        (
-            profile(
-                "openrouter",
-                "openai_chat",
-                endpoint="https://openrouter.ai/api/v1/chat/completions",
-            ),
-            404,
-            "No endpoints found.",
-            ResponseMode.JSON_SCHEMA,
-        ),
-        (
-            profile(
-                "openrouter",
-                "openai_chat",
-                endpoint="https://openrouter.ai/api/v1/chat/completions",
-            ),
+            OPENROUTER,
             404,
             "No endpoints found that support the requested parameters: schema validation failed.",
-            ResponseMode.JSON_SCHEMA,
+            SCHEMA,
+            False,
         ),
         (
-            profile(
-                "openrouter",
-                "openai_chat",
-                endpoint="https://synthetic.invalid/v1/chat/completions",
-            ),
+            replace(OPENROUTER, endpoint="https://synthetic.invalid/v1/chat/completions"),
             404,
-            "No endpoints found that support the requested parameters.",
-            ResponseMode.JSON_SCHEMA,
+            NO_ROUTE,
+            SCHEMA,
+            False,
         ),
-        (
-            profile(
-                "openrouter",
-                "openai_chat",
-                endpoint="https://openrouter.ai/api/v1/chat/completions",
-            ),
-            404,
-            "No endpoints found that support the requested parameters.",
-            ResponseMode.JSON_OBJECT,
-        ),
+        (OPENROUTER, 404, NO_ROUTE, JSON_OBJECT, False),
+    ],
+    ids=[
+        "official",
+        "provider",
+        "rate-limit",
+        "server-error",
+        "generic-message",
+        "schema-error",
+        "gateway",
+        "wrong-mode",
     ],
 )
-def test_openrouter_route_absence_requires_exact_official_404_boundary(
-    current,
-    status_code,
-    body,
-    response_mode,
-):
-    assert is_explicit_structured_output_unsupported(
-        http_error(status_code, body),
-        profile=current,
-        response_mode=response_mode,
-    ) is False
+def test_openrouter_requires_exact_official_status_message_and_mode(current, status, body, mode, expected):
+    assert unsupported(body, status=status, current=current, mode=mode) is expected
 
 
 @pytest.mark.parametrize(
@@ -692,7 +370,7 @@ def test_openrouter_route_absence_requires_exact_official_404_boundary(
     ],
 )
 def test_json_message_escaped_quotes_are_matched_locally(body):
-    assert is_explicit_structured_output_unsupported(http_error(400, body))
+    assert unsupported(body)
 
 
 @pytest.mark.parametrize(
@@ -703,7 +381,7 @@ def test_json_message_escaped_quotes_are_matched_locally(body):
     ],
 )
 def test_json_exact_error_detail_fields_are_matched(body):
-    assert is_explicit_structured_output_unsupported(http_error(400, body))
+    assert unsupported(body)
 
 
 @pytest.mark.parametrize(
@@ -724,29 +402,13 @@ def test_json_exact_error_detail_fields_are_matched(body):
     ],
 )
 def test_anchored_parameter_assertion_allows_bounded_punctuation(body):
-    assert is_explicit_structured_output_unsupported(http_error(400, body))
-
-
-def test_json_message_quoted_model_format_error_requires_native_context():
-    current = profile(
-        "ollama",
-        "ollama",
-        endpoint="http://127.0.0.1:11434/api/chat",
-    )
-
-    assert is_explicit_structured_output_unsupported(
-        http_error(
-            400,
-            r'{"message":"Model \"synthetic-v1\" does not support format"}',
-        ),
-        profile=current,
-        response_mode=ResponseMode.JSON_SCHEMA,
-    )
+    assert unsupported(body)
 
 
 @pytest.mark.parametrize(
     "body",
     [
+        r'{"message":"Model \"synthetic-v1\" does not support format"}',
         "unknown field: format",
         "unknown field: format.",
         "Model synthetic-v1 does not support format for schema-constrained output",
@@ -764,17 +426,7 @@ def test_json_message_quoted_model_format_error_requires_native_context():
     ],
 )
 def test_ollama_format_errors_require_matching_native_context(body):
-    current = profile(
-        "ollama",
-        "ollama",
-        endpoint="http://127.0.0.1:11434/api/chat",
-    )
-
-    assert is_explicit_structured_output_unsupported(
-        http_error(400, body),
-        profile=current,
-        response_mode=ResponseMode.JSON_SCHEMA,
-    )
+    assert unsupported(body, current=OLLAMA, mode=SCHEMA)
 
 
 @pytest.mark.parametrize(
@@ -787,19 +439,12 @@ def test_ollama_format_errors_require_matching_native_context(body):
     ],
 )
 def test_strict_tool_errors_require_matching_mode_context(body):
-    current = profile(
-        "deepseek",
-        "openai_chat",
-        endpoint="https://api.deepseek.com/beta/chat/completions",
-    )
-
-    assert is_explicit_structured_output_unsupported(
-        http_error(400, body),
-        profile=current,
-        response_mode=ResponseMode.STRICT_TOOL,
-    )
+    assert unsupported(body, current=DEEPSEEK_BETA, mode=TOOL)
 
 
+@pytest.mark.parametrize(
+    "current, mode", [(None, None), (OPENAI, SCHEMA)], ids=["no-context", "unrelated-context"]
+)
 @pytest.mark.parametrize(
     "body",
     [
@@ -809,48 +454,8 @@ def test_strict_tool_errors_require_matching_mode_context(body):
         "unknown parameter: tool_choice",
     ],
 )
-def test_contextual_parameters_without_attempt_context_never_downgrade(body):
-    assert is_explicit_structured_output_unsupported(
-        http_error(400, body)
-    ) is False
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "unknown field: format",
-        "unsupported parameter: tools",
-        "unknown field: strict",
-        "unknown parameter: tool_choice",
-    ],
-)
-def test_contextual_parameters_in_other_mode_never_downgrade(body):
-    current = profile(
-        "openai",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
-    )
-
-    assert is_explicit_structured_output_unsupported(
-        http_error(400, body),
-        profile=current,
-        response_mode=ResponseMode.JSON_SCHEMA,
-    ) is False
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        http_error(429, "unknown parameter: response_format"),
-        requests.Timeout("synthetic_timeout"),
-        http_error(503, "unknown field: output_config.format"),
-        ProviderRefusalError(),
-        ValueError("malformed_output"),
-        ValueError("invalid_schema"),
-    ],
-)
-def test_transient_refusal_and_content_failures_never_downgrade(failure):
-    assert is_explicit_structured_output_unsupported(failure) is False
+def test_contextual_parameters_never_downgrade_without_matching_attempt(body, current, mode):
+    assert unsupported(body, current=current, mode=mode) is False
 
 
 @pytest.mark.parametrize(
@@ -887,7 +492,7 @@ def test_transient_refusal_and_content_failures_never_downgrade(failure):
         "Check whether response_format: unsupported",
         "response_format may be unsupported",
         "response_format probably is unsupported",
-        r'\"response_format\" is not supported',
+        r"\"response_format\" is not supported",
         r'{"message":"validation failed","diagnostic":"{\"message\":\"response_format is unsupported\"}"}',
         "If unknown parameter: response_format, use legacy tags",
         "Check whether unknown field: response_format is returned",
@@ -921,9 +526,7 @@ def test_transient_refusal_and_content_failures_never_downgrade(failure):
     ],
 )
 def test_non_capability_400_errors_never_downgrade(body):
-    assert is_explicit_structured_output_unsupported(
-        http_error(400, body)
-    ) is False
+    assert unsupported(body) is False
 
 
 @pytest.mark.parametrize(
@@ -963,120 +566,55 @@ def test_non_capability_400_errors_never_downgrade(body):
         "constraint was violated by schema: unknown field: format",
     ],
 )
-def test_schema_validation_context_never_marks_capability_legacy(body):
-    current = profile(
-        "ollama",
-        "ollama",
-        endpoint="http://127.0.0.1:11434/api/chat",
-    )
-    registry = ResponseCapabilityRegistry()
-    failure = http_error(400, body)
-
-    unsupported = is_explicit_structured_output_unsupported(
-        failure,
-        profile=current,
-        response_mode=ResponseMode.JSON_SCHEMA,
-    )
-    if unsupported:
-        registry.mark_legacy(build_capability_key(current))
-
-    assert unsupported is False
-    assert registry.resolve(current) is ResponseMode.JSON_SCHEMA
+def test_invalid_schema_is_not_an_unsupported_ollama_format(body):
+    assert unsupported(body, current=OLLAMA, mode=SCHEMA) is False
 
 
 @pytest.mark.parametrize(
     "failure",
     [
+        http_error(429, "unknown parameter: response_format"),
+        requests.Timeout("synthetic_timeout"),
+        http_error(503, "unknown field: output_config.format"),
+        ProviderRefusalError(),
+        ValueError("malformed_output"),
+        ValueError("invalid_schema"),
         ValueError("unknown parameter: response_format"),
         requests.HTTPError("unknown parameter: response_format"),
         requests.HTTPError(
-            "unknown parameter: response_format",
-            response=SyntheticErrorResponse(400, "synthetic unrelated body"),
+            "unknown parameter: response_format", response=SyntheticErrorResponse(400, "unrelated body")
         ),
         http_error(401, "unknown parameter: response_format"),
         http_error(403, "unsupported parameter: output_config.format"),
     ],
+    ids=[
+        "rate-limit",
+        "timeout",
+        "server-error",
+        "refusal",
+        "malformed",
+        "schema",
+        "non-http-parameter",
+        "missing-http-response",
+        "exception-text-only",
+        "unauthorized",
+        "forbidden",
+    ],
 )
-def test_only_http_response_status_and_body_can_prove_explicit_unsupported(
-    failure,
-):
+def test_only_the_http_status_and_body_can_prove_explicit_unsupported(failure):
     assert is_explicit_structured_output_unsupported(failure) is False
 
 
-def test_classifier_reads_response_text_without_parsing_json():
-    response = SyntheticErrorResponse(
-        400,
-        "unknown parameter: response_format.json_schema",
-    )
-    failure = requests.HTTPError(
-        "synthetic_http_400",
-        response=response,
-    )
-
-    assert is_explicit_structured_output_unsupported(failure) is True
-    assert response.json_accessed is False
-
-
-def test_explicit_unsupported_body_is_not_persisted_or_logged(caplog):
-    raw_body = (
-        "unknown parameter: response_format.json_schema; "
-        "synthetic private diagnostic"
-    )
-    failure = http_error(400, raw_body)
-    current = profile(
-        "openai",
-        "openai_responses",
-        endpoint="https://api.openai.com/v1/responses",
-    )
+def test_classifier_reads_only_response_text_and_does_not_log_or_cache_private_body(caplog):
+    diagnostic = "synthetic private diagnostic"
+    raw = f"unknown parameter: response_format.json_schema; {diagnostic}"
+    failure = http_error(400, raw)
     registry = ResponseCapabilityRegistry()
-    key = build_capability_key(current)
 
     assert is_explicit_structured_output_unsupported(failure) is True
+    assert failure.response.json_accessed is False
+    key = build_capability_key(OPENAI)
     registry.mark_legacy(key)
-
-    assert raw_body not in caplog.text
-
-
-def test_openrouter_legacy_override_isolated_by_full_capability_key():
-    endpoint = "https://openrouter.ai/api/v1/chat/completions"
-    current = profile(
-        "openrouter",
-        "openai_chat",
-        endpoint=endpoint,
-        model="synthetic-model-a",
-    )
-    other_provider = profile(
-        "custom_api",
-        "openai_chat",
-        endpoint=endpoint,
-        model="synthetic-model-a",
-    )
-    other_endpoint_identity = profile(
-        "openrouter",
-        "openai_chat",
-        endpoint="https://OPENROUTER.ai/api/v1/chat/completions",
-        model="synthetic-model-a",
-    )
-    other_model = profile(
-        "openrouter",
-        "openai_chat",
-        endpoint=endpoint,
-        model="synthetic-model-b",
-    )
-    registry = ResponseCapabilityRegistry()
-    current_key = build_capability_key(current)
-
-    registry.mark_legacy(current_key)
-
-    assert registry.resolve(current) is ResponseMode.LEGACY_TAGS
-    assert registry.resolve(other_provider) is ResponseMode.JSON_SCHEMA
-    assert registry.resolve(other_endpoint_identity) is ResponseMode.JSON_SCHEMA
-    assert registry.resolve(other_model) is ResponseMode.JSON_SCHEMA
-    assert (
-        registry.resolve(current, schema_version="2")
-        is ResponseMode.JSON_SCHEMA
-    )
-    assert build_capability_key(other_provider) != current_key
-    assert build_capability_key(other_endpoint_identity) != current_key
-    assert build_capability_key(other_model) != current_key
-    assert build_capability_key(current, schema_version="2") != current_key
+    assert registry.resolve(OPENAI) is LEGACY
+    assert diagnostic not in caplog.text
+    assert diagnostic not in repr(key) and diagnostic not in repr(registry)

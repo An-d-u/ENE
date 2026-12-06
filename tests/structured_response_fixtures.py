@@ -2,6 +2,8 @@ from copy import deepcopy
 import json
 
 from src.ai.response_envelope import ResponseRequirements
+from src.ai.response_pipeline import execute_final_response
+from src.ai.response_protocol import ProviderResponse, ResponseMode, ResponseStatus
 
 
 _BASE_ENVELOPE = {
@@ -44,6 +46,24 @@ def make_valid_envelope(**overrides):
 
 def valid_envelope_json(**overrides):
     return json.dumps(make_valid_envelope(**overrides), ensure_ascii=False)
+
+
+def structured_settings(**overrides) -> dict:
+    values = {
+        "ui_language": "ko",
+        "prompt_language": "ko",
+        "tts_language": "ko",
+        "structured_response_mode": "auto",
+        "enable_response_analysis": False,
+        "enable_schedule_recognition": False,
+        "enable_conversation_promises": False,
+        "enable_ene_goals": False,
+        "enable_ene_thoughts": False,
+        "enable_proactive_conversation": False,
+        "enable_synthetic_gestures": False,
+    }
+    values.update(overrides)
+    return values
 
 
 def make_requirements(**overrides):
@@ -97,3 +117,49 @@ def all_enabled_requirements():
 
 def repair_json(**fields):
     return json.dumps(fields, ensure_ascii=False)
+
+
+def provider_response(
+    carrier, *, mode=ResponseMode.JSON_SCHEMA, status=ResponseStatus.COMPLETE, finish_reason=""
+):
+    return ProviderResponse(carrier=carrier, status=status, mode=mode, finish_reason=finish_reason)
+
+
+def envelope_response(*, mode=ResponseMode.JSON_SCHEMA, **fields):
+    return provider_response(valid_envelope_json(**fields), mode=mode)
+
+
+def repair_response(**fields):
+    return provider_response(repair_json(**fields))
+
+
+class RecordingRequester:
+    """준비된 응답을 순서대로 돌려주고 실제 호출 및 기능 캐시 변경을 기록한다."""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.attempts = []
+        self.marked_unsupported_modes = []
+
+    def __call__(self, attempt):
+        self.attempts.append(attempt)
+        if not self.outcomes:
+            raise AssertionError(f"예정에 없는 공급자 호출이 발생했습니다 ({attempt.phase}).")
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    @property
+    def phases(self):
+        return [attempt.phase for attempt in self.attempts]
+
+    def run(self, requirements=None, **options):
+        result = execute_final_response(
+            self,
+            requirements=no_repair_requirements() if requirements is None else requirements,
+            mark_unsupported=self.marked_unsupported_modes.append,
+            **options,
+        )
+        assert result.attempts == tuple(self.attempts)
+        return result

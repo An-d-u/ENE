@@ -1,71 +1,34 @@
 import asyncio
-import json
 from types import SimpleNamespace
 
-from PyQt6.QtCore import QCoreApplication
+import pytest
 
 from src.ai import prompt as prompt_module
 from src.ai.http_llm_common import _CommonMixin
-from src.ai.response_pipeline import ResponseAttempt, execute_final_response
-from src.ai.response_protocol import (
-    LLMRequestKind,
-    ProviderResponse,
-    ResponseDeliveryMetadata,
-    ResponseMode,
-    ResponseStatus,
-)
+from src.ai.response_protocol import LLMRequestKind, ResponseDeliveryMetadata, ResponseMode
 from src.core.bridge import AIWorker, WebBridge
 from src.ui.settings_tabs.profile_memory_tab import _request_profile_memory_proposal
 from tests.structured_response_fixtures import (
+    RecordingRequester,
+    envelope_response,
     make_requirements,
-    make_valid_envelope,
-    valid_envelope_json,
+    provider_response,
+    repair_response,
 )
 from tests.test_bridge_promise_reminders import build_promise_bridge_dummy
 
 
-def _ensure_qt_app():
-    return QCoreApplication.instance() or QCoreApplication([])
-
-
-def _provider_response(
-    carrier: str,
-    *,
-    mode: ResponseMode = ResponseMode.JSON_SCHEMA,
-    status: ResponseStatus = ResponseStatus.COMPLETE,
-) -> ProviderResponse:
-    return ProviderResponse(carrier=carrier, status=status, mode=mode)
-
-
 class _PipelineClient:
-    """공급자 응답부터 공통 파이프라인까지 실행하는 합성 클라이언트다."""
+    """실제 응답 파이프라인의 결과를 작업자의 동기 인터페이스로 전달한다."""
 
-    def __init__(
-        self,
-        outcomes,
-        *,
-        requirements,
-        initial_mode: ResponseMode = ResponseMode.JSON_SCHEMA,
-    ):
-        self._outcomes = list(outcomes)
-        self._requirements = requirements
-        self._initial_mode = initial_mode
-        self.attempts: list[ResponseAttempt] = []
+    def __init__(self, outcomes, requirements, mode):
+        self.request = RecordingRequester(*outcomes)
+        self.requirements = requirements
+        self.mode = mode
         self.metadata = ResponseDeliveryMetadata.empty()
 
-    def _request(self, attempt: ResponseAttempt) -> ProviderResponse:
-        self.attempts.append(attempt)
-        outcome = self._outcomes.pop(0)
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome
-
     def send_message(self, _message, *, mood_event_context=None):
-        result = execute_final_response(
-            self._request,
-            requirements=self._requirements,
-            initial_mode=self._initial_mode,
-        )
+        result = self.request.run(self.requirements, initial_mode=self.mode)
         self.metadata = result.metadata
         return result.payload
 
@@ -73,240 +36,120 @@ class _PipelineClient:
         return self.metadata
 
     def get_last_token_usage(self):
-        return {
-            "input_tokens": None,
-            "output_tokens": None,
-            "total_tokens": None,
-        }
+        return dict.fromkeys(("input_tokens", "output_tokens", "total_tokens"))
 
 
-def _run_final_response_flow(
-    outcomes,
-    *,
-    requirements,
-    initial_mode: ResponseMode = ResponseMode.JSON_SCHEMA,
-    configure_bridge=None,
-):
-    _ensure_qt_app()
-    client = _PipelineClient(
-        outcomes,
-        requirements=requirements,
-        initial_mode=initial_mode,
-    )
+def _run_final_response_flow(*outcomes, requirements, mode=ResponseMode.JSON_SCHEMA, configure=None):
+    client = _PipelineClient(outcomes, requirements, mode)
     worker = AIWorker(client, "중립 합성 요청", use_memory=False)
     bridge = build_promise_bridge_dummy()
     bridge.worker = worker
-    if callable(configure_bridge):
-        configure_bridge(bridge)
+    if configure:
+        configure(bridge)
 
-    signal_payloads = []
-    errors = []
-    worker.response_ready.connect(lambda *args: signal_payloads.append(args))
+    signals, errors = [], []
     worker.error_occurred.connect(errors.append)
+    worker.response_ready.connect(lambda *args: signals.append(args))
     worker.response_ready.connect(
-        lambda *args: WebBridge._on_response_ready(
-            bridge,
-            *args,
-            response_worker=worker,
-        )
+        lambda *args: WebBridge._on_response_ready(bridge, *args, response_worker=worker)
     )
-
     worker.run()
 
     assert errors == []
-    assert len(signal_payloads) == 1
-    assert len(signal_payloads[0]) == 12
-    assert signal_payloads[0][11] == ""
-    return client, bridge, signal_payloads[0]
+    assert len(signals) == 1
+    assert len(signals[0]) == 12
+    assert signals[0][11] == ""
+    return client, bridge, signals[0]
 
 
-def test_native_thought_reaches_existing_message_received_ui_path():
-    reply = "구조화 합성 답변"
-    thought = "공개 가능한 짧은 합성 반응"
+REPLY = "표본 도형은 삼각형입니다."
+THOUGHT = "꼭짓점 세 개를 확인했다."
+NATIVE = ResponseMode.JSON_SCHEMA
+LEGACY = ResponseMode.LEGACY_TAGS
 
-    client, bridge, signal_payload = _run_final_response_flow(
-        [
-            _provider_response(
-                valid_envelope_json(reply=reply, thought=thought),
-            )
-        ],
+
+@pytest.mark.parametrize(
+    ("mode", "outcomes", "expected", "repaired"),
+    [
+        (NATIVE, [envelope_response(reply=REPLY, thought=THOUGHT)], THOUGHT, False),
+        (NATIVE, [envelope_response(reply=REPLY), repair_response(thought=THOUGHT)], THOUGHT, True),
+        (NATIVE, [envelope_response(reply=REPLY), RuntimeError("synthetic-repair")], "", True),
+        (
+            LEGACY,
+            [provider_response(f"[subconscious]{THOUGHT}[/subconscious]\n{REPLY} [normal]", mode=LEGACY)],
+            THOUGHT,
+            False,
+        ),
+        (
+            NATIVE,
+            [
+                envelope_response(reply=REPLY, thought="<think>모의 비공개 값</think>"),
+                repair_response(thought=f"[subconscious]{THOUGHT}[/subconscious]"),
+            ],
+            THOUGHT,
+            True,
+        ),
+    ],
+    ids=["native", "repair", "failed-repair", "legacy", "hidden-thought"],
+)
+def test_worker_delivers_one_visible_reply_and_only_the_public_thought(mode, outcomes, expected, repaired):
+    client, bridge, signal = _run_final_response_flow(
+        *outcomes,
         requirements=make_requirements(require_thought=True),
+        mode=mode,
     )
-
-    assert signal_payload[0] == reply
-    assert signal_payload[7] == thought
-    assert bridge.message_received.emitted == [(reply, "normal", thought)]
-    assert client.metadata.response_mode == "json_schema"
-    assert client.metadata.repair_performed is False
-
-
-def test_missing_thought_is_repaired_before_reaching_ui_path():
-    reply = "복구 뒤에도 유지할 합성 답변"
-    repaired_thought = "복구된 공개용 합성 반응"
-
-    client, bridge, _signal_payload = _run_final_response_flow(
-        [
-            _provider_response(valid_envelope_json(reply=reply)),
-            _provider_response(
-                json.dumps({"thought": repaired_thought}, ensure_ascii=False)
-            ),
-        ],
-        requirements=make_requirements(require_thought=True),
-    )
-
-    assert [attempt.phase for attempt in client.attempts] == ["primary", "repair"]
-    assert bridge.message_received.emitted == [
-        (reply, "normal", repaired_thought)
-    ]
-    assert client.metadata.repair_performed is True
+    assert client.request.phases == (["primary", "repair"] if repaired else ["primary"])
+    assert (signal[0], signal[7]) == (REPLY, expected)
+    assert bridge.message_received.emitted == [(REPLY, "normal", expected)]
+    assert client.metadata.response_mode == mode.value
+    assert client.metadata.repair_performed is repaired
 
 
-def test_failed_thought_repair_preserves_reply_and_omits_only_thought():
-    reply = "복구 실패에도 표시할 합성 답변"
+@pytest.mark.parametrize(
+    ("mode", "response", "authoritative", "expected"),
+    [
+        (NATIVE, envelope_response(promises=[]), True, []),
+        (LEGACY, provider_response(f"{REPLY} [normal]", mode=LEGACY), False, ["user", "assistant"]),
+    ],
+    ids=["native", "legacy"],
+)
+def test_only_legacy_empty_promises_trigger_heuristics(mode, response, authoritative, expected):
+    calls = []
 
-    client, bridge, _signal_payload = _run_final_response_flow(
-        [
-            _provider_response(valid_envelope_json(reply=reply)),
-            RuntimeError("synthetic_repair_failure"),
-        ],
-        requirements=make_requirements(require_thought=True),
-    )
+    def record_candidates(bridge):
+        bridge._maybe_store_user_promise_candidates = lambda _items=None: calls.append("user") or []
+        bridge._maybe_store_assistant_promise_candidates = lambda _text: calls.append("assistant") or []
 
-    assert [attempt.phase for attempt in client.attempts] == ["primary", "repair"]
-    assert bridge.message_received.emitted == [(reply, "normal", "")]
-    assert client.metadata.repair_performed is True
-
-
-def test_legacy_tag_thought_reaches_the_same_worker_and_ui_path():
-    reply = "레거시 합성 답변"
-    thought = "레거시 공개용 합성 반응"
-    carrier = (
-        f"[subconscious]{thought}[/subconscious]\n"
-        f"{reply} [normal]"
-    )
-
-    client, bridge, signal_payload = _run_final_response_flow(
-        [_provider_response(carrier, mode=ResponseMode.LEGACY_TAGS)],
-        requirements=make_requirements(require_thought=True),
-        initial_mode=ResponseMode.LEGACY_TAGS,
-    )
-
-    assert signal_payload[0] == reply
-    assert signal_payload[7] == thought
-    assert bridge.message_received.emitted == [(reply, "normal", thought)]
-    assert client.metadata.response_mode == "legacy_tags"
-    assert client.metadata.promises_authoritative is False
-
-
-def test_structured_empty_promises_are_final_but_legacy_keeps_heuristics():
-    structured_fallback_calls = []
-    legacy_fallback_calls = []
-
-    def configure_structured(bridge):
-        bridge._maybe_store_user_promise_candidates = (
-            lambda _items=None: structured_fallback_calls.append("user") or []
-        )
-        bridge._maybe_store_assistant_promise_candidates = (
-            lambda _text: structured_fallback_calls.append("assistant") or []
-        )
-
-    def configure_legacy(bridge):
-        bridge._maybe_store_user_promise_candidates = (
-            lambda _items=None: legacy_fallback_calls.append("user") or []
-        )
-        bridge._maybe_store_assistant_promise_candidates = (
-            lambda _text: legacy_fallback_calls.append("assistant") or []
-        )
-
-    structured_client, _structured_bridge, _structured_signal = (
-        _run_final_response_flow(
-            [_provider_response(valid_envelope_json(promises=[]))],
-            requirements=make_requirements(enable_promises=True),
-            configure_bridge=configure_structured,
-        )
-    )
-    legacy_client, _legacy_bridge, _legacy_signal = _run_final_response_flow(
-        [
-            _provider_response(
-                "휴리스틱을 유지할 레거시 합성 답변 [normal]",
-                mode=ResponseMode.LEGACY_TAGS,
-            )
-        ],
+    client, _, _ = _run_final_response_flow(
+        response,
         requirements=make_requirements(enable_promises=True),
-        initial_mode=ResponseMode.LEGACY_TAGS,
-        configure_bridge=configure_legacy,
+        mode=mode,
+        configure=record_candidates,
     )
-
-    assert structured_client.metadata.promises_authoritative is True
-    assert structured_fallback_calls == []
-    assert legacy_client.metadata.promises_authoritative is False
-    assert legacy_fallback_calls == ["user", "assistant"]
+    assert client.metadata.promises_authoritative is authoritative
+    assert calls == expected
 
 
 def test_retry_and_repair_apply_only_final_side_effect_once():
-    discarded_event = {
-        "date": "2099-07-01",
-        "title": "폐기할 합성 일정",
-        "description": "실패한 시도",
-    }
-    final_event = {
-        "date": "2099-07-02",
-        "title": "적용할 합성 일정",
-        "description": "최종 검증 결과",
-    }
-    invalid_primary = make_valid_envelope(reply="", events=[discarded_event])
-    calendar_additions = []
+    discarded = {"date": "2099-07-01", "title": "모의 예비 측정", "description": "폐기"}
+    final = {"date": "2099-07-02", "title": "모의 본 측정", "description": "확정"}
+    additions = []
 
-    def configure_bridge(bridge):
-        bridge.settings = SimpleNamespace(
-            config={"enable_schedule_recognition": True}
-        )
-        bridge.calendar_manager = SimpleNamespace(
-            add_event=lambda **payload: calendar_additions.append(payload)
-        )
+    def record_calendar(bridge):
+        bridge.settings = SimpleNamespace(config={"enable_schedule_recognition": True})
+        bridge.calendar_manager = SimpleNamespace(add_event=lambda **event: additions.append(event))
 
-    client, bridge, _signal_payload = _run_final_response_flow(
-        [
-            _provider_response(json.dumps(invalid_primary, ensure_ascii=False)),
-            _provider_response(
-                valid_envelope_json(
-                    reply="최종 합성 답변",
-                    events=[final_event],
-                )
-            ),
-            _provider_response(
-                json.dumps(
-                    {
-                        "thought": "복구된 합성 반응",
-                        "events": [discarded_event],
-                    },
-                    ensure_ascii=False,
-                )
-            ),
-        ],
-        requirements=make_requirements(
-            require_thought=True,
-            enable_events=True,
-        ),
-        configure_bridge=configure_bridge,
+    client, bridge, _ = _run_final_response_flow(
+        envelope_response(reply="", events=[discarded]),
+        envelope_response(reply=REPLY, events=[final]),
+        repair_response(thought=THOUGHT, events=[discarded]),
+        requirements=make_requirements(require_thought=True, enable_events=True),
+        configure=record_calendar,
     )
 
-    assert [attempt.phase for attempt in client.attempts] == [
-        "primary",
-        "regenerate",
-        "repair",
-    ]
-    assert calendar_additions == [
-        {
-            "date": final_event["date"],
-            "title": final_event["title"],
-            "description": final_event["description"],
-            "source": "ai_extracted",
-        }
-    ]
-    assert bridge.message_received.emitted == [
-        ("최종 합성 답변", "normal", "복구된 합성 반응")
-    ]
+    assert client.request.phases == ["primary", "regenerate", "repair"]
+    assert additions == [{**final, "source": "ai_extracted"}]
+    assert bridge.message_received.emitted == [(REPLY, "normal", THOUGHT)]
 
 
 class _OneShotHarness(_CommonMixin):
@@ -382,39 +225,4 @@ def test_one_shot_flows_never_attach_final_reply_envelope(monkeypatch):
         "정규 응답 구조",
     )
     for _kind, _include, system_prompt in harness.calls:
-        assert all(
-            marker not in system_prompt
-            for marker in forbidden_contract_markers
-        )
-
-
-def test_hidden_native_thought_is_repaired_before_the_ui_consumes_it():
-    reply = "Visible synthetic reply"
-    repaired_thought = "Recovered public synthetic reaction"
-
-    client, bridge, signal_payload = _run_final_response_flow(
-        [
-            _provider_response(
-                valid_envelope_json(
-                    reply=reply,
-                    thought="<think>Hidden synthetic reasoning</think>",
-                )
-            ),
-            _provider_response(
-                json.dumps(
-                    {
-                        "thought": (
-                            f"[subconscious]{repaired_thought}[/subconscious]"
-                        )
-                    }
-                )
-            ),
-        ],
-        requirements=make_requirements(require_thought=True),
-    )
-
-    assert [attempt.phase for attempt in client.attempts] == ["primary", "repair"]
-    assert signal_payload[0] == reply
-    assert signal_payload[7] == repaired_thought
-    assert bridge.message_received.emitted == [(reply, "normal", repaired_thought)]
-    assert client.metadata.repair_performed is True
+        assert all(marker not in system_prompt for marker in forbidden_contract_markers)

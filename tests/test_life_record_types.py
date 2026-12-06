@@ -19,6 +19,8 @@ from src.ai.life_record_types import (
 
 SEOUL = ZoneInfo("Asia/Seoul")
 NEW_YORK = ZoneInfo("America/New_York")
+START = datetime(2099, 6, 1, 9, tzinfo=SEOUL)
+END = START + timedelta(hours=1)
 
 
 def _entry(start: datetime, end: datetime, place: str = "가상 도서관") -> dict:
@@ -30,20 +32,24 @@ def _entry(start: datetime, end: datetime, place: str = "가상 도서관") -> d
     }
 
 
-def _output(start: datetime, end: datetime) -> dict:
+def _output(start: datetime = START, end: datetime = END) -> dict:
     return {
         "entries": [_entry(start, end)],
         "ending_state": {"place": "가상 도서관", "summary": "정리를 마침"},
     }
 
 
-def _parse(payload: dict, start: datetime, end: datetime, zone: str = "Asia/Seoul"):
-    return parse_and_validate_life_record_output(
-        json.dumps(payload, ensure_ascii=False),
-        inactive_started_at=start,
-        returned_at=end,
-        timezone_name=zone,
-    )
+def _parse_raw(raw, start=START, end=END, zone="Asia/Seoul"):
+    return parse_and_validate_life_record_output(raw, inactive_started_at=start, returned_at=end,
+                                                 timezone_name=zone)
+
+
+def _parse(payload, start=START, end=END, zone="Asia/Seoul"):
+    return _parse_raw(json.dumps(payload, ensure_ascii=False), start, end, zone)
+
+
+def _stored(*records):
+    return parse_life_record_store(json.dumps({"version": 1, "records": records}, ensure_ascii=False))
 
 
 def _mood() -> dict:
@@ -63,8 +69,7 @@ def _record_dict(
     *,
     timezone_name: str = "Asia/Seoul",
 ) -> dict:
-    start = start or datetime(2099, 6, 1, 9, 0, tzinfo=SEOUL)
-    end = end or datetime(2099, 6, 1, 10, 0, tzinfo=SEOUL)
+    start, end = start or START, end or END
     created = datetime(2099, 6, 1, 10, 1, tzinfo=SEOUL)
     return {
         "id": stable_life_record_id(start, end),
@@ -118,27 +123,14 @@ def test_model_output_parses_exact_contract_and_canonicalizes_seconds():
     assert payload.ending_state.summary == "정리를 마침"
 
 
-def test_model_output_rejects_legacy_ending_status_field():
-    start = datetime(2099, 6, 1, 9, 0, tzinfo=SEOUL)
-    end = datetime(2099, 6, 1, 10, 0, tzinfo=SEOUL)
-    value = _output(start, end)
-    value["ending_state"] = {"place": "가상 도서관", "status": "정리를 마침"}
-
-    _assert_code("extra_field", _parse, value, start, end)
-
-
 @pytest.mark.parametrize(
     ("mutation", "code"),
     [
         (lambda value: value.update(extra=True), "extra_field"),
+        (lambda value: value.update(ending_state={"place": "가상 도서관", "status": "정리를 마침"}), "extra_field"),
         (lambda value: value.pop("ending_state"), "missing_field"),
         (lambda value: value.update(entries=[]), "invalid_entries"),
-        (
-            lambda value: value.update(
-                entries=value["entries"] * 25,
-            ),
-            "invalid_entries",
-        ),
+        (lambda value: value.update(entries=value["entries"] * 25), "invalid_entries"),
         (lambda value: value["entries"][0].update(extra=True), "extra_field"),
         (lambda value: value["entries"][0].update(place=" "), "invalid_text"),
         (lambda value: value["ending_state"].update(extra=True), "extra_field"),
@@ -147,12 +139,9 @@ def test_model_output_rejects_legacy_ending_status_field():
     ],
 )
 def test_model_output_rejects_shape_and_text_violations(mutation, code):
-    start = datetime(2099, 6, 1, 9, 0, tzinfo=SEOUL)
-    end = datetime(2099, 6, 1, 10, 0, tzinfo=SEOUL)
-    value = _output(start, end)
+    value = _output()
     mutation(value)
-
-    _assert_code(code, _parse, value, start, end)
+    _assert_code(code, _parse, value)
 
 
 @pytest.mark.parametrize(
@@ -164,14 +153,7 @@ def test_model_output_rejects_shape_and_text_violations(mutation, code):
     ],
 )
 def test_parser_only_strips_an_exact_json_code_fence(raw, valid):
-    start = datetime(2099, 6, 1, 9, 0, tzinfo=SEOUL)
-    end = datetime(2099, 6, 1, 10, 0, tzinfo=SEOUL)
-    if valid:
-        _assert_code("invalid_entries", parse_and_validate_life_record_output, raw,
-                     inactive_started_at=start, returned_at=end, timezone_name="Asia/Seoul")
-    else:
-        _assert_code("invalid_json", parse_and_validate_life_record_output, raw,
-                     inactive_started_at=start, returned_at=end, timezone_name="Asia/Seoul")
+    _assert_code("invalid_entries" if valid else "invalid_json", _parse_raw, raw)
 
 
 @pytest.mark.parametrize(
@@ -197,41 +179,18 @@ def test_parser_only_strips_an_exact_json_code_fence(raw, valid):
     ],
 )
 def test_model_output_rejects_invalid_utc_continuity(entries, code):
-    start = datetime(2099, 6, 1, 9, 0, tzinfo=SEOUL)
-    end = datetime(2099, 6, 1, 10, 0, tzinfo=SEOUL)
-    value = _output(start, end)
-    value["entries"] = entries(start, end)
-
-    _assert_code(code, _parse, value, start, end)
+    value = _output()
+    value["entries"] = entries(START, END)
+    _assert_code(code, _parse, value)
 
 
-def test_model_output_rejects_naive_and_wrong_zone_offset():
-    start = datetime(2099, 6, 1, 9, 0, tzinfo=SEOUL)
-    end = datetime(2099, 6, 1, 10, 0, tzinfo=SEOUL)
-    naive = _output(start, end)
-    naive["entries"][0]["started_at"] = "2099-06-01T09:00:00"
-    _assert_code("invalid_datetime", _parse, naive, start, end)
-
-    wrong = _output(start, end)
-    wrong["entries"][0]["started_at"] = "2099-06-01T09:00:00+08:00"
-    _assert_code("invalid_timezone_offset", _parse, wrong, start, end)
-
-
-def test_model_output_canonicalizes_surrounding_text_whitespace():
-    start = datetime(2099, 6, 1, 9, 0, tzinfo=SEOUL)
-    end = datetime(2099, 6, 1, 10, 0, tzinfo=SEOUL)
-    value = _output(start, end)
-    value["entries"][0]["place"] = "  가상 도서관  "
-    value["entries"][0]["activity"] = "  합성 자료 정리  "
-    value["ending_state"]["place"] = " 가상 도서관 "
-    value["ending_state"]["summary"] = "  정리를 마침  "
-
-    payload = _parse(value, start, end)
-
-    assert payload.entries[0].place == "가상 도서관"
-    assert payload.entries[0].activity == "합성 자료 정리"
-    assert payload.ending_state.place == "가상 도서관"
-    assert payload.ending_state.summary == "정리를 마침"
+@pytest.mark.parametrize(("stamp", "code"), [
+    ("2099-06-01T09:00:00", "invalid_datetime"), ("2099-06-01T09:00:00+08:00", "invalid_timezone_offset"),
+])
+def test_model_output_rejects_naive_and_wrong_zone_offset(stamp, code):
+    value = _output()
+    value["entries"][0]["started_at"] = stamp
+    _assert_code(code, _parse, value)
 
 
 def test_new_york_accepts_folds_and_rejects_spring_gap_and_wrong_offset():
@@ -242,14 +201,8 @@ def test_new_york_accepts_folds_and_rejects_spring_gap_and_wrong_offset():
 
     gap_start = datetime(2099, 3, 8, 2, 10, tzinfo=NEW_YORK)
     gap_end = datetime(2099, 3, 8, 3, 20, tzinfo=NEW_YORK)
-    _assert_code(
-        "invalid_timezone_offset",
-        _parse,
-        _output(gap_start, gap_end),
-        gap_start,
-        gap_end,
-        "America/New_York",
-    )
+    _assert_code("invalid_timezone_offset", _parse, _output(gap_start, gap_end),
+                 gap_start, gap_end, "America/New_York")
 
     start = datetime(2099, 1, 2, 9, 0, tzinfo=NEW_YORK)
     end = datetime(2099, 1, 2, 10, 0, tzinfo=NEW_YORK)
@@ -283,9 +236,7 @@ def test_factory_and_serialization_produce_immutable_valid_record():
 
 
 def test_store_round_trips_exact_envelope_and_records():
-    raw = json.dumps({"version": 1, "records": [_record_dict()]}, ensure_ascii=False)
-
-    records = parse_life_record_store(raw)
+    records = _stored(_record_dict())
 
     assert len(records) == 1
     assert records[0].revision == 1
@@ -331,199 +282,82 @@ def test_store_rejects_strict_contract_violations(mutate, code):
 
 def test_store_rejects_duplicate_ids_and_invalid_chronology():
     record = _record_dict()
-    _assert_code(
-        "duplicate_id",
-        parse_life_record_store,
-        json.dumps({"version": 1, "records": [record, record]}, ensure_ascii=False),
-    )
-
-    invalid = _record_dict()
-    invalid["updated_at"] = "2099-06-01T09:59:00+09:00"
-    _assert_code(
-        "invalid_range",
-        parse_life_record_store,
-        json.dumps({"version": 1, "records": [invalid]}, ensure_ascii=False),
-    )
+    _assert_code("duplicate_id", _stored, record, record)
+    record["updated_at"] = "2099-06-01T09:59:00+09:00"
+    _assert_code("invalid_range", _stored, record)
 
 
 def test_store_rejects_non_object_envelope_with_store_error():
     _assert_code("invalid_store", parse_life_record_store, "[]")
 
 
-def test_store_canonicalizes_surrounding_text_whitespace():
-    record = _record_dict()
-    record["entries"][0]["place"] = "  가상 도서관  "
-    record["entries"][0]["activity"] = " 합성 자료 정리 "
-    record["ending_state"]["place"] = " 가상 도서관 "
-    record["ending_state"]["summary"] = " 정리를 마침 "
-    record["mood_snapshot"]["label"] = " 차분함 "
-    record["mood_snapshot"]["short_term_mood"] = " 안정적 "
-
-    parsed = parse_life_record_store(
-        json.dumps({"version": 1, "records": [record]}, ensure_ascii=False)
-    )[0]
-
-    assert parsed.entries[0].place == "가상 도서관"
-    assert parsed.entries[0].activity == "합성 자료 정리"
-    assert parsed.ending_state["place"] == "가상 도서관"
-    assert parsed.ending_state["summary"] == "정리를 마침"
-    assert parsed.mood_snapshot["label"] == "차분함"
-    assert parsed.mood_snapshot["short_term_mood"] == "안정적"
+@pytest.mark.parametrize("stored", [False, True], ids=["model_output", "store"])
+def test_record_text_is_trimmed(stored):
+    value = _record_dict() if stored else _output()
+    value["entries"][0].update(place=" 가상 도서관 ", activity=" 합성 자료 정리 ")
+    value["ending_state"].update(place=" 가상 도서관 ", summary=" 정리를 마침 ")
+    if stored:
+        value["mood_snapshot"].update(label=" 차분함 ", short_term_mood=" 안정적 ")
+        parsed, = _stored(value)
+        assert (parsed.mood_snapshot["label"], parsed.mood_snapshot["short_term_mood"]) == ("차분함", "안정적")
+        ending = parsed.ending_state["place"], parsed.ending_state["summary"]
+    else:
+        parsed = _parse(value)
+        ending = parsed.ending_state.place, parsed.ending_state.summary
+    assert (parsed.entries[0].place, parsed.entries[0].activity) == ("가상 도서관", "합성 자료 정리")
+    assert ending == ("가상 도서관", "정리를 마침")
 
 
 def test_store_rejects_fractional_persisted_endpoint_and_new_york_offset_mismatch():
-    fractional = _record_dict()
-    fractional["created_at"] = "2099-06-01T10:01:00.100000+09:00"
-    _assert_code(
-        "invalid_datetime",
-        parse_life_record_store,
-        json.dumps({"version": 1, "records": [fractional]}, ensure_ascii=False),
-    )
-
-    start = datetime(2099, 1, 2, 9, 0, tzinfo=NEW_YORK)
-    end = datetime(2099, 1, 2, 10, 0, tzinfo=NEW_YORK)
-    wrong = _record_dict(start, end, timezone_name="America/New_York")
+    fractional = dict(_record_dict(), created_at="2099-06-01T10:01:00.100000+09:00")
+    _assert_code("invalid_datetime", _stored, fractional)
+    start = datetime(2099, 1, 2, 9, tzinfo=NEW_YORK)
+    wrong = _record_dict(start, start + timedelta(hours=1), timezone_name="America/New_York")
     wrong["inactive_started_at"] = "2099-01-02T09:00:00-04:00"
-    _assert_code(
-        "invalid_timezone_offset",
-        parse_life_record_store,
-        json.dumps({"version": 1, "records": [wrong]}, ensure_ascii=False),
-    )
+    _assert_code("invalid_timezone_offset", _stored, wrong)
 
 
 def test_public_dto_repr_does_not_expose_record_content_or_timestamps():
     sentinel = "SYNTHETIC_REPR_SENTINEL_2099"
-    start = datetime(2099, 6, 1, 9, 0, tzinfo=SEOUL)
-    end = datetime(2099, 6, 1, 10, 0, tzinfo=SEOUL)
-    output_data = _output(start, end)
-    output_data["entries"][0]["place"] = sentinel
-    output_data["entries"][0]["activity"] = sentinel
-    output_data["ending_state"] = {"place": sentinel, "summary": sentinel}
-    output = _parse(output_data, start, end)
-
-    record_data = _record_dict(start, end)
-    record_data["entries"][0]["place"] = sentinel
-    record_data["entries"][0]["activity"] = sentinel
-    record_data["ending_state"] = {"place": sentinel, "summary": sentinel}
-    record_data["mood_snapshot"]["label"] = sentinel
-    record_data["mood_snapshot"]["short_term_mood"] = sentinel
-    record = create_life_record(**record_data)
-
-    rendered = " ".join(
-        repr(value)
-        for value in (output.entries[0], output.ending_state, output, record)
-    )
-
-    assert sentinel not in rendered
-    assert "2099-" not in rendered
+    output_data, record_data = _output(), _record_dict()
+    for value in (output_data, record_data):
+        value["entries"][0].update(place=sentinel, activity=sentinel)
+        value["ending_state"] = {"place": sentinel, "summary": sentinel}
+    record_data["mood_snapshot"].update(label=sentinel, short_term_mood=sentinel)
+    output = _parse(output_data)
+    rendered = repr((output.entries[0], output.ending_state, output, create_life_record(**record_data)))
+    assert sentinel not in rendered and "2099-" not in rendered
 
 
 def test_model_and_store_normalize_huge_json_integer_parse_errors():
-    huge_integer = "9" * 4301
-    model_raw = f'{{"entries":{huge_integer},"ending_state":{{}}}}'
-    store_raw = f'{{"version":{huge_integer},"records":[]}}'
-    start = datetime(2099, 6, 1, 9, 0, tzinfo=SEOUL)
-    end = datetime(2099, 6, 1, 10, 0, tzinfo=SEOUL)
-
-    _assert_code(
-        "invalid_json",
-        parse_and_validate_life_record_output,
-        model_raw,
-        inactive_started_at=start,
-        returned_at=end,
-        timezone_name="Asia/Seoul",
-    )
-    _assert_code("invalid_store", parse_life_record_store, store_raw)
+    digits = "9" * 4301
+    _assert_code("invalid_json", _parse_raw, f'{{"entries":{digits},"ending_state":{{}}}}')
+    _assert_code("invalid_store", parse_life_record_store, f'{{"version":{digits},"records":[]}}')
 
 
 def test_model_and_store_normalize_extreme_datetime_overflow():
-    start = datetime(2099, 6, 1, 9, 0, tzinfo=SEOUL)
-    end = datetime(2099, 6, 1, 10, 0, tzinfo=SEOUL)
     extreme = datetime.max.replace(tzinfo=timezone(-timedelta(hours=23)))
+    _assert_code("invalid_datetime", _parse, _output(), extreme, END)
+    _assert_code("invalid_datetime", _stored, dict(_record_dict(), returned_at=extreme.isoformat()))
 
-    _assert_code(
-        "invalid_datetime",
-        parse_and_validate_life_record_output,
-        json.dumps(_output(start, end), ensure_ascii=False),
-        inactive_started_at=extreme,
-        returned_at=end,
-        timezone_name="Asia/Seoul",
-    )
 
+@pytest.mark.parametrize(("number", "runtime_limit", "valid"), [
+    (10**639, None, True), (10**5000, None, False), (10**1000, 1000, False),
+    (10**640 - 1, 640, True), (10**640, 640, False),
+], ids=["finite", "unserializable", "runtime-1000", "max-640", "over-640"])
+def test_mood_axis_integer_limits_in_factory_and_store(number, runtime_limit, valid):
     record = _record_dict()
-    record["returned_at"] = extreme.isoformat()
-    _assert_code(
-        "invalid_datetime",
-        parse_life_record_store,
-        json.dumps({"version": 1, "records": [record]}, ensure_ascii=False),
-    )
-
-
-def test_store_accepts_mathematically_finite_huge_integer_mood_axis():
-    huge_integer = 10**639
-    record = _record_dict()
-    record["mood_snapshot"]["valence"] = huge_integer
-
-    parsed = parse_life_record_store(
-        json.dumps({"version": 1, "records": [record]}, ensure_ascii=False)
-    )[0]
-
-    assert parsed.mood_snapshot["valence"] == huge_integer
-
-
-def test_factory_rejects_mood_integer_that_json_serializer_cannot_encode():
-    record_data = _record_dict()
-    record_data["mood_snapshot"]["valence"] = 10**5000
-
-    with pytest.raises(LifeRecordValidationError) as error:
-        record = create_life_record(**record_data)
-        json.dumps(life_record_to_dict(record), ensure_ascii=False)
-
-    assert error.value.code == "invalid_mood"
-    assert str(error.value) == "invalid_mood"
-
-
-def test_factory_result_with_supported_large_mood_integer_is_json_serializable():
-    record_data = _record_dict()
-    record_data["mood_snapshot"]["valence"] = 10**639
-
-    record = create_life_record(**record_data)
-    serialized = json.dumps(life_record_to_dict(record), ensure_ascii=False)
-
-    assert serialized
-
-
-def test_factory_rejects_1001_digit_mood_under_1000_digit_runtime_limit():
-    original_limit = sys.get_int_max_str_digits()
-    record_data = _record_dict()
-    record_data["mood_snapshot"]["valence"] = 10**1000
-
+    record["mood_snapshot"]["valence"] = number
+    original = sys.get_int_max_str_digits()
     try:
-        sys.set_int_max_str_digits(1000)
-        with pytest.raises(LifeRecordValidationError) as error:
-            record = create_life_record(**record_data)
-            json.dumps(life_record_to_dict(record), ensure_ascii=False)
+        if runtime_limit is not None:
+            sys.set_int_max_str_digits(runtime_limit)
+        if valid:
+            built = create_life_record(**record)
+            saved, = _stored(life_record_to_dict(built))
+            assert saved.mood_snapshot["valence"] == number
+        else:
+            _assert_code("invalid_mood", create_life_record, **record)
     finally:
-        sys.set_int_max_str_digits(original_limit)
-
-    assert error.value.code == "invalid_mood"
-    assert sys.get_int_max_str_digits() == original_limit
-
-
-def test_mood_integer_boundary_allows_640_digits_and_rejects_641_digits():
-    original_limit = sys.get_int_max_str_digits()
-    allowed_data = _record_dict()
-    allowed_data["mood_snapshot"]["valence"] = 10**640 - 1
-    rejected_data = _record_dict()
-    rejected_data["mood_snapshot"]["valence"] = 10**640
-
-    try:
-        sys.set_int_max_str_digits(640)
-        allowed = create_life_record(**allowed_data)
-        serialized = json.dumps(life_record_to_dict(allowed), ensure_ascii=False)
-        _assert_code("invalid_mood", create_life_record, **rejected_data)
-    finally:
-        sys.set_int_max_str_digits(original_limit)
-
-    assert serialized
-    assert sys.get_int_max_str_digits() == original_limit
+        sys.set_int_max_str_digits(original)
+    assert sys.get_int_max_str_digits() == original

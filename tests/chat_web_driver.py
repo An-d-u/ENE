@@ -26,15 +26,28 @@ class Bridge(QObject):
     mood_changed = pyqtSignal(str, float, float, float, float, str)
     promise_items_updated = pyqtSignal(str)
     promise_notice = pyqtSignal(str)
+    life_record_items_updated = pyqtSignal(str)
+    life_record_notice = pyqtSignal(str)
     token_usage_ready = pyqtSignal(str)
     summary_review_ready = pyqtSignal(str)
     summary_review_saved = pyqtSignal()
 
-    def __init__(self, case, view, parent):
+    def __init__(self, case, view, parent, loop):
         super().__init__(parent)
         self.case = case
         self.view = view
         self.calls = []
+        self.loop = loop
+        self.result = {}
+
+    @pyqtSlot(str)
+    def finishCase(self, raw):
+        self.result = json.loads(raw)
+        self.loop.quit()
+
+    @pyqtSlot(int, int)
+    def resizeViewport(self, width, height):
+        self.view.resize(width, height)
 
     @pyqtSlot(str, 'QVariantList')
     def deliver(self, signal, args):
@@ -43,6 +56,22 @@ class Bridge(QObject):
     @pyqtSlot(result=int)
     def recordedCount(self):
         return len(self.calls)
+
+    @pyqtSlot(result="QVariantList")
+    def recordedCalls(self):
+        return self.calls
+
+    @pyqtSlot(str, str)
+    def request_life_records_for_date(self, date, request_id):
+        self.calls.append(["life-list", date, request_id])
+
+    @pyqtSlot(str)
+    def regenerate_latest_life_record(self, record_id):
+        self.calls.append(["life-regenerate", record_id])
+
+    @pyqtSlot(str)
+    def open_settings_dialog_section(self, section):
+        self.calls.append(["settings", section])
 
     @pyqtSlot(str)
     def pressKey(self, key):
@@ -132,6 +161,8 @@ class LocalAssets(QWebEngineUrlRequestInterceptor):
 
 
 class Page(QWebEnginePage):
+    scriptFailed = pyqtSignal()
+
     def chooseFiles(self, mode, old_files, accepted_types):
         self.picker_filters.append(list(accepted_types))
         return self.chosen_files if mode == self.FileSelectionMode.FileSelectOpenMultiple else self.chosen_files[:1]
@@ -144,6 +175,7 @@ class Page(QWebEnginePage):
         self.logs.append(message)
         if level == self.JavaScriptConsoleMessageLevel.ErrorMessageLevel:
             self.errors.append(f"{Path(source).name}:{line} {message}")
+            self.scriptFailed.emit()
 
 
 def run_page(case):
@@ -208,7 +240,7 @@ def run_page(case):
     view.setPage(page)
     view.resize(*case["viewport"])
     channel = QWebChannel(page)
-    bridge = Bridge(case, view, channel)
+    bridge = Bridge(case, view, channel, loop)
     channel.registerObject("bridge", bridge)
     page.setWebChannel(channel)
 
@@ -232,37 +264,32 @@ def run_page(case):
     """
     inputs = "const fixture = " + json.dumps(case.get("fixture")) + ";"
     source = "(async () => {" + prelude + inputs + case["script"] + """})().then(
-        value => window.chatTestResult = JSON.stringify({value, consoleFields:window.chatTestConsoleFields}),
-        error => window.chatTestResult = JSON.stringify({error: String(error), stack: error.stack})
-    );"""
-    result = {}
-
-    def finish(raw):
-        if raw and not result:
-            result.update(json.loads(raw))
-            loop.quit()
+        value => ({value, consoleFields:window.chatTestConsoleFields}),
+        error => ({error: String(error), stack: error.stack})
+    ).then(reply => {
+        if (window.pyBridge) pyBridge.finishCase(JSON.stringify(reply));
+        else console.error(reply.error);
+    });"""
 
     def run_case(ok):
         if not ok:
-            result["error"] = "배포 HTML을 열지 못했습니다."
+            bridge.result["error"] = "배포 HTML을 열지 못했습니다."
             loop.quit()
             return
         page.runJavaScript(source)
 
-    timer = QTimer()
-    timer.timeout.connect(lambda: page.runJavaScript("window.chatTestResult", finish))
     watchdog = QTimer()
     watchdog.setSingleShot(True)
     watchdog.timeout.connect(loop.quit)
     page.loadFinished.connect(run_case)
+    page.scriptFailed.connect(loop.quit)
     view.show()
     page.load(QUrl.fromLocalFile(str(path)))
-    timer.start(25)
     watchdog.start(30000)
     loop.exec()
     watchdog.stop()
-    timer.stop()
-    if not result:
+    result = bridge.result
+    if not result and not page.errors:
         result["error"] = "브라우저 응답 시간 초과"
     result.update(calls=bridge.calls, errors=page.errors, logs=page.logs, confirmations=page.confirmations,
                   picker_filters=page.picker_filters)

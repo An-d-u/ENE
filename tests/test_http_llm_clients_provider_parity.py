@@ -4,19 +4,11 @@ import inspect
 import json
 from types import SimpleNamespace
 from typing import get_type_hints
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import requests
 
-from src.ai.http_llm_clients import (
-    AnthropicClient,
-    CohereClient,
-    GoogleCloudClient,
-    MistralClient,
-    OllamaClient,
-    OpenAICompatibleClient,
-    OpenAIResponseAPIClient,
-)
 from src.ai.llm_provider import (
     LLMClientProtocol,
     LLMProviderConfig,
@@ -29,19 +21,12 @@ from src.ai.response_protocol import (
     ResponseMode,
 )
 from tests.gemini_structured_fixtures import FakeResponse, FakeSdkClient
-from tests.http_structured_fixtures import DummyHTTPResponse
-
-
-class _DummyResponse:
-    def __init__(self, json_data):
-        self._json_data = json_data
-        self.text = ""
-
-    def raise_for_status(self):
-        return None
-
-    def json(self):
-        return self._json_data
+from tests.http_provider_fixtures import HTTP_WIRES, final_request, make_http_client
+from tests.http_structured_fixtures import (
+    DummyHTTPResponse, capture_http_posts, explicit_unsupported_error, install_client_request_sequence,
+    legacy_final_reply, native_final_reply, structured_settings,
+)
+from tests.privacy_assertions import assert_private, console_output
 
 
 RAW_OUTPUT = """
@@ -84,429 +69,208 @@ entity_names: none
 """.strip()
 
 
-def _build_openai_compatible_client():
-    return OpenAICompatibleClient(
-        api_key="k",
-        model_name="m",
-        endpoint="https://example.com/v1/chat/completions",
-        provider_name="compat",
-    )
+# 입력 장치 회귀 테스트에서도 이 팩터리로 같은 구조화 응답 설정을 사용한다.
+def _build_task10_openai_chat_client():
+    return make_http_client("openai_chat", structured=True)
 
 
-def _build_openai_response_client():
-    return OpenAIResponseAPIClient(
-        api_key="k",
-        model_name="m",
-        endpoint="https://example.com/v1/responses",
-    )
+def _build_task10_openai_responses_client():
+    return make_http_client("openai_responses", structured=True)
 
 
-def _build_mistral_client():
-    return MistralClient(
-        api_key="k",
-        model_name="m",
-        endpoint="https://example.com/v1/chat/completions",
-        provider_name="mistral",
-    )
+def _build_task10_mistral_client():
+    return make_http_client("mistral", structured=True)
 
 
-def _build_google_client():
-    return GoogleCloudClient(
-        api_key="k",
-        model_name="m",
-        endpoint="https://example.com/v1beta/models/{model}:generateContent",
-    )
+def _build_task10_google_client():
+    return make_http_client("google_cloud", structured=True)
 
 
-def _build_cohere_client():
-    return CohereClient(
-        api_key="k",
-        model_name="m",
-        endpoint="https://example.com/v1/chat",
-    )
+def _build_task10_cohere_client():
+    return make_http_client("cohere", structured=True)
 
 
-def _build_anthropic_client():
-    return AnthropicClient(
-        api_key="k",
-        model_name="m",
-        endpoint="https://example.com/v1/messages",
-    )
+def _build_task10_anthropic_client():
+    return make_http_client("anthropic", structured=True)
 
 
-def _build_ollama_client():
-    return OllamaClient(
-        api_key="k",
-        model_name="m",
-        endpoint="https://example.com/api/chat",
-    )
+def _build_task10_ollama_client():
+    return make_http_client("ollama", structured=True)
 
 
-_RUNTIME_CUSTOM_FORMATS = (
-    "openai_compatible",
-    "openai_response_api",
-    "anthropic",
-    "mistral",
-    "google_cloud",
-    "cohere",
-    "ollama",
-)
-
-_RUNTIME_PROVIDER_CASES = (
-    ("gemini", None, "gemini", ""),
-    ("openai", None, "openai_responses", ""),
-    ("openrouter", None, "openai_chat", ""),
-    ("deepseek", None, "openai_chat", ""),
-    ("anthropic", None, "anthropic", ""),
-    ("ollama", None, "ollama", ""),
-    ("custom_api", None, "openai_chat", "https://synthetic.invalid/v1/generate"),
-    (
-        "custom_api",
-        "openai_compatible",
-        "openai_chat",
-        "https://api.openai.com/v1/chat/completions",
-    ),
-    (
-        "custom_api",
-        "openai_response_api",
-        "openai_responses",
-        "https://api.openai.com/v1/responses",
-    ),
-    (
-        "custom_api",
-        "anthropic",
-        "anthropic",
-        "https://api.anthropic.com/v1/messages",
-    ),
-    (
-        "custom_api",
-        "mistral",
-        "mistral",
-        "https://api.mistral.ai/v1/chat/completions",
-    ),
-    (
-        "custom_api",
-        "google_cloud",
-        "google_cloud",
-        "https://generativelanguage.googleapis.com/"
-        "v1beta/models/{model}:generateContent",
-    ),
-    (
-        "custom_api",
-        "cohere",
-        "cohere",
-        "https://api.cohere.com/v1/chat",
-    ),
-    (
-        "custom_api",
-        "ollama",
-        "ollama",
-        "http://127.0.0.1:11434/api/chat",
-    ),
-)
-
+_CUSTOM_WIRES = {
+    "openai_compatible": ("openai_chat", "https://api.openai.com/v1/chat/completions"),
+    "openai_response_api": ("openai_responses", "https://api.openai.com/v1/responses"),
+    "anthropic": ("anthropic", "https://api.anthropic.com/v1/messages"),
+    "mistral": ("mistral", "https://api.mistral.ai/v1/chat/completions"),
+    "google_cloud": ("google_cloud", "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"),
+    "cohere": ("cohere", "https://api.cohere.com/v1/chat"),
+    "ollama": ("ollama", "http://127.0.0.1:11434/api/chat"),
+}
+_DEFAULT_WIRES = {
+    "openai": "openai_responses", "openrouter": "openai_chat", "deepseek": "openai_chat",
+    "anthropic": "anthropic", "ollama": "ollama", "custom_api": "openai_chat",
+}
+_DEFAULT_ENDPOINT = "https://synthetic.invalid/v1/generate"
 _LIFE_RESULT = '{"entries":[],"ending_state":{}}'
 _LIFE_PROMPT = "SYNTHETIC-RUNTIME-LIFE-PROMPT"
+_LIFE_SYSTEM = "SYNTHETIC-RUNTIME-LIFE-SYSTEM"
 _HISTORY_SENTINEL = "SYNTHETIC-OLD-HISTORY-MUST-NOT-BE-SENT"
+_PRIVATE_USER = "비공개 사용자 메시지"
 
 
-class _AsyncGeminiModels:
-    def __init__(self, response):
-        self.response = response
-        self.calls = []
-
-    async def generate_content(self, **kwargs):
-        self.calls.append(deepcopy(kwargs))
-        return self.response
+def _history(question, answer):
+    return [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
 
 
-def _response_body_for_wire(wire_format, text):
-    if wire_format in {"openai_chat", "mistral"}:
-        return {
-            "choices": [
-                {
-                    "message": {"content": text},
-                    "finish_reason": "stop",
-                }
-            ]
-        }
-    if wire_format == "openai_responses":
-        return {
-            "status": "completed",
-            "output_text": text,
-        }
-    if wire_format == "anthropic":
-        return {
-            "content": [{"type": "text", "text": text}],
-            "stop_reason": "end_turn",
-        }
-    if wire_format == "google_cloud":
-        return {
-            "candidates": [
-                {
-                    "content": {"parts": [{"text": text}]},
-                    "finishReason": "STOP",
-                }
-            ]
-        }
-    if wire_format == "cohere":
-        return {"text": text, "finish_reason": "COMPLETE"}
-    if wire_format == "ollama":
-        return {
-            "message": {"content": text},
-            "done": True,
-            "done_reason": "stop",
-        }
-    raise AssertionError(f"지원하지 않는 합성 wire입니다: {wire_format}")
+def _response_body(wire, text, *, finished=True):
+    if wire in {"openai_chat", "mistral"}:
+        stop = {"finish_reason": "stop"} if finished else {}
+        return {"choices": [{"message": {"content": text}, **stop}]}
+    if wire == "google_cloud":
+        stop = {"finishReason": "STOP"} if finished else {}
+        return {"candidates": [{"content": {"parts": [{"text": text}]}, **stop}]}
+    body, stop = {
+        "openai_responses": ({"output_text": text}, {"status": "completed"}),
+        "anthropic": ({"content": [{"type": "text", "text": text}]}, {"stop_reason": "end_turn"}),
+        "cohere": ({"text": text}, {"finish_reason": "COMPLETE"}),
+        "ollama": ({"message": {"content": text}}, {"done": True, "done_reason": "stop"}),
+    }[wire]
+    return body | stop if finished else body
 
 
-def _assert_life_payload_uses_selected_wire(payload, wire_format):
-    if wire_format in {"openai_chat", "mistral", "ollama"}:
-        assert payload["messages"][0] == {
-            "role": "system",
-            "content": "SYNTHETIC-RUNTIME-LIFE-SYSTEM",
-        }
-        assert payload["messages"][-1] == {
-            "role": "user",
-            "content": _LIFE_PROMPT,
-        }
-        if wire_format == "mistral":
+def _post_replies(monkeypatch, wire, *replies, finished=True):
+    return capture_http_posts(monkeypatch, *(
+        _response_body(wire, reply, finished=finished) if isinstance(reply, str) else reply
+        for reply in replies
+    ))
+
+
+def _assert_life_payload_uses_selected_wire(payload, wire):
+    if wire in {"openai_chat", "mistral", "ollama"}:
+        assert payload["messages"][0] == {"role": "system", "content": _LIFE_SYSTEM}
+        assert payload["messages"][-1] == {"role": "user", "content": _LIFE_PROMPT}
+        if wire == "mistral":
             assert payload["response_format"]["type"] == "json_schema"
-        elif wire_format == "ollama":
+        if wire == "ollama":
             assert payload["format"]["type"] == "object"
-    elif wire_format == "openai_responses":
-        assert payload["instructions"] == "SYNTHETIC-RUNTIME-LIFE-SYSTEM"
-        assert payload["input"] == [
-            {
-                "role": "user",
-                "content": [{"type": "input_text", "text": _LIFE_PROMPT}],
-            }
-        ]
-    elif wire_format == "anthropic":
-        assert payload["system"] == "SYNTHETIC-RUNTIME-LIFE-SYSTEM"
-        assert payload["messages"] == [
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": _LIFE_PROMPT}],
-            }
-        ]
-    elif wire_format == "google_cloud":
-        assert payload["systemInstruction"] == {
-            "parts": [{"text": "SYNTHETIC-RUNTIME-LIFE-SYSTEM"}]
-        }
-        assert payload["contents"] == [
-            {"role": "user", "parts": [{"text": _LIFE_PROMPT}]}
-        ]
-    elif wire_format == "cohere":
-        assert payload["preamble"] == "SYNTHETIC-RUNTIME-LIFE-SYSTEM"
+    elif wire == "openai_responses":
+        assert payload["instructions"] == _LIFE_SYSTEM
+        assert payload["input"] == [{"role": "user", "content": [{"type": "input_text", "text": _LIFE_PROMPT}]}]
+    elif wire == "anthropic":
+        assert payload["system"] == _LIFE_SYSTEM
+        assert payload["messages"] == [{"role": "user", "content": [{"type": "text", "text": _LIFE_PROMPT}]}]
+    elif wire == "google_cloud":
+        assert payload["systemInstruction"] == {"parts": [{"text": _LIFE_SYSTEM}]}
+        assert payload["contents"] == [{"role": "user", "parts": [{"text": _LIFE_PROMPT}]}]
+    else:
+        assert wire == "cohere"
+        assert payload["preamble"] == _LIFE_SYSTEM
         assert payload["message"] == _LIFE_PROMPT
         assert payload["chat_history"] == []
-    else:
-        raise AssertionError(f"지원하지 않는 합성 wire입니다: {wire_format}")
 
 
-@pytest.mark.parametrize(
-    ("provider", "custom_format", "expected_wire", "endpoint"),
-    _RUNTIME_PROVIDER_CASES,
-    ids=(
-        "gemini",
-        "openai",
-        "openrouter",
-        "deepseek",
-        "anthropic",
-        "ollama",
-        "custom-default",
-        "custom-openai-chat",
-        "custom-openai-responses",
-        "custom-anthropic",
-        "custom-mistral",
-        "custom-google",
-        "custom-cohere",
-        "custom-ollama",
-    ),
-)
-def test_every_runtime_client_executes_life_record_on_selected_wire_without_history(
-    monkeypatch,
-    provider,
-    custom_format,
-    expected_wire,
-    endpoint,
-):
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: "SYNTHETIC-RUNTIME-LIFE-SYSTEM",
-    )
-    settings = {}
+def _runtime_client(provider, custom_format=None, endpoint=_DEFAULT_ENDPOINT, **settings):
     if provider == "custom_api":
-        settings = {
-            "custom_api_format": custom_format or "openai_compatible",
-            "custom_api_url": endpoint,
-            "custom_api_request_model": "synthetic-model",
-        }
+        settings.update(custom_api_format=custom_format or "openai_compatible",
+                        custom_api_url=endpoint, custom_api_request_model="synthetic-model")
+    config = LLMProviderConfig(provider=provider, api_key="synthetic-key", model_name="synthetic-model")
+    return create_llm_client(config, settings=settings)
 
-    gemini_models = None
-    if provider == "gemini":
-        sdk = FakeSdkClient(chat_responses=[], repair_responses=[])
-        gemini_models = _AsyncGeminiModels(FakeResponse(_LIFE_RESULT))
-        sdk.aio = SimpleNamespace(models=gemini_models)
-        monkeypatch.setattr(
-            "src.ai.llm_client.genai.Client",
-            lambda **_kwargs: sdk,
-        )
-        monkeypatch.setattr(
-            "src.ai.llm_client.build_life_record_system_instruction",
-            lambda _settings: "SYNTHETIC-RUNTIME-LIFE-SYSTEM",
-        )
 
-    captured = []
-
-    def fake_post(url, *, headers=None, json=None, timeout=None):
-        captured.append(
-            {
-                "url": url,
-                "headers": deepcopy(headers),
-                "json": deepcopy(json),
-                "timeout": timeout,
-            }
-        )
-        return DummyHTTPResponse(_response_body_for_wire(expected_wire, _LIFE_RESULT))
-
-    monkeypatch.setattr(requests, "post", fake_post)
-    client = create_llm_client(
-        LLMProviderConfig(
-            provider=provider,
-            api_key="synthetic-key",
-            model_name="synthetic-model",
-        ),
-        settings=settings,
-    )
-
-    if provider == "gemini":
-        client.chat = client._create_chat_session(
-            history=[{"role": "user", "parts": [{"text": _HISTORY_SENTINEL}]}]
-        )
-        original_history = deepcopy(client.chat.get_history(curated=True))
-    else:
-        client._history = [{"role": "user", "content": _HISTORY_SENTINEL}]
-        original_history = deepcopy(client._history)
+@pytest.mark.parametrize(("provider", "custom_format", "wire", "endpoint"), [
+    *(pytest.param(provider, None, wire, _DEFAULT_ENDPOINT, id=provider) for provider, wire in _DEFAULT_WIRES.items()),
+    *(pytest.param("custom_api", fmt, wire, url, id=f"custom-{fmt}") for fmt, (wire, url) in _CUSTOM_WIRES.items()),
+])
+def test_runtime_http_life_record_uses_selected_wire_without_history(monkeypatch, provider, custom_format, wire, endpoint):
+    monkeypatch.setattr("src.ai.http_llm_common.build_life_record_system_instruction", lambda _settings: _LIFE_SYSTEM)
+    calls = _post_replies(monkeypatch, wire, _LIFE_RESULT)
+    client = _runtime_client(provider, custom_format, endpoint)
+    before = [{"role": "user", "content": _HISTORY_SENTINEL}]
+    client._history = deepcopy(before)
 
     result = asyncio.run(client.generate_life_record_once(_LIFE_PROMPT))
 
     assert isinstance(result, OneShotGenerationResult)
     assert result.text == _LIFE_RESULT
-    if provider == "gemini":
-        assert gemini_models is not None
-        assert len(gemini_models.calls) == 1
-        assert gemini_models.calls[0]["contents"] == _LIFE_PROMPT
-        assert _HISTORY_SENTINEL not in json.dumps(
-            gemini_models.calls[0],
-            ensure_ascii=False,
-        )
-        assert client.chat.get_history(curated=True) == original_history
-        return
-
-    assert client.wire_format == expected_wire
-    assert len(captured) == 1
-    payload = captured[0]["json"]
-    _assert_life_payload_uses_selected_wire(payload, expected_wire)
-    assert _HISTORY_SENTINEL not in json.dumps(payload, ensure_ascii=False)
-    assert client._history == original_history
+    assert client.wire_format == wire
+    call, = calls
+    _assert_life_payload_uses_selected_wire(call["json"], wire)
+    assert _HISTORY_SENTINEL not in json.dumps(call["json"], ensure_ascii=False)
+    assert client._history == before
     if custom_format == "ollama":
         assert client.provider_name == "custom_api"
-        assert client.wire_format == "ollama"
-        assert payload["format"]["type"] == "object"
 
 
-@pytest.mark.parametrize(
-    ("provider", "custom_format"),
-    [
-        *((provider, None) for provider in get_supported_llm_providers()),
-        *(("custom_api", format_value) for format_value in _RUNTIME_CUSTOM_FORMATS),
-    ],
-    ids=[
-        *get_supported_llm_providers(),
-        *(f"custom-{format_value}" for format_value in _RUNTIME_CUSTOM_FORMATS),
-    ],
-)
-def test_every_runtime_selectable_client_satisfies_life_record_protocol(
-    provider,
-    custom_format,
-):
-    settings = {
-        "custom_api_format": custom_format or "openai_compatible",
-        "custom_api_url": "https://synthetic.invalid/v1/generate",
-        "custom_api_request_model": "synthetic-model",
-    }
-    client = create_llm_client(
-        LLMProviderConfig(
-            provider=provider,
-            api_key="synthetic-key",
-            model_name="synthetic-model",
-        ),
-        settings=settings,
+def test_runtime_gemini_life_record_uses_sdk_without_history(monkeypatch):
+    sdk = FakeSdkClient(chat_responses=[])
+    sent = []
+
+    def capture(**kwargs):
+        sent.append(deepcopy(kwargs))
+        return FakeResponse(_LIFE_RESULT)
+
+    generate = AsyncMock(side_effect=capture)
+    sdk.aio = SimpleNamespace(models=SimpleNamespace(generate_content=generate))
+    monkeypatch.setattr("src.ai.llm_client.genai.Client", lambda **_kwargs: sdk)
+    monkeypatch.setattr("src.ai.llm_client.build_life_record_system_instruction", lambda _settings: _LIFE_SYSTEM)
+    http = capture_http_posts(monkeypatch)
+    client = _runtime_client("gemini")
+    client.chat = client._create_chat_session(history=[{"role": "user", "parts": [{"text": _HISTORY_SENTINEL}]}])
+    before = deepcopy(client.chat.get_history(curated=True))
+
+    result = asyncio.run(client.generate_life_record_once(_LIFE_PROMPT))
+
+    assert isinstance(result, OneShotGenerationResult)
+    assert result.text == _LIFE_RESULT
+    assert http == []
+    generate.assert_awaited_once()
+    request, = sent
+    assert request["contents"] == _LIFE_PROMPT
+    assert _HISTORY_SENTINEL not in json.dumps(request, ensure_ascii=False)
+    assert client.chat.get_history(curated=True) == before
+
+
+def _assert_life_method(client):
+    assert inspect.iscoroutinefunction(client.generate_life_record_once)
+    assert get_type_hints(client.generate_life_record_once)["return"] is OneShotGenerationResult
+
+
+@pytest.mark.parametrize(("provider", "custom_format"), [
+    *(pytest.param(provider, None, id=provider) for provider in get_supported_llm_providers()),
+    *(pytest.param("custom_api", fmt, id=f"custom-{fmt}") for fmt in _CUSTOM_WIRES),
+])
+def test_every_runtime_selectable_client_satisfies_life_record_protocol(provider, custom_format):
+    client = _runtime_client(
+        provider, custom_format, custom_api_format=custom_format or "openai_compatible",
+        custom_api_url=_DEFAULT_ENDPOINT, custom_api_request_model="synthetic-model",
     )
-
     assert isinstance(client, LLMClientProtocol)
-    assert inspect.iscoroutinefunction(client.generate_life_record_once)
-    assert (
-        get_type_hints(client.generate_life_record_once).get("return")
-        is OneShotGenerationResult
-    )
+    _assert_life_method(client)
 
 
-@pytest.mark.parametrize(
-    "factory",
-    [
-        _build_openai_compatible_client,
-        _build_openai_response_client,
-        _build_anthropic_client,
-    ],
-    ids=("openai-chat", "openai-responses", "anthropic"),
-)
-def test_native_http_clients_expose_async_life_record_generation(factory):
-    client = factory()
-
-    assert inspect.iscoroutinefunction(client.generate_life_record_once)
-    assert (
-        get_type_hints(client.generate_life_record_once).get("return")
-        is OneShotGenerationResult
-    )
+@pytest.mark.parametrize("wire", ["openai_chat", "openai_responses", "anthropic"])
+def test_native_http_clients_expose_async_life_record_generation(wire):
+    _assert_life_method(make_http_client(wire))
 
 
 @pytest.fixture(params=("mistral", "google_cloud", "cohere"))
 def custom_schema_chat(request):
-    from tests.http_structured_fixtures import structured_settings
-
-    return create_llm_client(
-        LLMProviderConfig(
-            provider="custom_api", api_key="synthetic-key", model_name="synthetic-model",
-        ),
-        settings=structured_settings(
-            custom_api_format=request.param, custom_api_url="https://gateway.example.invalid/v1/chat",
-        ),
-    )
+    return _runtime_client("custom_api", request.param, "https://gateway.example.invalid/v1/chat", **structured_settings())
 
 
-def _capture_chat_formats(monkeypatch, wire, *outcomes):
+def _chat_formats(wire, calls):
     formats = []
-    responses = iter(outcomes)
-
-    def fake_post(_url, *, json, **_kwargs):
-        if wire == "google_cloud":
-            if "generation_config" in json:
-                assert "generationConfig" not in json
-                assert "responseFormat" not in json["generation_config"]
-                formats.append(None)
-            else:
-                formats.append(json["generationConfig"]["responseFormat"])
+    for call in calls:
+        payload = call["json"]
+        if wire != "google_cloud":
+            formats.append(payload.get("response_format"))
+        elif "generation_config" in payload:
+            assert "generationConfig" not in payload
+            assert "responseFormat" not in payload["generation_config"]
+            formats.append(None)
         else:
-            formats.append(json.get("response_format"))
-        outcome = next(responses)
-        if isinstance(outcome, DummyHTTPResponse):
-            return outcome
-        return DummyHTTPResponse(_response_body_for_wire(wire, outcome))
-
-    monkeypatch.setattr(requests, "post", fake_post)
+            formats.append(payload["generationConfig"]["responseFormat"])
     return formats
 
 
@@ -517,11 +281,9 @@ def test_custom_chat_sends_native_final_and_repair_schema(monkeypatch, custom_sc
         get_response_envelope_v1_schema,
         get_response_repair_schema,
     )
-    from tests.http_structured_fixtures import native_final_reply
-
     client = custom_schema_chat
     client.settings["enable_ene_thoughts"] = True
-    formats = _capture_chat_formats(
+    calls = _post_replies(
         monkeypatch, client.wire_format,
         native_final_reply("합성 도형은 둘입니다."),
         '{"thought":"도형 수를 확인했다."}',
@@ -534,6 +296,7 @@ def test_custom_chat_sends_native_final_and_repair_schema(monkeypatch, custom_sc
         (RESPONSE_ENVELOPE_SCHEMA_NAME, get_response_envelope_v1_schema()),
         (RESPONSE_REPAIR_SCHEMA_NAME, get_response_repair_schema(("thought",))),
     ]
+    formats = _chat_formats(client.wire_format, calls)
     if client.wire_format == "mistral":
         assert formats == [
             {
@@ -552,318 +315,99 @@ def test_custom_chat_sends_native_final_and_repair_schema(monkeypatch, custom_sc
 
 
 def test_custom_chat_forced_legacy_omits_schema(monkeypatch, custom_schema_chat):
-    from tests.http_structured_fixtures import legacy_final_reply
-
     client = custom_schema_chat
     client.settings["structured_response_mode"] = "legacy"
-    formats = _capture_chat_formats(
+    calls = _post_replies(
         monkeypatch, client.wire_format, legacy_final_reply("원형입니다."),
     )
 
     assert client.send_message("가상 도형의 모양을 알려 줘.")[0] == "원형입니다."
-    assert formats == [None]
+    assert _chat_formats(client.wire_format, calls) == [None]
 
 
 def test_mistral_on_openrouter_sends_only_mistral_schema_options(monkeypatch):
-    from tests.http_structured_fixtures import native_final_reply, structured_settings
-
-    client = create_llm_client(
-        LLMProviderConfig(provider="custom_api", api_key="synthetic-key", model_name="synthetic-model"),
-        settings=structured_settings(
-            custom_api_format="mistral", custom_api_url="https://openrouter.ai/api/v1/chat/completions",
-        ),
-    )
-    calls = []
-
-    def fake_post(_url, *, json, **_kwargs):
-        calls.append(json)
-        return DummyHTTPResponse(_response_body_for_wire("mistral", native_final_reply("도형 표식입니다.")))
-
-    monkeypatch.setattr(requests, "post", fake_post)
+    client = _runtime_client("custom_api", "mistral", "https://openrouter.ai/api/v1/chat/completions", **structured_settings())
+    calls = _post_replies(monkeypatch, "mistral", native_final_reply("도형 표식입니다."))
 
     assert client.send_message("가상 표식을 읽어 줘.")[0] == "도형 표식입니다."
-    payload, = calls
+    payload = calls[0]["json"]
+    assert len(calls) == 1
     assert payload["response_format"]["type"] == "json_schema"
     assert "provider" not in payload
 
 
 def test_custom_chat_explicit_unsupported_retries_and_caches_legacy(monkeypatch, custom_schema_chat):
-    from tests.http_structured_fixtures import legacy_final_reply
-
     client = custom_schema_chat
     unsupported_message = (
         """Unknown name "responseFormat" at 'generationConfig': Cannot find field."""
         if client.wire_format == "google_cloud" else "Unknown parameter: response_format"
     )
     unsupported = DummyHTTPResponse({"error": {"message": unsupported_message}}, status_code=400)
-    formats = _capture_chat_formats(
+    calls = _post_replies(
         monkeypatch, client.wire_format, unsupported,
         legacy_final_reply("사각형입니다."), legacy_final_reply("삼각형입니다."),
     )
 
     assert client.send_message("첫 번째 가상 도형은 어떤 모양이야?")[0] == "사각형입니다."
     assert client.send_message("두 번째 가상 도형은 어떤 모양이야?")[0] == "삼각형입니다."
+    formats = _chat_formats(client.wire_format, calls)
     assert formats[0] is not None
     assert formats[1:] == [None, None]
 
 
-@pytest.mark.parametrize(
-    ("factory", "request_name", "request_args", "extract_prompt", "response_body"),
-    [
-        (
-            _build_openai_compatible_client,
-            "_request_openai",
-            ("테스트",),
-            lambda payload: payload["messages"][0]["content"],
-            {"choices": [{"message": {"content": "응답"}}]},
-        ),
-        (
-            _build_google_client,
-            "_request_google",
-            ("테스트",),
-            lambda payload: payload["systemInstruction"]["parts"][0]["text"],
-            {"candidates": [{"content": {"parts": [{"text": "응답"}]}}]},
-        ),
-        (
-            _build_cohere_client,
-            "_request_cohere",
-            ("테스트",),
-            lambda payload: payload["preamble"],
-            {"text": "응답"},
-        ),
-        (
-            _build_anthropic_client,
-            "_request_anthropic",
-            ([{"type": "text", "text": "테스트"}],),
-            lambda payload: payload["system"],
-            {"content": [{"type": "text", "text": "응답"}]},
-        ),
-        (
-            _build_ollama_client,
-            "_request_ollama",
-            ("테스트",),
-            lambda payload: payload["messages"][0]["content"],
-            {"message": {"content": "응답"}},
-        ),
-    ],
-    ids=["openai_compatible", "google_cloud", "cohere", "anthropic", "ollama"],
-)
-def test_provider_requests_include_analysis_appendix(
-    monkeypatch,
-    factory,
-    request_name,
-    request_args,
-    extract_prompt,
-    response_body,
-):
-    captured = {}
-
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured["json"] = json
-        return _DummyResponse(response_body)
-
-    monkeypatch.setattr("src.ai.http_llm_clients.requests.post", fake_post)
-
-    client = factory()
-    getattr(client, request_name)(*request_args)
-
-    assert any(marker in extract_prompt(captured["json"]) for marker in ANALYSIS_APPENDIX_MARKERS)
+_LEGACY_WIRES = ("openai_chat", "google_cloud", "cohere", "anthropic", "ollama")
 
 
-@pytest.mark.parametrize(
-    ("factory", "request_name", "request_args", "response_body", "expected_provider_format"),
-    [
-        (
-            _build_openai_compatible_client,
-            "_request_openai",
-            ("비공개 사용자 메시지",),
-            {"choices": [{"message": {"content": "응답"}}]},
-            "openai_chat",
-        ),
-        (
-            _build_openai_response_client,
-            "_request_responses",
-            ("비공개 사용자 메시지",),
-            {"output_text": "응답"},
-            "openai_responses",
-        ),
-        (
-            _build_mistral_client,
-            "_request_openai",
-            ("비공개 사용자 메시지",),
-            {"choices": [{"message": {"content": "응답"}}]},
-            "mistral",
-        ),
-        (
-            _build_google_client,
-            "_request_google",
-            ("비공개 사용자 메시지",),
-            {"candidates": [{"content": {"parts": [{"text": "응답"}]}}]},
-            "google_cloud",
-        ),
-        (
-            _build_cohere_client,
-            "_request_cohere",
-            ("비공개 사용자 메시지",),
-            {"text": "응답"},
-            "cohere",
-        ),
-        (
-            _build_anthropic_client,
-            "_request_anthropic",
-            ([{"type": "text", "text": "비공개 사용자 메시지"}],),
-            {"content": [{"type": "text", "text": "응답"}]},
-            "anthropic",
-        ),
-        (
-            _build_ollama_client,
-            "_request_ollama",
-            ("비공개 사용자 메시지",),
-            {"message": {"content": "응답"}},
-            "ollama",
-        ),
-    ],
-    ids=["openai_compatible", "openai_responses", "mistral", "google_cloud", "cohere", "anthropic", "ollama"],
-)
-def test_provider_requests_record_privacy_safe_context_fingerprint(
-    monkeypatch,
-    factory,
-    request_name,
-    request_args,
-    response_body,
-    expected_provider_format,
-):
-    captured = {}
+@pytest.mark.parametrize("wire", _LEGACY_WIRES)
+def test_provider_requests_include_analysis_appendix(monkeypatch, wire):
+    calls = _post_replies(monkeypatch, wire, "응답", finished=False)
+    final_request(make_http_client(wire), wire, "테스트")
+    payload = calls[0]["json"]
+    if wire in {"openai_chat", "ollama"}:
+        prompt = payload["messages"][0]["content"]
+    elif wire == "google_cloud":
+        prompt = payload["systemInstruction"]["parts"][0]["text"]
+    else:
+        prompt = payload["system" if wire == "anthropic" else "preamble"]
+    assert any(marker in prompt for marker in ANALYSIS_APPENDIX_MARKERS)
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured["json"] = json
-        return _DummyResponse(response_body)
 
-    monkeypatch.setattr("src.ai.http_llm_clients.requests.post", fake_post)
+@pytest.mark.parametrize("wire", HTTP_WIRES)
+@pytest.mark.parametrize("kind", [LLMRequestKind.FINAL_REPLY, LLMRequestKind.SUMMARY])
+def test_request_transmits_only_its_context_and_records_private_fingerprint(monkeypatch, wire, kind):
+    final = kind is LLMRequestKind.FINAL_REPLY
+    history = _history("비공개 이전 질문", "비공개 이전 답변") if final else _history("오래된 히스토리", "오래된 답변")
+    client = make_http_client(wire)
+    client._history = deepcopy(history)
+    calls = _post_replies(monkeypatch, wire, "응답", finished=False)
+    if final:
+        final_request(client, wire, _PRIVATE_USER)
+    else:
+        assert client._request_one_shot_raw("요약 프롬프트", request_kind=kind) == "응답"
 
-    client = factory()
-    client._history = [
-        {"role": "user", "content": "비공개 이전 질문"},
-        {"role": "assistant", "content": "비공개 이전 답변"},
-    ]
-
-    getattr(client, request_name)(*request_args)
-
+    call, = calls
+    payload = call["json"]
     fingerprint = client.get_last_request_context_fingerprint()
-    serialized = str(fingerprint)
-
-    assert fingerprint["system_prompt_sha256"]
-    assert fingerprint["provider_format"] == expected_provider_format
-    assert fingerprint["user_content_sha256"]
-    assert fingerprint["history_sha256"]
-    assert fingerprint["history_turns"] == 2
-    assert fingerprint["request_kind"] == LLMRequestKind.FINAL_REPLY.value
+    assert fingerprint["provider_format"] == (wire if final else f"{wire}_one_shot")
+    assert fingerprint["history_turns"] == (2 if final else 0)
+    assert fingerprint["request_kind"] == kind.value
     assert fingerprint["response_mode"] == ResponseMode.LEGACY_TAGS.value
     assert fingerprint["schema_version"] == "1"
-    assert client.get_conversation_history() == [
-        {"role": "user", "content": "비공개 이전 질문"},
-        {"role": "assistant", "content": "비공개 이전 답변"},
-    ]
-    assert "비공개" not in serialized
-    assert "사용자 메시지" not in serialized
-    assert "이전 질문" not in serialized
-    assert "비공개 이전 질문" in str(captured["json"])
-    assert "비공개 사용자 메시지" in str(captured["json"])
-
-
-@pytest.mark.parametrize(
-    ("factory", "response_body", "expected_provider_format", "payload_to_text"),
-    [
-        (
-            _build_openai_compatible_client,
-            {"choices": [{"message": {"content": "응답"}}]},
-            "openai_chat_one_shot",
-            lambda payload: str(payload["messages"]),
-        ),
-        (
-            _build_openai_response_client,
-            {"output_text": "응답"},
-            "openai_responses_one_shot",
-            lambda payload: str(payload["input"]),
-        ),
-        (
-            _build_mistral_client,
-            {"choices": [{"message": {"content": "응답"}}]},
-            "mistral_one_shot",
-            lambda payload: str(payload["messages"]),
-        ),
-        (
-            _build_google_client,
-            {"candidates": [{"content": {"parts": [{"text": "응답"}]}}]},
-            "google_cloud_one_shot",
-            lambda payload: str(payload["contents"]),
-        ),
-        (
-            _build_cohere_client,
-            {"text": "응답"},
-            "cohere_one_shot",
-            lambda payload: str(payload),
-        ),
-        (
-            _build_anthropic_client,
-            {"content": [{"type": "text", "text": "응답"}]},
-            "anthropic_one_shot",
-            lambda payload: str(payload["messages"]),
-        ),
-        (
-            _build_ollama_client,
-            {"message": {"content": "응답"}},
-            "ollama_one_shot",
-            lambda payload: str(payload["messages"]),
-        ),
-    ],
-    ids=["openai_compatible", "openai_responses", "mistral", "google_cloud", "cohere", "anthropic", "ollama"],
-)
-def test_provider_one_shot_requests_exclude_history_and_record_one_shot_fingerprint(
-    monkeypatch,
-    factory,
-    response_body,
-    expected_provider_format,
-    payload_to_text,
-):
-    captured = {}
-
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured["json"] = json
-        return _DummyResponse(response_body)
-
-    monkeypatch.setattr("src.ai.http_llm_clients.requests.post", fake_post)
-
-    client = factory()
-    client._history = [
-        {"role": "user", "content": "오래된 히스토리"},
-        {"role": "assistant", "content": "오래된 답변"},
-    ]
-
-    assert client._request_one_shot_raw(
-        "요약 프롬프트",
-        request_kind=LLMRequestKind.SUMMARY,
-    ) == "응답"
-
-    fingerprint = client.get_last_request_context_fingerprint()
-    payload_text = payload_to_text(captured["json"])
-
-    assert fingerprint["provider_format"] == expected_provider_format
-    assert fingerprint["history_turns"] == 0
-    assert fingerprint["request_kind"] == LLMRequestKind.SUMMARY.value
-    assert fingerprint["response_mode"] == ResponseMode.LEGACY_TAGS.value
-    assert fingerprint["schema_version"] == "1"
-    assert client.get_conversation_history() == [
-        {"role": "user", "content": "오래된 히스토리"},
-        {"role": "assistant", "content": "오래된 답변"},
-    ]
-    assert "요약 프롬프트" in payload_text
-    assert "오래된 히스토리" not in payload_text
-    assert "오래된 답변" not in payload_text
+    assert client.get_conversation_history() == history
+    if final:
+        assert all(fingerprint[key] for key in ("system_prompt_sha256", "user_content_sha256", "history_sha256"))
+        assert_private(str(fingerprint), ("비공개", "사용자 메시지", "이전 질문"))
+        assert history[0]["content"] in str(payload)
+        assert _PRIVATE_USER in str(payload)
+    else:
+        fields = {"openai_responses": "input", "google_cloud": "contents"}
+        content = payload if wire == "cohere" else payload[fields.get(wire, "messages")]
+        assert "요약 프롬프트" in str(content)
+        assert_private(str(payload), (turn["content"] for turn in history))
 
 
 def test_request_context_deep_copies_nested_history_before_fingerprinting():
-    client = _build_openai_compatible_client()
+    client = make_http_client("openai_chat")
     image_turn = {
         "role": "user",
         "content": [
@@ -890,7 +434,7 @@ def test_request_context_deep_copies_nested_history_before_fingerprinting():
 
 
 def test_request_context_fingerprint_records_kind_mode_and_schema_version():
-    client = _build_openai_compatible_client()
+    client = make_http_client("openai_chat")
 
     context = client._build_request_context(
         "합성 요청",
@@ -905,564 +449,194 @@ def test_request_context_fingerprint_records_kind_mode_and_schema_version():
     assert fingerprint["schema_version"] == "1"
 
 
-def test_summary_retry_remains_a_summary_request(monkeypatch):
-    client = _build_openai_compatible_client()
-    calls = []
-    responses = iter(["[SUMMARY]\n부분 합성 요약", SUMMARY_OUTPUT])
-
-    def fake_one_shot(_prompt, *, request_kind, include_sub_prompt=True):
-        calls.append((request_kind, include_sub_prompt))
-        return next(responses)
-
-    monkeypatch.setattr(client, "_request_one_shot_raw", fake_one_shot)
-
-    assert client._request_summary_text("합성 요약 입력") == SUMMARY_OUTPUT
-    assert calls == [
-        (LLMRequestKind.SUMMARY, False),
-        (LLMRequestKind.SUMMARY, False),
-    ]
-
-
 def test_http_web_search_decision_uses_decision_request_kind(monkeypatch):
-    client = _build_openai_compatible_client()
-    calls = []
-
-    def fake_one_shot(_prompt, *, request_kind, include_sub_prompt=True):
-        calls.append((request_kind, include_sub_prompt))
-        return '{"should_search": false, "query": "", "reason": "synthetic context"}'
-
-    monkeypatch.setattr(client, "_request_one_shot_raw", fake_one_shot)
-
+    client = make_http_client("openai_chat")
+    generate = Mock(return_value='{"should_search": false, "query": "", "reason": "synthetic context"}')
+    monkeypatch.setattr(client, "_request_one_shot_raw", generate)
     decision = client._create_web_search_decision_provider()("합성 최신 정보 질문")
-
     assert decision.should_search is False
-    assert calls == [(LLMRequestKind.DECISION, False)]
+    assert generate.call_args.kwargs == {"request_kind": LLMRequestKind.DECISION, "include_sub_prompt": False}
+    generate.assert_called_once()
 
 
-def test_http_markdown_diary_and_note_requests_use_explicit_kinds(monkeypatch):
-    client = _build_openai_compatible_client()
-    calls = []
-
-    async def fake_memory_context(_message):
-        return "합성 메모리 컨텍스트"
-
-    def fake_one_shot(_prompt, *, request_kind, include_sub_prompt=True):
-        calls.append((request_kind, include_sub_prompt))
-        return "합성 일회성 응답"
-
-    monkeypatch.setattr(client, "_build_memory_context", fake_memory_context)
-    monkeypatch.setattr(client, "_request_one_shot_raw", fake_one_shot)
-
-    asyncio.run(client.generate_markdown_document("합성 문서 요청"))
-    asyncio.run(client.generate_diary_completion_reply("합성 일기 완료 컨텍스트"))
-    asyncio.run(client.generate_note_command_plan("합성 노트 계획 컨텍스트"))
-    asyncio.run(client.generate_note_execution_report("합성 노트 완료 컨텍스트"))
-
-    assert calls == [
-        (LLMRequestKind.MARKDOWN, False),
-        (LLMRequestKind.PLAIN_TEXT, True),
-        (LLMRequestKind.DECISION, False),
-        (LLMRequestKind.PLAIN_TEXT, True),
-    ]
+def test_http_one_shot_methods_use_explicit_kinds(monkeypatch):
+    client = make_http_client("openai_chat")
+    generate = Mock(return_value="합성 일회성 응답")
+    monkeypatch.setattr(client, "_request_one_shot_raw", generate)
+    monkeypatch.setattr(client, "_build_memory_context", AsyncMock(return_value="합성 메모리 컨텍스트"))
+    for method, kind, include_sub_prompt in (
+        ("generate_markdown_document", LLMRequestKind.MARKDOWN, False),
+        ("generate_diary_completion_reply", LLMRequestKind.PLAIN_TEXT, True),
+        ("generate_note_command_plan", LLMRequestKind.DECISION, False),
+        ("generate_note_execution_report", LLMRequestKind.PLAIN_TEXT, True),
+    ):
+        generate.reset_mock()
+        asyncio.run(getattr(client, method)("합성 요청"))
+        generate.assert_called_once()
+        assert generate.call_args.kwargs == {"request_kind": kind, "include_sub_prompt": include_sub_prompt}
 
 
 def test_include_sub_prompt_true_does_not_make_one_shot_a_final_reply(monkeypatch):
-    captured = {}
-
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured["json"] = json
-        return _DummyResponse({"choices": [{"message": {"content": "합성 완료 안내"}}]})
-
-    monkeypatch.setattr("src.ai.http_llm_clients.requests.post", fake_post)
-    client = _build_openai_compatible_client()
-
+    client = make_http_client("openai_chat")
+    calls = _post_replies(monkeypatch, "openai_chat", "합성 완료 안내", finished=False)
     assert client._request_one_shot_raw(
-        "합성 완료 컨텍스트",
-        request_kind=LLMRequestKind.PLAIN_TEXT,
-        include_sub_prompt=True,
+        "합성 완료 컨텍스트", request_kind=LLMRequestKind.PLAIN_TEXT, include_sub_prompt=True,
     ) == "합성 완료 안내"
-
-    system_prompt = captured["json"]["messages"][0]["content"]
+    system = calls[0]["json"]["messages"][0]["content"]
     assert client.get_last_request_context_fingerprint()["request_kind"] == "plain_text"
-    assert all(marker not in system_prompt for marker in ANALYSIS_APPENDIX_MARKERS)
-    assert "[최종 응답 형식]" not in system_prompt
-    assert "[Final Response Format]" not in system_prompt
+    assert_private(system, (*ANALYSIS_APPENDIX_MARKERS, "[최종 응답 형식]", "[Final Response Format]"))
 
 
-def test_debug_context_parity_logs_only_salted_fingerprints_and_metadata(monkeypatch, capsys):
-    captured = {}
+@pytest.mark.parametrize("enabled", [True, False, None], ids=["opt-in", "off", "unset"])
+def test_debug_context_parity_logs_only_opted_in_fingerprints(monkeypatch, capsys, enabled):
+    settings = {} if enabled is None else {"debug_llm_context_parity": enabled}
+    client = make_http_client("google_cloud", settings=SimpleNamespace(get=settings.get))
+    calls = _post_replies(monkeypatch, "google_cloud", "응답", finished=False)
+    client._history = _history("비공개 이전 질문", "비공개 이전 답변")
+    encoded = "aW1hZ2UtYnl0ZXM="
+    client._request_google(_PRIVATE_USER, images_data=[{"dataUrl": f"data:image/png;base64,{encoded}"}])
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured["json"] = json
-        return _DummyResponse({"candidates": [{"content": {"parts": [{"text": "응답"}]}}]})
-
-    class _Settings:
-        def get(self, key, default=None):
-            if key == "debug_llm_context_parity":
-                return True
-            return default
-
-    monkeypatch.setattr("src.ai.http_llm_clients.requests.post", fake_post)
-
-    client = GoogleCloudClient(
-        api_key="k",
-        model_name="m",
-        endpoint="https://example.com/v1beta/models/{model}:generateContent",
-        settings=_Settings(),
-    )
-    client._history = [
-        {"role": "user", "content": "비공개 이전 질문"},
-        {"role": "assistant", "content": "비공개 이전 답변"},
-    ]
-    image_data = "data:image/png;base64,aW1hZ2UtYnl0ZXM="
-
-    client._request_google("비공개 사용자 메시지", images_data=[{"dataUrl": image_data}])
-
-    out = capsys.readouterr().out
     fingerprint = client.get_last_request_context_fingerprint()
-
-    assert "request context fingerprint" in out
     assert fingerprint["attachment_count"] == 1
-    assert fingerprint["attachments_sha256"] in out
-    assert "비공개" not in out
-    assert "사용자 메시지" not in out
-    assert "이전 질문" not in out
-    assert "aW1hZ2UtYnl0ZXM" not in out
-    assert "image-bytes" not in out
-    assert captured["json"]["contents"][-1]["parts"][-1]["inlineData"]["data"] == "aW1hZ2UtYnl0ZXM="
+    log = console_output(capsys)
+    assert_private(log, ("비공개", "사용자 메시지", "이전 질문", encoded.rstrip("="), "image-bytes"))
+    for field in ("request context fingerprint", fingerprint["attachments_sha256"]):
+        assert (field in log) is bool(enabled)
+    assert calls[0]["json"]["contents"][-1]["parts"][-1]["inlineData"]["data"] == encoded
 
 
-@pytest.mark.parametrize(
-    ("factory", "request_method"),
-    [
-        (_build_openai_compatible_client, "_request_openai"),
-        (_build_google_client, "_request_google"),
-        (_build_cohere_client, "_request_cohere"),
-        (_build_anthropic_client, "_request_anthropic"),
-        (_build_ollama_client, "_request_ollama"),
-    ],
-    ids=["openai_compatible", "google_cloud", "cohere", "anthropic", "ollama"],
-)
-def test_provider_send_message_keeps_visible_legacy_output_in_history(monkeypatch, factory, request_method):
-    client = factory()
-    client.settings = {"structured_response_mode": "legacy"}
-    monkeypatch.setattr(client, request_method, lambda *args, **kwargs: RAW_OUTPUT)
-
-    text, emotion, tts_text, events, analysis, promises, thought, _goal_update, _proactive, _gesture, _mood = client.send_message("테스트")
-    history = client.get_conversation_history()
-
-    assert text == "좋은 저녁이에요."
-    assert emotion == "smile"
-    assert tts_text == "こんばんは。"
-    assert events == []
+@pytest.mark.parametrize("wire", _LEGACY_WIRES)
+def test_provider_send_message_keeps_visible_legacy_output_in_history(monkeypatch, wire):
+    client = make_http_client(wire, settings={"structured_response_mode": "legacy"})
+    monkeypatch.setattr(client, HTTP_WIRES[wire][1], lambda *_args, **_kwargs: RAW_OUTPUT)
+    payload = client.send_message("테스트")
+    text, emotion, tts, events, analysis, promises, thought, *rest = payload
+    assert len(rest) == 4
+    assert (text, emotion, tts, events, thought) == ("좋은 저녁이에요.", "smile", "こんばんは。", [], "")
     assert analysis["user_intent"] == "greeting"
-    assert promises == [
-        {
-            "trigger_at": "2026-04-06T21:10:00+09:00",
-            "title": "쉬는 시간",
-            "source": "user",
-            "source_excerpt": "10분만 쉬고 다시 할게",
-        }
-    ]
-    assert thought == ""
-    assert history[-1]["role"] == "assistant"
-    assert history[-1]["content"] == text
+    assert promises == [{
+        "trigger_at": "2026-04-06T21:10:00+09:00", "title": "쉬는 시간",
+        "source": "user", "source_excerpt": "10분만 쉬고 다시 할게",
+    }]
+    assert client.get_conversation_history()[-1] == {"role": "assistant", "content": text}
 
 
-@pytest.mark.parametrize(
-    ("factory", "request_method"),
-    [
-        (_build_openai_compatible_client, "_request_openai"),
-        (_build_openai_response_client, "_request_responses"),
-        (_build_google_client, "_request_google"),
-        (_build_cohere_client, "_request_cohere"),
-        (_build_anthropic_client, "_request_anthropic"),
-        (_build_ollama_client, "_request_ollama"),
-    ],
-    ids=["openai_compatible", "openai_responses", "google_cloud", "cohere", "anthropic", "ollama"],
-)
-def test_provider_send_message_returns_fallback_when_response_is_empty(monkeypatch, factory, request_method):
-    client = factory()
-    monkeypatch.setattr(client, request_method, lambda *args, **kwargs: "   ")
-
-    text, emotion, tts_text, events, analysis, promises, thought, _goal_update, _proactive, _gesture, _mood = client.send_message("테스트")
-    history = client.get_conversation_history()
-
-    assert text == "음... 무슨 일이 있었나봐요."
-    assert emotion == "confused"
-    assert tts_text is None
-    assert events == []
-    assert analysis == {}
-    assert promises == []
-    assert thought == ""
-    assert history[-1]["role"] == "assistant"
-    assert history[-1]["content"] == "음... 무슨 일이 있었나봐요."
+@pytest.mark.parametrize("wire", (*_LEGACY_WIRES, "openai_responses"))
+def test_provider_send_message_returns_fallback_when_response_is_empty(monkeypatch, wire):
+    client = make_http_client(wire)
+    monkeypatch.setattr(client, HTTP_WIRES[wire][1], lambda *_args, **_kwargs: "   ")
+    payload = client.send_message("테스트")
+    fallback = "음... 무슨 일이 있었나봐요."
+    assert len(payload) == 11
+    assert tuple(payload[:7]) == (fallback, "confused", None, [], {}, [], "")
+    assert client.get_conversation_history()[-1] == {"role": "assistant", "content": fallback}
 
 
-@pytest.mark.parametrize(
-    ("factory", "history_request_name"),
-    [
-        (_build_openai_compatible_client, "_request_openai"),
-        (_build_openai_response_client, "_request_responses"),
-        (_build_mistral_client, "_request_openai"),
-        (_build_google_client, "_request_google"),
-        (_build_cohere_client, "_request_cohere"),
-        (_build_anthropic_client, "_request_anthropic"),
-        (_build_ollama_client, "_request_ollama"),
-    ],
-    ids=["openai_compatible", "openai_responses", "mistral", "google_cloud", "cohere", "anthropic", "ollama"],
-)
-def test_provider_summarize_conversation_uses_one_shot_request_without_chat_history(
-    monkeypatch,
-    factory,
-    history_request_name,
-):
-    client = factory()
-    original_history = [
-        {"role": "user", "content": "오래된 히스토리"},
-        {"role": "assistant", "content": "오래된 답변"},
-    ]
-    client._history = list(original_history)
-    captured = {}
+_SUMMARY_TURN = [("user", "요약 대상 대화", "2026-05-25 10:00")]
 
-    def fake_one_shot(prompt, *, request_kind, include_sub_prompt=True):
-        captured["prompt"] = prompt
-        captured["request_kind"] = request_kind
-        captured["include_sub_prompt"] = include_sub_prompt
-        return SUMMARY_OUTPUT
 
-    def fail_history_request(*_args, **_kwargs):
-        raise AssertionError("summarize_conversation must not use chat-history request methods")
+@pytest.mark.parametrize("wire", HTTP_WIRES)
+def test_provider_summarizes_only_supplied_turns(monkeypatch, wire):
+    client = make_http_client(wire)
+    history = _history("오래된 히스토리", "오래된 답변")
+    client._history = deepcopy(history)
+    generate = Mock(return_value=SUMMARY_OUTPUT)
+    monkeypatch.setattr(client, "_request_one_shot_raw", generate)
+    monkeypatch.setattr(client, HTTP_WIRES[wire][1], Mock(side_effect=AssertionError("일회성 요청에 대화 이력이 포함됐습니다.")))
 
-    monkeypatch.setattr(client, "_request_one_shot_raw", fake_one_shot)
-    monkeypatch.setattr(client, history_request_name, fail_history_request)
-
-    summary, _user_facts, _ene_facts, memory_meta, topic_hints = asyncio.run(
-        client.summarize_conversation([("user", "요약 대상 대화", "2026-05-25 10:00")])
-    )
-
+    summary, _, _, memory_meta, topics = asyncio.run(client.summarize_conversation(_SUMMARY_TURN))
     assert summary == "요약 대상 대화만 정리했다."
     assert memory_meta["memory_type"] == "general"
-    assert [hint.keyword for hint in topic_hints] == ["Project Lambda"]
-    assert "요약 대상 대화" in captured["prompt"]
-    assert "오래된 히스토리" not in captured["prompt"]
-    assert captured["include_sub_prompt"] is False
-    assert captured["request_kind"] is LLMRequestKind.SUMMARY
-    assert client.get_conversation_history() == original_history
+    assert [topic.keyword for topic in topics] == ["Project Lambda"]
+    prompt = generate.call_args.args[0]
+    assert_private(prompt, (history[0]["content"], history[1]["content"]), contains=("요약 대상 대화",))
+    assert client.get_conversation_history() == history
+    assert generate.call_args.kwargs == {"request_kind": LLMRequestKind.SUMMARY, "include_sub_prompt": False}
 
 
 def test_provider_summarize_conversation_accepts_loaded_topic_memory_context(monkeypatch):
-    client = _build_openai_compatible_client()
-    captured = {}
-
-    def fake_one_shot(prompt, *, request_kind, include_sub_prompt=True):
-        captured["prompt"] = prompt
-        captured["request_kind"] = request_kind
-        captured["include_sub_prompt"] = include_sub_prompt
-        return SUMMARY_OUTPUT
-
-    monkeypatch.setattr(client, "_request_one_shot_raw", fake_one_shot)
-
-    asyncio.run(
-        client.summarize_conversation(
-            [("user", "Project Lambda finished rollout.", "2026-05-25 10:00")],
-            loaded_topic_memory_context=(
-                "- keyword: Project Lambda\n"
-                "  subject: rollout status\n"
-                "  type: status_flow\n"
-                "  state: active\n"
-                "  text: Rollout is in progress."
-            ),
-        )
-    )
-
-    assert "[LOADED_TOPIC_MEMORY]" in captured["prompt"]
-    assert "Project Lambda" in captured["prompt"]
-    assert "비교용 기존 주제 기억" in captured["prompt"]
-    assert captured["include_sub_prompt"] is False
-    assert captured["request_kind"] is LLMRequestKind.SUMMARY
+    client = make_http_client("openai_chat")
+    generate = Mock(return_value=SUMMARY_OUTPUT)
+    monkeypatch.setattr(client, "_request_one_shot_raw", generate)
+    topic = ("- keyword: Project Lambda\n  subject: rollout status\n  type: status_flow\n"
+             "  state: active\n  text: Rollout is in progress.")
+    asyncio.run(client.summarize_conversation(
+        [("user", "Project Lambda finished rollout.", "2026-05-25 10:00")], loaded_topic_memory_context=topic,
+    ))
+    prompt = generate.call_args.args[0]
+    for marker in ("[LOADED_TOPIC_MEMORY]", "Project Lambda", "비교용 기존 주제 기억"):
+        assert marker in prompt
+    assert generate.call_args.kwargs == {"request_kind": LLMRequestKind.SUMMARY, "include_sub_prompt": False}
 
 
 def test_provider_summarize_conversation_empty_response_returns_topic_hints_fallback(monkeypatch):
-    client = _build_openai_compatible_client()
-
-    monkeypatch.setattr(client, "_request_one_shot_raw", lambda *_args, **_kwargs: "   ")
-
-    summary, user_facts, ene_facts, memory_meta, topic_hints = asyncio.run(
-        client.summarize_conversation([("user", "Neutral summary target", "2026-05-25 10:00")])
-    )
-
-    assert summary
-    assert user_facts == []
-    assert ene_facts == []
-    assert memory_meta["importance_reason"] == "empty_llm_response"
-    assert topic_hints == []
+    client = make_http_client("openai_chat")
+    monkeypatch.setattr(client, "_request_one_shot_raw", Mock(return_value="   "))
+    summary, user_facts, ene_facts, meta, topics = asyncio.run(client.summarize_conversation(_SUMMARY_TURN))
+    assert summary and meta["importance_reason"] == "empty_llm_response"
+    assert user_facts == ene_facts == topics == []
 
 
-def test_provider_summarize_conversation_retries_incomplete_response_with_larger_budget(monkeypatch):
-    client = _build_openai_compatible_client()
-    client.generation_params["max_tokens"] = 2048
-    captured_max_tokens = []
-    captured_request_kinds = []
-    responses = [
-        "[SUMMARY]\n- 첫 응답은 중간에 끊겼다.",
-        SUMMARY_OUTPUT,
+def test_raw_summary_retry_keeps_request_kind_and_returns_complete_sections(monkeypatch):
+    client = make_http_client("openai_chat")
+    generate = Mock(side_effect=["[SUMMARY]\n부분 합성 요약", SUMMARY_OUTPUT])
+    monkeypatch.setattr(client, "_request_one_shot_raw", generate)
+    assert client._request_summary_text("합성 요약 입력") == SUMMARY_OUTPUT
+    assert [call.kwargs for call in generate.call_args_list] == [
+        {"request_kind": LLMRequestKind.SUMMARY, "include_sub_prompt": False},
+        {"request_kind": LLMRequestKind.SUMMARY, "include_sub_prompt": False},
     ]
 
-    def fake_one_shot(prompt, *, request_kind, include_sub_prompt=True):
-        captured_max_tokens.append(client.generation_params["max_tokens"])
-        captured_request_kinds.append(request_kind)
-        return responses.pop(0)
 
-    monkeypatch.setattr(client, "_request_one_shot_raw", fake_one_shot)
+def test_summary_retry_keeps_request_kind_and_restores_budget(monkeypatch):
+    client = make_http_client("openai_chat")
+    client.generation_params["max_tokens"] = 2048
+    budgets = []
+    outputs = iter(["[SUMMARY]\n부분 합성 요약", SUMMARY_OUTPUT])
 
-    summary, _user_facts, _ene_facts, _memory_meta, topic_hints = asyncio.run(
-        client.summarize_conversation([("user", "요약 대상 대화", "2026-05-25 10:00")])
-    )
+    def generate(_prompt, *, request_kind, include_sub_prompt=True):
+        assert request_kind is LLMRequestKind.SUMMARY
+        assert include_sub_prompt is False
+        budgets.append(client.generation_params["max_tokens"])
+        return next(outputs)
 
+    monkeypatch.setattr(client, "_request_one_shot_raw", generate)
+    summary, _, _, _, topics = asyncio.run(client.summarize_conversation(_SUMMARY_TURN))
     assert summary == "요약 대상 대화만 정리했다."
-    assert [hint.keyword for hint in topic_hints] == ["Project Lambda"]
-    assert captured_max_tokens == [4096, 4096]
-    assert captured_request_kinds == [LLMRequestKind.SUMMARY, LLMRequestKind.SUMMARY]
+    assert [topic.keyword for topic in topics] == ["Project Lambda"]
+    assert budgets == [4096, 4096]
     assert client.generation_params["max_tokens"] == 2048
 
 
-def test_mistral_one_shot_request_excludes_chat_history(monkeypatch):
-    captured = {}
-
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured["json"] = json
-        return _DummyResponse({"choices": [{"message": {"content": "응답"}}]})
-
-    monkeypatch.setattr("src.ai.http_llm_clients.requests.post", fake_post)
-
-    client = _build_mistral_client()
-    client._history = [
-        {"role": "user", "content": "오래된 히스토리"},
-        {"role": "assistant", "content": "오래된 답변"},
-    ]
-
-    assert client._request_one_shot_raw(
-        "요약 프롬프트",
-        request_kind=LLMRequestKind.SUMMARY,
-    ) == "응답"
-
-    payload_text = str(captured["json"]["messages"])
-    assert "요약 프롬프트" in payload_text
-    assert "오래된 히스토리" not in payload_text
+@pytest.mark.parametrize("wire", _LEGACY_WIRES)
+@pytest.mark.parametrize("prefix", ["<think>\n내부 추론은 사용자에게 보이면 안 된다.\n</think>", "</think>"],
+                         ids=["complete-thought", "orphan-close"])
+def test_parse_response_strips_thinking_before_extracting_tts(wire, prefix):
+    payload = make_http_client(wire)._parse_response(f"{prefix}\n좋은 저녁이에요. [smile]\nこんばんは。")
+    assert len(payload) == 11
+    assert tuple(payload[:7]) == ("좋은 저녁이에요.", "smile", "こんばんは。", [], {}, [], "")
 
 
-@pytest.mark.parametrize(
-    "factory",
-    [
-        _build_openai_compatible_client,
-        _build_google_client,
-        _build_cohere_client,
-        _build_anthropic_client,
-        _build_ollama_client,
-    ],
-    ids=["openai_compatible", "google_cloud", "cohere", "anthropic", "ollama"],
-)
-def test_provider_parse_response_removes_thinking_tags_before_extracting_tts_text(factory):
-    client = factory()
-    response_text = """
-<think>
-내부 추론은 사용자에게 보이면 안 된다.
-</think>
-좋은 저녁이에요. [smile]
-こんばんは。
-""".strip()
-
-    text, emotion, tts_text, events, analysis, promises, thought, _goal_update, _proactive, _gesture, _mood = client._parse_response(response_text)
-
-    assert text == "좋은 저녁이에요."
-    assert emotion == "smile"
-    assert tts_text == "こんばんは。"
-    assert events == []
-    assert analysis == {}
-    assert promises == []
-    assert thought == ""
-
-
-@pytest.mark.parametrize(
-    "factory",
-    [
-        _build_openai_compatible_client,
-        _build_google_client,
-        _build_cohere_client,
-        _build_anthropic_client,
-        _build_ollama_client,
-    ],
-    ids=["openai_compatible", "google_cloud", "cohere", "anthropic", "ollama"],
-)
-def test_provider_parse_response_removes_leading_orphan_thinking_close_tag(factory):
-    client = factory()
-    response_text = """
-</think>
-좋은 저녁이에요. [smile]
-こんばんは。
-""".strip()
-
-    text, emotion, tts_text, events, analysis, promises, thought, _goal_update, _proactive, _gesture, _mood = client._parse_response(response_text)
-
-    assert text == "좋은 저녁이에요."
-    assert emotion == "smile"
-    assert tts_text == "こんばんは。"
-    assert analysis == {}
-    assert promises == []
-    assert thought == ""
-    assert events == []
-
-
-def _build_task10_openai_chat_client():
-    from tests.http_structured_fixtures import structured_settings
-
-    return OpenAICompatibleClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://api.openai.com/v1/chat/completions",
-        provider_name="openai",
-        settings=structured_settings(),
-    )
-
-
-def _build_task10_openai_responses_client():
-    from tests.http_structured_fixtures import structured_settings
-
-    return OpenAIResponseAPIClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://api.openai.com/v1/responses",
-        settings=structured_settings(),
-    )
-
-
-def _build_task10_mistral_client():
-    from tests.http_structured_fixtures import structured_settings
-
-    return MistralClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://example.com/v1/chat/completions",
-        provider_name="custom_api",
-        settings=structured_settings(),
-    )
-
-
-def _build_task10_google_client():
-    from tests.http_structured_fixtures import structured_settings
-
-    return GoogleCloudClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://example.com/v1beta/models/{model}:generateContent",
-        settings=structured_settings(),
-    )
-
-
-def _build_task10_cohere_client():
-    from tests.http_structured_fixtures import structured_settings
-
-    return CohereClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://example.com/v1/chat",
-        settings=structured_settings(),
-    )
-
-
-def _build_task10_anthropic_client():
-    from tests.http_structured_fixtures import structured_settings
-
-    return AnthropicClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://api.anthropic.com/v1/messages",
-        settings=structured_settings(),
-    )
-
-
-def _build_task10_ollama_client():
-    from tests.http_structured_fixtures import structured_settings
-
-    return OllamaClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="http://localhost:11434/api/chat",
-        settings=structured_settings(),
-    )
-
-
-@pytest.mark.parametrize(
-    ("factory", "request_method"),
-    [
-        (_build_task10_openai_chat_client, "_request_openai"),
-        (_build_task10_openai_responses_client, "_request_responses"),
-        (_build_task10_mistral_client, "_request_openai"),
-        (_build_task10_google_client, "_request_google"),
-        (_build_task10_cohere_client, "_request_cohere"),
-        (_build_task10_anthropic_client, "_request_anthropic"),
-        (_build_task10_ollama_client, "_request_ollama"),
-    ],
-    ids=(
-        "openai-chat",
-        "openai-responses",
-        "mistral",
-        "google",
-        "cohere",
-        "anthropic",
-        "ollama",
-    ),
-)
-def test_provider_send_message_stores_visible_reply_only_in_history(
-    monkeypatch,
-    factory,
-    request_method,
-):
-    from tests.http_structured_fixtures import (
-        install_client_request_sequence,
-        native_final_reply,
-    )
-
-    visible_reply = "검증된 합성 표시 답변"
-    client = factory()
-    records = install_client_request_sequence(
-        monkeypatch,
-        client,
-        request_method,
-        [native_final_reply(visible_reply)],
-    )
-
+@pytest.mark.parametrize("wire", HTTP_WIRES)
+def test_provider_send_message_stores_visible_reply_only_in_history(monkeypatch, wire):
+    visible = "검증된 합성 표시 답변"
+    client = make_http_client(wire, structured=True)
+    records = install_client_request_sequence(monkeypatch, client, HTTP_WIRES[wire][1], [native_final_reply(visible)])
     payload = client.send_message("중립 합성 입력")
-    history = client.get_conversation_history()
 
-    assert payload[0] == visible_reply
-    assert history == [
-        {"role": "user", "content": "중립 합성 입력"},
-        {"role": "assistant", "content": visible_reply},
-    ]
+    assert payload[0] == visible
+    assert client.get_conversation_history() == _history("중립 합성 입력", visible)
     assert records[0].context.response_mode is ResponseMode.JSON_SCHEMA
     metadata = client.get_last_response_delivery_metadata()
     assert metadata.response_mode == records[0].context.response_mode.value
     assert metadata.schema_version == "1"
-    assert client.get_last_token_usage() == {
-        "input_tokens": None,
-        "output_tokens": None,
-        "total_tokens": None,
-    }
+    assert client.get_last_token_usage() == {"input_tokens": None, "output_tokens": None, "total_tokens": None}
 
 
 def test_http_final_response_regenerates_from_same_history_snapshot(monkeypatch):
-    from tests.http_structured_fixtures import (
-        install_client_request_sequence,
-        native_final_reply,
-    )
-
     client = _build_task10_openai_chat_client()
-    client._history = [
-        {"role": "user", "content": "Earlier synthetic question."},
-        {"role": "assistant", "content": "Earlier synthetic answer."},
-    ]
+    before = _history("Earlier synthetic question.", "Earlier synthetic answer.")
+    client._history = deepcopy(before)
     records = install_client_request_sequence(
         monkeypatch,
         client,
@@ -1474,10 +648,7 @@ def test_http_final_response_regenerates_from_same_history_snapshot(monkeypatch)
 
     assert payload[0] == "Regenerated visible reply."
     assert [record.attempt.phase for record in records] == ["primary", "regenerate"]
-    assert records[0].context.history == records[1].context.history == [
-        {"role": "user", "content": "Earlier synthetic question."},
-        {"role": "assistant", "content": "Earlier synthetic answer."},
-    ]
+    assert records[0].context.history == records[1].context.history == before
     assert client.get_conversation_history()[-2:] == [
         {"role": "user", "content": "Current synthetic question."},
         {"role": "assistant", "content": "Regenerated visible reply."},
@@ -1485,13 +656,6 @@ def test_http_final_response_regenerates_from_same_history_snapshot(monkeypatch)
 
 
 def test_explicit_unsupported_downgrades_and_caches_only_same_profile(monkeypatch):
-    from tests.http_structured_fixtures import (
-        explicit_unsupported_error,
-        install_client_request_sequence,
-        legacy_final_reply,
-        native_final_reply,
-    )
-
     client = _build_task10_openai_chat_client()
     records = install_client_request_sequence(
         monkeypatch,
@@ -1519,11 +683,6 @@ def test_explicit_unsupported_downgrades_and_caches_only_same_profile(monkeypatc
 
 
 def test_http_failure_keeps_history_and_clears_delivery_metadata(monkeypatch):
-    from tests.http_structured_fixtures import (
-        install_client_request_sequence,
-        native_final_reply,
-    )
-
     client = _build_task10_openai_chat_client()
     install_client_request_sequence(
         monkeypatch,
@@ -1544,20 +703,12 @@ def test_http_failure_keeps_history_and_clears_delivery_metadata(monkeypatch):
 
 
 def test_repair_is_historyless_and_uses_frozen_turn_context(monkeypatch):
-    from tests.http_structured_fixtures import native_final_reply, structured_settings
-
-    client = OpenAICompatibleClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://api.openai.com/v1/chat/completions",
-        provider_name="openai",
+    client = make_http_client(
+        "openai_chat", structured=True,
         generation_params={"max_tokens": 321},
         settings=structured_settings(enable_ene_thoughts=True),
     )
-    original_history = [
-        {"role": "user", "content": "Earlier private-free fixture."},
-        {"role": "assistant", "content": "Earlier visible fixture."},
-    ]
+    original_history = _history("Earlier private-free fixture.", "Earlier visible fixture.")
     client._history = list(original_history)
     records = []
 
@@ -1600,21 +751,9 @@ def test_repair_is_historyless_and_uses_frozen_turn_context(monkeypatch):
 
 
 def test_memory_path_commits_original_user_message_only(monkeypatch):
-    from tests.http_structured_fixtures import (
-        install_client_request_sequence,
-        native_final_reply,
-    )
-
     client = _build_task10_mistral_client()
 
-    async def fake_memory_context(
-        _message,
-        recent_context="",
-        head_pat_count_before_message=None,
-    ):
-        return "Synthetic memory context."
-
-    monkeypatch.setattr(client, "_build_memory_context", fake_memory_context)
+    monkeypatch.setattr(client, "_build_memory_context", AsyncMock(return_value="Synthetic memory context."))
     records = install_client_request_sequence(
         monkeypatch,
         client,

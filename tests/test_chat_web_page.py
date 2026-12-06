@@ -15,10 +15,13 @@ from src.core.i18n import I18n
 from src.core.model_emotions import DEFAULT_MODEL_JSON_PATH
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def web_entry(tmp_path_factory):
     source = Path(__file__).resolve().parents[1] / "assets" / "web"
-    web = tmp_path_factory.mktemp("chat-page") / "assets" / "web"
+    # 모듈별로 등록된 픽스처가 같은 세션의 완성된 웹 자산만 재사용한다.
+    web = tmp_path_factory.getbasetemp() / "chat-page" / "assets" / "web"
+    if (web / "index.html").is_file():
+        return web / "index.html"
     # 사용자 설치가 필요한 Cubism Core와 GPU만 대체한다. HTML, 스타일과 앱 코드는 그대로 읽는다.
     core = "live2dcubismcore.min.js"
     shutil.copytree(source, web, ignore=shutil.ignore_patterns(core))
@@ -36,7 +39,7 @@ PIXI.live2d.Live2DModel.from = url => {
 
 
 @pytest.fixture(scope="module")
-def run_page(web_entry, tmp_path_factory):
+def run_page(web_entry, tmp_path_factory, request):
     # Qt 엔진만 공유한다. 드라이버는 요청마다 비공개 프로필, 페이지와 브리지를 새로 만든다.
     directory = str(tmp_path_factory.mktemp("chat-browser"))
     env = QProcessEnvironment.systemEnvironment()
@@ -44,7 +47,8 @@ def run_page(web_entry, tmp_path_factory):
         env.insert(key, directory)
     env.insert("QT_QPA_PLATFORM", "offscreen")
     env.insert("QTWEBENGINE_DISABLE_SANDBOX", "1")
-    env.insert("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+    flags = ("--disable-gpu", *getattr(request, "param", ()))
+    env.insert("QTWEBENGINE_CHROMIUM_FLAGS", " ".join(flags))
     env.insert("PYTHONUTF8", "1")
     child = QProcess()
     child.setProcessEnvironment(env)

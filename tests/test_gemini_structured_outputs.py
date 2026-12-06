@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from base64 import b64encode, urlsafe_b64encode
-from collections.abc import Mapping
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -11,7 +10,7 @@ import sys
 from google import genai
 import httpx
 
-from src.ai.llm_client import _mood_policy_callbacks as _gemini_mood_policy_callbacks
+from src.ai.llm_client import GeminiClient, _mood_policy_callbacks
 from src.ai.response_envelope import RESPONSE_ENVELOPE_V1_SCHEMA
 from src.ai.response_protocol import (
     ChatRequestHTTPError,
@@ -21,145 +20,24 @@ from src.ai.response_protocol import (
     ResponseMode,
     ResponseStatus,
 )
+from src.core.debug_logging import configure_debug_logging
 from tests.gemini_structured_fixtures import valid_envelope_json
-
-
-def _policy_mood_analysis(*, risk="none", stance="cooperative"):
-    return {
-        "event": {
-            "kind": "neutral",
-            "target_scope": "unknown",
-            "relation_category": "none",
-            "intensity": 0,
-            "clarity": "ambiguous",
-            "certainty": "low",
-            "controllability": "low",
-            "repair_signal": "none",
-        },
-        "risk_class": risk,
-        "proposed_stance": stance,
-    }
-
-
-MOOD_CONTEXT = {
-    "event_id": "5ef84bc0-6850-41a5-8fc6-ed21c267370e",
-    "occurred_at_utc": "2099-01-01T00:00:00+00:00",
-}
-
-
-class _HostileMoodContext(Mapping):
-    def __getitem__(self, _key):
-        raise RuntimeError("synthetic hostile mapping access")
-
-    def __iter__(self):
-        raise RuntimeError("synthetic hostile mapping iteration")
-
-    def __len__(self):
-        return 2
-
-
-class _PreviewingMoodManager:
-    def __init__(self, *, fail_preview=False, peek_rupture=False):
-        self.preview_calls = []
-        self.peek_calls = 0
-        self.fail_preview = fail_preview
-        self.peek_rupture = peek_rupture
-
-    def preview_event(self, event_id, analysis, occurred_at_utc):
-        self.preview_calls.append((event_id, deepcopy(analysis), occurred_at_utc))
-        if self.fail_preview:
-            raise RuntimeError("synthetic preview failure")
-        return {
-            "background": {"energy": 0.731},
-            "ruptures": [],
-        }
-
-    def peek_snapshot(self):
-        self.peek_calls += 1
-        ruptures = (
-            [{"repair_stage": "open", "severity": 0.7, "heat": 0.2}]
-            if self.peek_rupture
-            else []
-        )
-        return {"background": {"energy": 0.731}, "ruptures": ruptures}
-
-    @property
-    def get_snapshot(self):
-        raise AssertionError("정책 흐름에서 get_snapshot에 접근하면 안 됩니다.")
-
-
-class _UntouchedMoodManager:
-    @property
-    def preview_event(self):
-        raise AssertionError("비활성 기분 preview에 접근하면 안 됩니다.")
-
-    @property
-    def peek_snapshot(self):
-        raise AssertionError("비활성 기분 peek에 접근하면 안 됩니다.")
-
-
-class _FaultyCallbackMoodManager:
-    def __init__(self, *, fail_peek=False, fail_preview=False):
-        self.fail_peek = fail_peek
-        self.fail_preview = fail_preview
-        self.peek_calls = 0
-        self.preview_calls = 0
-
-    @property
-    def peek_snapshot(self):
-        if self.fail_peek:
-            raise RuntimeError("synthetic peek property failure")
-
-        def peek():
-            self.peek_calls += 1
-            return {
-                "background": {"energy": 0.0},
-                "ruptures": [
-                    {"repair_stage": "open", "severity": 0.7, "heat": 0.2}
-                ],
-            }
-
-        return peek
-
-    @property
-    def preview_event(self):
-        if self.fail_preview:
-            raise RuntimeError("synthetic preview property failure")
-
-        def preview(_event_id, _analysis, _occurred_at_utc):
-            self.preview_calls += 1
-            return {
-                "background": {"energy": 0.0},
-                "ruptures": [
-                    {"repair_stage": "open", "severity": 0.7, "heat": 0.2}
-                ],
-            }
-
-        return preview
-
-
-@pytest.mark.parametrize(
-    "context",
-    [
-        {"event_id": "not-a-uuid", "occurred_at_utc": MOOD_CONTEXT["occurred_at_utc"]},
-        {"event_id": MOOD_CONTEXT["event_id"].upper(), "occurred_at_utc": MOOD_CONTEXT["occurred_at_utc"]},
-        {"event_id": MOOD_CONTEXT["event_id"], "occurred_at_utc": "2099-01-01T00:00:00Z"},
-        {"event_id": MOOD_CONTEXT["event_id"], "occurred_at_utc": "2099-01-01T00:00:00.000000+00:00"},
-        _HostileMoodContext(),
-    ],
+from tests.privacy_assertions import assert_private, console_output
+from tests.structured_mood_fixtures import (
+    CALLBACK_CASES, INVALID_CONTEXTS, MOOD_CONTEXT, MOOD_SETTINGS, FaultyCallbackMoodManager,
+    PreviewingMoodManager, UntouchedMoodManager, break_manager_attribute, mood_analysis,
 )
+
+
+def _usage(input_tokens=None, output_tokens=None, total_tokens=None):
+    return {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": total_tokens}
+
+
+@pytest.mark.parametrize("context", INVALID_CONTEXTS)
 def test_gemini_malformed_mood_context_uses_peek_only(context):
-    manager = _PreviewingMoodManager()
-    client = SimpleNamespace(mood_manager=manager)
-
-    snapshot_provider, preview = _gemini_mood_policy_callbacks(
-        client,
-        enabled=True,
-        mood_event_context=context,
-    )
-
-    assert snapshot_provider is not None
-    assert preview is None
+    client = SimpleNamespace(mood_manager=PreviewingMoodManager())
+    snapshot, preview = _mood_policy_callbacks(client, enabled=True, mood_event_context=context)
+    assert snapshot is not None and preview is None
 
 
 def test_gemini_final_reply_config_uses_json_schema_and_json_mime_type(
@@ -250,11 +128,11 @@ def test_gemini_keeps_first_concern_reply_and_history_after_correcting_stance(ge
     client = gemini_harness.client(
         [
             valid_envelope_json(
-                reply=first_reply, mood_analysis=_policy_mood_analysis(risk="concern", stance="distance")
+                reply=first_reply, mood_analysis=mood_analysis(risk="concern", stance="distance")
             ),
-            valid_envelope_json(mood_analysis=_policy_mood_analysis(risk="concern")),
+            valid_envelope_json(mood_analysis=mood_analysis(risk="concern")),
         ],
-        settings={"enable_response_analysis": True, "enable_mood_system": True},
+        settings=MOOD_SETTINGS,
     )
 
     payload = client.send_message(user_content)
@@ -262,7 +140,7 @@ def test_gemini_keeps_first_concern_reply_and_history_after_correcting_stance(ge
     assert len(gemini_harness.sdk.send_message_configs) == 1
     assert not gemini_harness.repair_calls
     assert payload[0] == first_reply
-    assert payload[10] == _policy_mood_analysis(risk="concern")
+    assert payload[10] == mood_analysis(risk="concern")
     assert client.get_conversation_history() == [
         {"role": "user", "parts": [{"text": user_content}]},
         {"role": "model", "parts": [{"text": first_reply}]},
@@ -275,19 +153,16 @@ def test_gemini_urgent_retry_uses_safe_appendix_and_reuses_preview_id(gemini_har
         [
             valid_envelope_json(
                 reply="First policy reply.",
-                mood_analysis=_policy_mood_analysis(risk="urgent", stance="distance"),
+                mood_analysis=mood_analysis(risk="urgent", stance="distance"),
             ),
             valid_envelope_json(
                 reply="Second policy reply.",
-                mood_analysis=_policy_mood_analysis(risk="urgent"),
+                mood_analysis=mood_analysis(risk="urgent"),
             ),
         ],
-        settings={
-            "enable_response_analysis": True,
-            "enable_mood_system": True,
-        },
+        settings=MOOD_SETTINGS,
     )
-    manager = _PreviewingMoodManager()
+    manager = PreviewingMoodManager()
     client.mood_manager = manager
     first_system_prompt = gemini_harness.created_configs[0]["system_instruction"]
 
@@ -317,99 +192,45 @@ def test_gemini_urgent_retry_uses_safe_appendix_and_reuses_preview_id(gemini_har
 
 def test_gemini_disabled_mood_analysis_does_not_touch_manager(gemini_harness):
     client = gemini_harness.client([valid_envelope_json()])
-    client.mood_manager = _UntouchedMoodManager()
+    client.mood_manager = UntouchedMoodManager()
 
     result = client.send_message("Synthetic disabled mood request.")
 
     assert result[10] is None
 
 
-def test_gemini_preview_failure_falls_back_to_one_peek(gemini_harness):
-    client = gemini_harness.client(
-        [
-            valid_envelope_json(
-                mood_analysis=_policy_mood_analysis(stance="boundary")
-            )
-        ],
-        settings={
-            "enable_response_analysis": True,
-            "enable_mood_system": True,
-        },
-    )
-    manager = _PreviewingMoodManager(fail_preview=True, peek_rupture=True)
+def _mood_client(gemini_harness, manager, analysis):
+    client = gemini_harness.client([valid_envelope_json(mood_analysis=analysis)], settings=MOOD_SETTINGS)
     client.mood_manager = manager
+    return client
 
-    result = client.send_message(
-        "Synthetic preview fallback request.", mood_event_context=MOOD_CONTEXT
-    )
+
+def test_gemini_preview_failure_falls_back_to_one_peek(gemini_harness):
+    manager = PreviewingMoodManager(fail_preview=True, peek_rupture=True)
+    client = _mood_client(gemini_harness, manager, mood_analysis(stance="boundary"))
+    result = client.send_message("합성 미리보기 입력", mood_event_context=MOOD_CONTEXT)
 
     assert result[10]["proposed_stance"] == "boundary"
-    assert len(manager.preview_calls) == 1
-    assert manager.peek_calls == 1
+    assert (len(manager.preview_calls), manager.peek_calls) == (1, 1)
 
 
-@pytest.mark.parametrize(
-    ("fail_peek", "fail_preview", "invalid_context", "stance", "expected_calls"),
-    [
-        (True, False, False, "boundary", (0, 1)),
-        (False, True, False, "boundary", (1, 0)),
-        (False, False, True, "boundary", (1, 0)),
-        (True, True, False, "cooperative", (0, 0)),
-    ],
-)
+@pytest.mark.parametrize(("fail_peek", "fail_preview", "invalid_context", "stance", "expected_calls"), CALLBACK_CASES)
 def test_gemini_callback_setup_failures_are_independent_and_neutral(
-    gemini_harness,
-    monkeypatch,
-    fail_peek,
-    fail_preview,
-    invalid_context,
-    stance,
-    expected_calls,
+    gemini_harness, fail_peek, fail_preview, invalid_context, stance, expected_calls,
 ):
-    client = gemini_harness.client(
-        [valid_envelope_json(mood_analysis=_policy_mood_analysis(stance=stance))],
-        settings={
-            "enable_response_analysis": True,
-            "enable_mood_system": True,
-        },
-    )
-    manager = _FaultyCallbackMoodManager(
-        fail_peek=fail_peek,
-        fail_preview=fail_preview,
-    )
-    client.mood_manager = manager
+    manager = FaultyCallbackMoodManager(fail_peek=fail_peek, fail_preview=fail_preview)
+    client = _mood_client(gemini_harness, manager, mood_analysis(stance=stance))
     context = {"event_id": MOOD_CONTEXT["event_id"]} if invalid_context else MOOD_CONTEXT
-    result = client.send_message(
-        "Synthetic callback isolation request.", mood_event_context=context
-    )
+    result = client.send_message("합성 콜백 입력", mood_event_context=context)
 
     assert result[10]["proposed_stance"] == stance
     assert (manager.peek_calls, manager.preview_calls) == expected_calls
 
 
 def test_gemini_manager_attribute_failure_uses_neutral_policy(gemini_harness, monkeypatch):
-    client = gemini_harness.client(
-        [valid_envelope_json(mood_analysis=_policy_mood_analysis())],
-        settings={
-            "enable_response_analysis": True,
-            "enable_mood_system": True,
-        },
-    )
-    del client.mood_manager
-    monkeypatch.setattr(
-        type(client),
-        "mood_manager",
-        property(
-            lambda _self: (_ for _ in ()).throw(
-                RuntimeError("synthetic manager property failure")
-            )
-        ),
-        raising=False,
-    )
-
-    result = client.send_message("Synthetic manager isolation request.")
-
-    assert result[10]["proposed_stance"] == "cooperative"
+    client = _mood_client(gemini_harness, None, mood_analysis())
+    break_manager_attribute(monkeypatch, client)
+    assert client.send_message("합성 관리자 입력")[10]["proposed_stance"] == "cooperative"
 
 
 def test_gemini_clamps_first_complete_reply_after_token_limit_retry(gemini_harness):
@@ -421,13 +242,10 @@ def test_gemini_clamps_first_complete_reply_after_token_limit_retry(gemini_harne
         [
             incomplete,
             valid_envelope_json(
-                mood_analysis=_policy_mood_analysis(stance="distance")
+                mood_analysis=mood_analysis(stance="distance")
             ),
         ],
-        settings={
-            "enable_response_analysis": True,
-            "enable_mood_system": True,
-        },
+        settings=MOOD_SETTINGS,
         max_tokens=256,
     )
 
@@ -438,21 +256,20 @@ def test_gemini_clamps_first_complete_reply_after_token_limit_retry(gemini_harne
         config["max_output_tokens"]
         for config in gemini_harness.sdk.send_message_configs[1:]
     ] == [8192]
-    assert result[10] == _policy_mood_analysis()
+    assert result[10] == mood_analysis()
 
 
-def test_gemini_success_history_stores_visible_reply_not_raw_envelope(
-    gemini_harness,
-):
-    raw = valid_envelope_json(reply="표시할 합성 답변")
+def test_gemini_success_history_stores_visible_reply_not_raw_envelope(gemini_harness):
+    reply = "표시할 합성 답변"
+    raw = valid_envelope_json(reply=reply)
     client = gemini_harness.client([raw])
-
     client.send_message("중립 합성 입력")
 
-    history = client.get_conversation_history()
-    assert history[-1]["parts"] == [{"text": "표시할 합성 답변"}]
-    assert raw not in str(history)
+    public = client.get_conversation_history()
     assert client.chat.get_history_calls[0] is True
+    for history in (public, client.chat.get_history(curated=True), client.chat.get_history(curated=False)):
+        assert raw not in str(history)
+        assert history[-1]["parts"] == [{"text": reply}]
 
 
 def test_gemini_repair_is_historyless_and_uses_reduced_schema(gemini_harness):
@@ -477,46 +294,19 @@ def test_gemini_repair_is_historyless_and_uses_reduced_schema(gemini_harness):
     assert client.get_conversation_history()[: len(history_before)] == history_before
 
 
-def test_gemini_max_tokens_retries_with_expanded_copy_only(gemini_harness):
-    first = gemini_harness.response(
-        valid_envelope_json(reply="잘린 합성 답변"),
-        finish_reason="MAX_TOKENS",
-    )
-    client = gemini_harness.client(
-        [first, valid_envelope_json(reply="완성된 합성 답변")],
-        max_tokens=256,
-    )
+@pytest.mark.parametrize("initial", [None, [{"role": "model", "parts": [{"text": "이전 합성 답변"}]}]],
+                         ids=["empty-history", "seeded-history"])
+def test_gemini_multimodal_retry_preserves_image_and_visible_history(gemini_harness, initial):
+    question = "합성 격자를 설명해 주세요."
+    reply = "이미지 합성 답변"
+    client = gemini_harness.client(["not-json", valid_envelope_json(reply=reply)], history=initial)
+    result = client._execute_final_response([object(), question], history_user_content=question, label="멀티모달")
 
-    result = client.send_message("길이 재시도 합성 입력")
-
-    assert result[0] == "완성된 합성 답변"
-    assert client.generation_params["max_tokens"] == 256
-    assert gemini_harness.sdk.send_message_configs[-1]["max_output_tokens"] > 256
-
-
-def test_gemini_multimodal_retry_preserves_image_and_visible_history(
-    gemini_harness,
-):
-    initial = [{"role": "model", "parts": [{"text": "이전 합성 답변"}]}]
-    client = gemini_harness.client(
-        ["not-json", valid_envelope_json(reply="이미지 합성 답변")],
-        history=initial,
-    )
-    contents = [object(), "이미지를 설명해 주세요"]
-
-    result = client._execute_final_response(
-        contents,
-        history_user_content="이미지를 설명해 주세요",
-        label="멀티모달",
-    )
-
-    assert result[0] == "이미지 합성 답변"
-    latest_user = client.get_conversation_history()[-2]
-    assert latest_user["parts"][0] == {"inline_data": {"synthetic": True}}
-    assert latest_user["parts"][-1] == {"text": "이미지를 설명해 주세요"}
-    assert client.get_conversation_history()[-1]["parts"] == [
-        {"text": "이미지 합성 답변"}
-    ]
+    assert result[0] == reply
+    history = client.get_conversation_history()
+    assert history[-2]["parts"] == [{"inline_data": {"synthetic": True}}, {"text": question}]
+    assert history[-1]["parts"] == [{"text": reply}]
+    assert client.get_last_token_usage() == _usage(6, 10, 16)
 
 
 class _SyntheticGeminiError(RuntimeError):
@@ -526,25 +316,33 @@ class _SyntheticGeminiError(RuntimeError):
         self.message = message
 
 
-def test_gemini_explicit_native_parameter_unsupported_downgrades_and_caches(
-    gemini_harness,
-):
-    unsupported = genai.errors.ClientError(
-        400, {"error": {"message": "Unknown parameter: response_json_schema is unsupported"}},
-    )
-    client = gemini_harness.client(
-        [unsupported, "하향된 합성 답변 [normal]"],
-    )
+@pytest.mark.parametrize("unsupported", [
+    genai.errors.ClientError(400, {"error": {"message": "Unknown parameter: response_json_schema is unsupported"}}),
+    _SyntheticGeminiError(400, "Unknown field: responseJsonSchema is unsupported"),
+    _SyntheticGeminiError(400, "Unknown parameter: response_json_schema is unsupported"),
+], ids=["google-sdk", "camel-case", "snake-case"])
+def test_gemini_explicit_native_parameter_unsupported_downgrades_and_caches(gemini_harness, unsupported):
+    client = gemini_harness.client([unsupported, "하향된 합성 답변 [normal]"])
 
-    result = client.send_message("합성 하향 입력")
-
-    assert result[0] == "하향된 합성 답변"
+    assert client.send_message("합성 하향 입력")[0] == "하향된 합성 답변"
     assert client.get_last_response_delivery_metadata().response_mode == "legacy_tags"
     assert "response_json_schema" not in gemini_harness.created_configs[-1]
+    assert client.get_last_token_usage() == _usage()
 
     cached = gemini_harness.client(["캐시된 합성 답변 [normal]"])
     assert "response_json_schema" not in gemini_harness.created_configs[0]
     assert cached.send_message("합성 캐시 입력")[0] == "캐시된 합성 답변"
+
+
+def _logged_http_error(client, prompt, root):
+    configure_debug_logging({"debug_mode": True}, root=root)
+    try:
+        with pytest.raises(ChatRequestHTTPError) as caught:
+            client.send_message(prompt)
+    finally:
+        configure_debug_logging({"debug_mode": False}, root=root)
+    log, = root.rglob("*.jsonl")
+    return caught.value, log.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(("code", "reason"), [
@@ -554,8 +352,6 @@ def test_gemini_explicit_native_parameter_unsupported_downgrades_and_caches(
 def test_gemini_text_http_error_preserves_reason_and_scrubs_raw_sdk_data(
     gemini_harness, tmp_path, capsys, code, reason,
 ):
-    from src.core.debug_logging import configure_debug_logging
-
     key = "synthetic-key"
     token = "demo-grid-token"
     sent_key = "demo-transport-value"
@@ -570,21 +366,13 @@ def test_gemini_text_http_error_preserves_reason_and_scrubs_raw_sdk_data(
     )
     initial = [{"role": "model", "parts": [{"text": "합성 격자입니다."}]}]
     client = gemini_harness.client([sdk_error], history=initial)
-    configure_debug_logging({"debug_mode": True}, root=tmp_path)
-    try:
-        with pytest.raises(ChatRequestHTTPError) as caught:
-            client.send_message("합성 격자의 칸 수는?")
-    finally:
-        configure_debug_logging({"debug_mode": False}, root=tmp_path)
+    error, logged = _logged_http_error(client, "합성 격자의 칸 수는?", tmp_path)
 
-    public = caught.value.public_message()
+    public = error.public_message()
     assert public.startswith(f"chat_request_error:HTTP {code}") and reason in public
-    log, = tmp_path.rglob("*.jsonl")
-    logged = log.read_text(encoding="utf-8")
     assert reason in logged and tail in logged and tail not in public
-    output = public + logged + capsys.readouterr().out
-    assert all(secret not in output for secret in (key, token, sent_key, private_detail))
-    assert caught.value.__context__ is None
+    assert_private(public + logged + console_output(capsys), (key, token, sent_key, private_detail))
+    assert error.__context__ is None
     assert client.get_conversation_history() == initial
     assert client.get_last_response_delivery_metadata().response_mode == ""
     assert len(gemini_harness.sdk.send_message_configs) == 1
@@ -595,8 +383,6 @@ def test_gemini_text_http_error_preserves_reason_and_scrubs_raw_sdk_data(
 def test_gemini_text_http_error_masks_only_reflected_history_bytes(
     gemini_harness, tmp_path, sdk_history, binary_field,
 ):
-    from src.core.debug_logging import configure_debug_logging
-
     raw = b"\xfa\xfb\xfc\xfd\xfe\xff" * 8
     encoded = b64encode(raw).decode("ascii")
     standard_fragment = encoded[4:20]
@@ -616,20 +402,13 @@ def test_gemini_text_http_error_masks_only_reflected_history_bytes(
         "message": f"{reason} {standard_fragment} {urlsafe_fragment}",
     }})
     client = gemini_harness.client([failure], history=[item])
-    configure_debug_logging({"debug_mode": True}, root=tmp_path)
-    try:
-        with pytest.raises(ChatRequestHTTPError) as caught:
-            client.send_message("다음 가상 도형을 알려 줘.")
-    finally:
-        configure_debug_logging({"debug_mode": False}, root=tmp_path)
+    error, logged = _logged_http_error(client, "다음 가상 도형을 알려 줘.", tmp_path)
 
-    public = caught.value.public_message()
+    public = error.public_message()
     assert public.startswith("chat_request_error:HTTP 400") and reason in public
     assert client.get_conversation_history() == [item]
-    log, = tmp_path.rglob("*.jsonl")
-    logged = log.read_text(encoding="utf-8")
     assert reason in logged
-    assert all(fragment not in public + logged for fragment in (standard_fragment, urlsafe_fragment))
+    assert_private(public + logged, (standard_fragment, urlsafe_fragment))
 
 
 @pytest.mark.parametrize("code", [True, "429", 399, 600])
@@ -642,6 +421,13 @@ def test_gemini_sdk_error_without_integer_http_failure_is_unchanged(gemini_harne
 
     assert caught.value is original
     assert client.get_conversation_history() == []
+
+
+def _assert_next_client_native(gemini_harness):
+    reply = "다음 네이티브 합성 답변"
+    client = gemini_harness.client([valid_envelope_json(reply=reply)])
+    assert "response_json_schema" in gemini_harness.created_configs[0]
+    assert client.send_message("다음 합성 입력")[0] == reply
 
 
 @pytest.mark.parametrize(
@@ -668,9 +454,7 @@ def test_gemini_non_unsupported_errors_do_not_downgrade_or_leak_history(
 
     assert client.get_conversation_history() == initial
     assert client.get_last_response_delivery_metadata().response_mode == ""
-    probe = gemini_harness.client([valid_envelope_json(reply="네이티브 합성 답변")])
-    assert "response_json_schema" in gemini_harness.created_configs[0]
-    assert probe.send_message("합성 확인 입력")[0] == "네이티브 합성 답변"
+    _assert_next_client_native(gemini_harness)
 
 
 def test_gemini_refusal_restores_history_without_capability_downgrade(
@@ -687,9 +471,7 @@ def test_gemini_refusal_restores_history_without_capability_downgrade(
         client.send_message("거절 합성 입력")
 
     assert client.get_conversation_history() == initial
-    probe = gemini_harness.client([valid_envelope_json(reply="후속 합성 답변")])
-    assert "response_json_schema" in gemini_harness.created_configs[0]
-    assert probe.send_message("후속 합성 입력")[0] == "후속 합성 답변"
+    _assert_next_client_native(gemini_harness)
 
 
 def test_gemini_candidate_absence_returns_fallback_and_resets_metadata(
@@ -851,72 +633,24 @@ def test_gemini_max_tokens_budget_boundaries_keep_base_snapshot(
         gemini_harness.sdk.send_message_configs[-1]["max_output_tokens"]
         == expected_retry_budget
     )
+    assert client.get_last_token_usage() == _usage(6, 10, 16)
 
 
-def test_gemini_curated_and_comprehensive_history_hide_raw_carrier(
-    gemini_harness,
-):
-    raw = valid_envelope_json(reply="표시 전용 합성 답변")
-    client = gemini_harness.client([raw])
-
-    client.send_message("history 합성 입력")
-
-    curated = client.chat.get_history(curated=True)
-    comprehensive = client.chat.get_history(curated=False)
-    assert raw not in str(curated)
-    assert raw not in str(comprehensive)
-    assert curated[-1]["parts"] == [{"text": "표시 전용 합성 답변"}]
-    assert comprehensive[-1]["parts"] == [{"text": "표시 전용 합성 답변"}]
-
-
-def test_gemini_sdk_content_history_rewrite_preserves_image_part(monkeypatch):
-    class _Part:
-        def __init__(self, *, text=None, inline_data=None):
-            self.text = text
-            self.inline_data = inline_data
-
-        @classmethod
-        def from_bytes(cls, *, data, mime_type):
-            return cls(inline_data={"data": data, "mime_type": mime_type})
-
-        @classmethod
-        def from_text(cls, *, text):
-            return cls(text=text)
-
-    class _Content:
-        def __init__(self, *, role, parts):
-            self.role = role
-            self.parts = parts
-
-    image = _Part.from_bytes(data=b"synthetic", mime_type="image/png")
-    text = _Part.from_text(text="Synthetic extended prompt")
-    model = _Part.from_text(text="Synthetic raw carrier")
+def test_gemini_sdk_content_history_rewrite_preserves_image_part():
+    image = genai.types.Part.from_bytes(data=b"synthetic", mime_type="image/png")
     history = [
-        _Content(role="user", parts=[image, text]),
-        _Content(role="model", parts=[model]),
+        genai.types.Content(role="user", parts=[image, genai.types.Part.from_text(text="합성 확장 지침")]),
+        genai.types.Content(role="model", parts=[genai.types.Part.from_text(text="합성 원문")]),
     ]
+    client = object.__new__(GeminiClient)
+    # 두 조회가 같은 SDK 객체를 돌려주는 세션도 원본 이미지와 텍스트 구분을 유지한다.
+    client.chat = SimpleNamespace(get_history=lambda curated=False: history)
+    client._replace_latest_user_history_text("표시할 합성 질문")
+    client._replace_latest_model_history_with_visible_reply("표시할 합성 답변")
 
-    class _Chat:
-        def get_history(self, curated=False):
-            return history
-
-    llm_module = __import__("src.ai.llm_client", fromlist=["GeminiClient"])
-    monkeypatch.setattr(
-        llm_module.genai,
-        "types",
-        SimpleNamespace(Part=_Part),
-        raising=False,
-    )
-    client = object.__new__(llm_module.GeminiClient)
-    client.chat = _Chat()
-
-    client._replace_latest_user_history_text("Visible synthetic prompt")
-    client._replace_latest_model_history_with_visible_reply("Visible synthetic reply")
-
-    assert history[0].parts[0].inline_data is not None
-    assert history[0].parts[1].text == "Visible synthetic prompt"
-    assert len(history[1].parts) == 1
-    assert history[1].parts[0].text == "Visible synthetic reply"
+    assert history[0].parts[0].inline_data.data == b"synthetic"
+    assert history[0].parts[1].text == "표시할 합성 질문"
+    assert [part.text for part in history[1].parts] == ["표시할 합성 답변"]
 
 
 def test_google_genai_generate_content_config_accepts_json_schema():
@@ -938,39 +672,25 @@ def test_google_genai_generate_content_config_accepts_json_schema():
     assert completed.returncode == 0, completed.stderr
 
 
-def test_gemini_rewrites_distinct_curated_and_comprehensive_histories():
-    raw = valid_envelope_json(reply="Visible synthetic reply")
+def test_gemini_rewrites_distinct_curated_and_comprehensive_histories(gemini_harness):
+    visible = "표시할 합성 답변"
+    raw = valid_envelope_json(reply=visible)
+    image = {"inline_data": {"synthetic": True}}
+    client = gemini_harness.client([], history=[
+        {"role": "user", "parts": [image, {"text": "합성 확장 지침"}]},
+        {"role": "model", "parts": [{"text": raw}]},
+    ])
+    curated = client.chat.get_history(curated=True)
+    comprehensive = client.chat.get_history(curated=False)
+    assert curated is not comprehensive
 
-    class _Chat:
-        def __init__(self):
-            self.curated = [
-                {
-                    "role": "user",
-                    "parts": [
-                        {"inline_data": {"synthetic": True}},
-                        {"text": "raw synthetic prompt"},
-                    ],
-                },
-                {"role": "model", "parts": [{"text": raw}]},
-            ]
-            self.comprehensive = deepcopy(self.curated)
+    client._replace_latest_user_history_text("표시할 합성 질문")
+    client._replace_latest_model_history_with_visible_reply(visible)
 
-        def get_history(self, curated=False):
-            return self.curated if curated else self.comprehensive
-
-    client = object.__new__(
-        __import__("src.ai.llm_client", fromlist=["GeminiClient"]).GeminiClient
-    )
-    client.chat = _Chat()
-
-    client._replace_latest_user_history_text("Visible synthetic prompt")
-    client._replace_latest_model_history_with_visible_reply("Visible synthetic reply")
-
-    for history in (client.chat.curated, client.chat.comprehensive):
+    for history in (curated, comprehensive):
         assert raw not in str(history)
-        assert history[-2]["parts"][0] == {"inline_data": {"synthetic": True}}
-        assert history[-2]["parts"][-1] == {"text": "Visible synthetic prompt"}
-        assert history[-1]["parts"] == [{"text": "Visible synthetic reply"}]
+        assert history[-2]["parts"] == [image, {"text": "표시할 합성 질문"}]
+        assert history[-1]["parts"] == [{"text": visible}]
 
 
 def test_gemini_length_retry_does_not_stick_expanded_budget(gemini_harness):
@@ -1034,28 +754,6 @@ def test_gemini_unspecified_prompt_block_reason_is_empty_not_refusal(
     provider_response = client._provider_response(response, ResponseMode.JSON_SCHEMA)
 
     assert provider_response.status is ResponseStatus.EMPTY
-
-
-def test_gemini_camel_case_native_parameter_unsupported_downgrades_and_caches(
-    gemini_harness,
-):
-    unsupported = _SyntheticGeminiError(
-        400,
-        "Unknown field: responseJsonSchema is unsupported",
-    )
-    client = gemini_harness.client(
-        [unsupported, "Downgraded synthetic reply [normal]"],
-    )
-
-    assert (
-        client.send_message("Synthetic downgrade prompt")[0]
-        == "Downgraded synthetic reply"
-    )
-    assert client.get_last_response_delivery_metadata().response_mode == "legacy_tags"
-
-    cached = gemini_harness.client(["Cached synthetic reply [normal]"])
-    assert "response_json_schema" not in gemini_harness.created_configs[0]
-    assert cached.send_message("Synthetic cache prompt")[0] == "Cached synthetic reply"
 
 
 def test_gemini_camel_case_invalid_schema_does_not_downgrade(gemini_harness):
@@ -1124,25 +822,11 @@ def test_gemini_nested_unsupported_schema_keyword_does_not_downgrade(
     assert client._is_explicit_structured_output_unsupported(failure) is False
 
 
-def test_gemini_unknown_name_cannot_find_field_is_direct_unsupported(
-    gemini_harness,
-):
-    client = gemini_harness.client([valid_envelope_json()])
-    failure = _SyntheticGeminiError(
-        400,
-        'Unknown name "responseJsonSchema" at generation_config: Cannot find field',
-    )
-
-    assert client._is_explicit_structured_output_unsupported(failure) is True
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "response_json_schema is not supported for this model",
-        "This model does not support responseJsonSchema",
-    ],
-)
+@pytest.mark.parametrize("message", [
+    'Unknown name "responseJsonSchema" at generation_config: Cannot find field',
+    "response_json_schema is not supported for this model",
+    "This model does not support responseJsonSchema",
+])
 def test_gemini_direct_model_parameter_unsupported_is_detected(
     gemini_harness,
     message,
@@ -1151,9 +835,7 @@ def test_gemini_direct_model_parameter_unsupported_is_detected(
     failure = _SyntheticGeminiError(400, message)
 
     assert client._is_explicit_structured_output_unsupported(failure) is True
-    probe = gemini_harness.client([valid_envelope_json(reply="Native synthetic reply")])
-    assert "response_json_schema" in gemini_harness.created_configs[0]
-    assert probe.send_message("Synthetic probe prompt")[0] == "Native synthetic reply"
+    _assert_next_client_native(gemini_harness)
 
 
 def test_gemini_token_usage_accumulates_primary_regeneration_and_repair(
@@ -1177,86 +859,20 @@ def test_gemini_token_usage_accumulates_primary_regeneration_and_repair(
     )
 
     assert client.send_message("누산 합성 입력")[0] == "복구 전 합성 답변"
-    assert client.get_last_token_usage() == {
-        "input_tokens": 20,
-        "output_tokens": 8,
-        "total_tokens": 28,
-    }
+    assert client.get_last_token_usage() == _usage(20, 8, 28)
 
 
-def test_gemini_max_tokens_retry_accumulates_both_attempts(gemini_harness):
-    incomplete = gemini_harness.response(
-        valid_envelope_json(reply="잘린 합성 답변"),
-        finish_reason="MAX_TOKENS",
-    )
-    client = gemini_harness.client(
-        [incomplete, valid_envelope_json(reply="완성 합성 답변")]
-    )
+@pytest.mark.parametrize("failure", [
+    _SyntheticGeminiError(429, "synthetic rate limit"),
+    _SyntheticGeminiError(500, "synthetic upstream failure"),
+    TimeoutError("synthetic_main_timeout"),
+], ids=["rate-limit", "upstream", "timeout"])
+def test_gemini_call_exception_records_unknown_attempt_usage(gemini_harness, failure):
+    client = gemini_harness.client([failure])
 
-    client.send_message("길이 누산 합성 입력")
-
-    assert client.get_last_token_usage() == {
-        "input_tokens": 6,
-        "output_tokens": 10,
-        "total_tokens": 16,
-    }
-
-
-def test_gemini_multimodal_retry_accumulates_both_attempts(gemini_harness):
-    client = gemini_harness.client(
-        ["not-json", valid_envelope_json(reply="이미지 합성 답변")]
-    )
-
-    client._execute_final_response(
-        [object(), "이미지 합성 입력"],
-        history_user_content="이미지 합성 입력",
-        label="멀티모달",
-    )
-
-    assert client.get_last_token_usage() == {
-        "input_tokens": 6,
-        "output_tokens": 10,
-        "total_tokens": 16,
-    }
-
-
-def test_gemini_unsupported_fallback_keeps_unknown_aggregate(gemini_harness):
-    unsupported = _SyntheticGeminiError(
-        400,
-        "Unknown parameter: response_json_schema is unsupported",
-    )
-    client = gemini_harness.client([unsupported, "하향 합성 답변 [normal]"])
-
-    assert client.send_message("하향 usage 합성 입력")[0] == "하향 합성 답변"
-    assert client.get_last_token_usage() == {
-        "input_tokens": None,
-        "output_tokens": None,
-        "total_tokens": None,
-    }
-
-
-@pytest.mark.parametrize(
-    ("code", "message"),
-    [
-        (429, "synthetic rate limit"),
-        (500, "synthetic upstream failure"),
-    ],
-)
-def test_gemini_call_exception_records_unknown_attempt_usage(
-    gemini_harness,
-    code,
-    message,
-):
-    client = gemini_harness.client([_SyntheticGeminiError(code, message)])
-
-    with pytest.raises(_SyntheticGeminiError):
-        client.send_message("예외 usage 합성 입력")
-
-    assert client.get_last_token_usage() == {
-        "input_tokens": None,
-        "output_tokens": None,
-        "total_tokens": None,
-    }
+    with pytest.raises(type(failure)):
+        client.send_message("합성 오류 입력")
+    assert client.get_last_token_usage() == _usage()
 
 
 def test_gemini_refusal_response_usage_is_recorded(gemini_harness):
@@ -1271,11 +887,7 @@ def test_gemini_refusal_response_usage_is_recorded(gemini_harness):
     with pytest.raises(ProviderRefusalError):
         client.send_message("거절 usage 합성 입력")
 
-    assert client.get_last_token_usage() == {
-        "input_tokens": 7,
-        "output_tokens": 2,
-        "total_tokens": 9,
-    }
+    assert client.get_last_token_usage() == _usage(7, 2, 9)
 
 
 def test_gemini_repair_exception_preserves_reply_and_nulls_turn_usage(
@@ -1291,11 +903,7 @@ def test_gemini_repair_exception_preserves_reply_and_nulls_turn_usage(
 
     assert result[0] == "보존할 합성 답변"
     assert result[6] == ""
-    assert client.get_last_token_usage() == {
-        "input_tokens": None,
-        "output_tokens": None,
-        "total_tokens": None,
-    }
+    assert client.get_last_token_usage() == _usage()
 
 
 def test_gemini_partial_usage_keeps_only_complete_aggregate_keys(gemini_harness):
@@ -1310,11 +918,7 @@ def test_gemini_partial_usage_keeps_only_complete_aggregate_keys(gemini_harness)
 
     client.send_message("부분 usage 합성 입력")
 
-    assert client.get_last_token_usage() == {
-        "input_tokens": 12,
-        "output_tokens": None,
-        "total_tokens": 17,
-    }
+    assert client.get_last_token_usage() == _usage(12, None, 17)
 
 
 def test_gemini_next_final_turn_resets_previous_aggregate(gemini_harness):
@@ -1329,11 +933,7 @@ def test_gemini_next_final_turn_resets_previous_aggregate(gemini_harness):
     assert client.send_message("첫 누산 합성 입력")[0] == "첫 합성 답변"
     assert client.get_last_token_usage()["total_tokens"] == 16
     assert client.send_message("둘째 누산 합성 입력")[0] == "둘째 합성 답변"
-    assert client.get_last_token_usage() == {
-        "input_tokens": 3,
-        "output_tokens": 5,
-        "total_tokens": 8,
-    }
+    assert client.get_last_token_usage() == _usage(3, 5, 8)
 
 
 def test_gemini_one_shot_does_not_overwrite_latest_final_turn_usage(
@@ -1362,19 +962,6 @@ def test_gemini_one_shot_does_not_overwrite_latest_final_turn_usage(
     assert client.get_last_token_usage() == final_usage
 
 
-def test_gemini_main_timeout_records_unknown_attempt_usage(gemini_harness):
-    client = gemini_harness.client([TimeoutError("synthetic_main_timeout")])
-
-    with pytest.raises(TimeoutError):
-        client.send_message("timeout usage 합성 입력")
-
-    assert client.get_last_token_usage() == {
-        "input_tokens": None,
-        "output_tokens": None,
-        "total_tokens": None,
-    }
-
-
 def test_gemini_empty_response_usage_is_included_before_regeneration(
     gemini_harness,
 ):
@@ -1395,11 +982,7 @@ def test_gemini_empty_response_usage_is_included_before_regeneration(
         client.send_message("빈 응답 usage 합성 입력")[0]
         == "빈 응답 뒤 합성 답변"
     )
-    assert client.get_last_token_usage() == {
-        "input_tokens": 14,
-        "output_tokens": 2,
-        "total_tokens": 16,
-    }
+    assert client.get_last_token_usage() == _usage(14, 2, 16)
 
 
 @pytest.mark.parametrize("failure_location", ["response", "field"])
@@ -1407,11 +990,7 @@ def test_gemini_usage_property_failure_records_one_unknown_attempt(
     gemini_harness,
     failure_location,
 ):
-    unknown_usage = {
-        "input_tokens": None,
-        "output_tokens": None,
-        "total_tokens": None,
-    }
+    unknown_usage = _usage()
 
     class FailingUsage:
         @property
