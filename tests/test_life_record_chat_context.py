@@ -347,14 +347,14 @@ def test_concurrent_http_requests_keep_life_record_scope_request_local():
 
     async def _build_both():
         return await asyncio.gather(
-            client._build_contextual_message(
+            client._build_searchable_message(
                 "포함 합성 요청",
                 include_life_record_context=True,
             ),
-            client._build_contextual_message("제외 합성 요청"),
+            client._build_searchable_message("제외 합성 요청"),
         )
 
-    included, excluded = asyncio.run(_build_both())
+    (included, _), (excluded, _) = asyncio.run(_build_both())
 
     assert (
         _life_record_data_from_context(included)["entries"][0]["activity"]

@@ -1,11 +1,62 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import re
 import time
 
 from .search_tool import SearchQuery, SearchResponse, SearchTool, TavilySearchProvider
+
+WEB_SEARCH_FUNCTION = {
+    "name": "web_search",
+    "description": (
+        "Look up current or changing public facts only when needed to answer the user's request. "
+        "Answer directly when the conversation already provides the information."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {"query": {"type": "string", "description": (
+            "A short neutral search query. Omit personal data, sensitive details and unrelated conversation."
+        )}},
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+}
+WEB_SEARCH_DECISION_SYSTEM_PROMPT = (
+    "Decide whether current public web information is needed. "
+    "Return only JSON with should_search (boolean), query (neutral string) and reason (string)."
+)
+
+
+def is_web_search_combination_unsupported(status: int, detail: str) -> bool:
+    """도구 자체 또는 도구와 구조화 출력의 조합을 명시적으로 거절한 경우만 구분한다."""
+    if status not in (400, 404, 422) or not isinstance(detail, str):
+        return False
+    for clause in re.split(r"[;\n!?]|\.(?=\s|$)", detail.casefold().replace("_", " ").replace("-", " ")):
+        feature = r"(?:tools?|tool use|function calling|function declarations?)"
+        if status == 404:
+            if re.search(r"\bno endpoints found that support (?:tools?|tool use|function calling)\s*$", clause):
+                return True
+            continue
+        if (re.search(rf"\b(?:this|the) model (?:does not|doesn't) support {feature}\s*$", clause)
+                or re.search(rf"\b{feature} (?:is|are) (?:currently )?(?:not supported|unsupported|not available|not enabled)"
+                             r"(?: (?:by|for|on) (?:this|the) model)?\s*$", clause)):
+            return True
+        if re.search(r"\b(?:invalid|malformed) (?:json )?schema\b|\b(?:schema )?keyword\b", clause):
+            continue
+        if (re.search(r"\b(?:tools?|tool use|function ?(?:calling|declarations?))\b", clause)
+                and re.search(r"\b(?:response ?(?:format|(?:json ?)?schema|mime ?type)|structured outputs?|"
+                              r"json ?(?:schema|mode|outputs?)|application/json|text\.format|output ?config)\b", clause)
+                and re.search(r"\b(?:with|and|both|when|while|together|combine\w*|combination|alongside)\b|\+", clause)
+                and re.search(r"\b(?:incompatible|mutually exclusive|(?:invalid|unsupported) combination|"
+                              r"unsupported(?=\s*(?:$|with\b|when\b|together\b))|"
+                              r"(?:cannot|can't|may not|must not) (?:be )?(?:combin(?:e|ed)|us(?:e|ed)|"
+                              r"provid(?:e|ed)|set|specif(?:y|ied)|enabl(?:e|ed)|pass(?:ed)?)|"
+                              r"not (?:currently )?(?:support(?:ed)?|allowed|available|compatible|permitted))\b", clause)):
+            return True
+    return False
+
 
 _WEB_SEARCH_BLOCK_OPEN = "[WEB_SEARCH_RESULTS]"
 _WEB_SEARCH_BLOCK_CLOSE = "[/WEB_SEARCH_RESULTS]"
@@ -173,6 +224,9 @@ def build_web_search_status_block(
     return "\n".join(lines)
 
 
+_SCREEN_SEARCH_UNAVAILABLE = build_web_search_status_block(performed=False, reason="screen_unavailable")
+
+
 def build_search_context_block(
     response: SearchResponse,
     max_snippet_chars: int = 500,
@@ -300,9 +354,16 @@ def create_web_search_tool_runner(
     )
 
 
-def build_web_search_context_from_settings(
+def build_web_search_context_from_settings(settings, **kwargs) -> str:
+    """직렬 검색 판단을 사용하는 호출자의 기존 문맥 형식을 유지한다."""
+    context, _ = prepare_web_search(settings, function_calling=False, **kwargs)
+    return context
+
+
+def prepare_web_search(
     settings,
     *,
+    function_calling: bool,
     message: str,
     latest_user_message: str = "",
     recent_context: str = "",
@@ -311,7 +372,8 @@ def build_web_search_context_from_settings(
     search_cache=None,
     turn_index: int | None = None,
     now_func=None,
-) -> str:
+    can_search: Callable[[], bool] | None = None,
+) -> tuple[str, WebSearchTurn | None]:
     runner = create_web_search_tool_runner(
         settings,
         progress_callback=progress_callback,
@@ -320,23 +382,57 @@ def build_web_search_context_from_settings(
         turn_index=turn_index,
         now_func=now_func,
     )
-    manual_query = parse_manual_search_command(latest_user_message)
-    if _is_manual_search_command(latest_user_message) and not manual_query:
-        return build_web_search_status_block(performed=False, reason="manual_query_missing")
-    if manual_query:
-        return runner.build_context(
-            message=message,
-            latest_user_message=latest_user_message,
-            recent_context=recent_context,
-            mode="manual",
-            manual_query=manual_query,
-        )
-    return runner.build_context(
-        message=message,
-        latest_user_message=latest_user_message,
-        recent_context=recent_context,
-        mode="auto",
-    )
+    latest = latest_user_message or message
+    if _is_manual_search_command(latest):
+        query = parse_manual_search_command(latest)
+        if not query:
+            return build_web_search_status_block(performed=False, reason="manual_query_missing"), None
+        return runner.build_context(message=message, mode="manual", manual_query=query), None
+    if function_calling and runner.enabled and runner.auto_enabled and runner.search_tool is not None:
+        return "", WebSearchTurn(runner, message, latest, recent_context)
+    return runner.build_context(message=message, latest_user_message=latest, recent_context=recent_context,
+                                can_search=can_search), None
+
+
+@dataclass(repr=False)
+class WebSearchTurn:
+    """한 사용자 턴에서 함수 호출과 호환성 폴백이 같은 실행 결과를 공유한다."""
+
+    runner: WebSearchToolRunner
+    message: str
+    latest_user_message: str
+    recent_context: str
+    result_context: str = ""
+
+    def execute(self, arguments, *, can_search: Callable[[], bool] | None = None) -> str:
+        if can_search is not None and not can_search():
+            self.result_context = _SCREEN_SEARCH_UNAVAILABLE
+        if self.result_context:
+            return self.result_context
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except (ValueError, RecursionError):
+                arguments = None
+        query = arguments.get("query") if isinstance(arguments, dict) and arguments.keys() == {"query"} else None
+        if not isinstance(query, str) or not query.strip():
+            self.result_context = build_web_search_status_block(performed=False, reason="invalid_tool_arguments")
+        else:
+            # I/O가 시작된 뒤 예외나 콜백이 돌아와도 다른 검색을 추가하지 않는다.
+            self.result_context = build_web_search_status_block(performed=False, reason="search_failed")
+            self.result_context = self.runner._search_and_format(query.strip(), can_search)
+        return self.result_context
+
+    def fallback_context(self, *, can_search: Callable[[], bool] | None = None) -> str:
+        if can_search is not None and not can_search():
+            self.result_context = _SCREEN_SEARCH_UNAVAILABLE
+        if not self.result_context:
+            self.result_context = build_web_search_status_block(performed=False, reason="decision_failed")
+            self.result_context = self.runner.build_context(
+                message=self.message, latest_user_message=self.latest_user_message, recent_context=self.recent_context,
+                can_search=can_search,
+            )
+        return self.result_context
 
 
 def compose_contextual_message(
@@ -450,19 +546,26 @@ class WebSearchToolRunner:
             created_at=float(self.now_func()),
         )
 
-    def _search_and_format(self, query: SearchQuery) -> str:
+    def _search_and_format(self, query_text: str, can_search: Callable[[], bool] | None = None) -> str:
+        if can_search is not None and not can_search():
+            return _SCREEN_SEARCH_UNAVAILABLE
+        query = SearchQuery(query=query_text, max_results=self.max_results)
         cached_context = self._cached_context(query)
         if cached_context:
             return cached_context
 
         self._emit_progress("searching")
         try:
+            if can_search is not None and not can_search():
+                return _SCREEN_SEARCH_UNAVAILABLE
             response = self.search_tool.search(query)
         except Exception as error:
             print(f"[WebSearchToolRunner] search failed: {type(error).__name__}")
             return build_web_search_status_block(performed=False, reason="search_failed")
         finally:
             self._emit_progress("thinking")
+        if can_search is not None and not can_search():
+            return _SCREEN_SEARCH_UNAVAILABLE
         self._store_cache(query, response)
         return build_search_context_block(response)
 
@@ -474,7 +577,10 @@ class WebSearchToolRunner:
         recent_context: str = "",
         mode: str = "auto",
         manual_query: str = "",
+        can_search: Callable[[], bool] | None = None,
     ) -> str:
+        if can_search is not None and not can_search():
+            return _SCREEN_SEARCH_UNAVAILABLE
         if not self.enabled:
             return build_web_search_status_block(performed=False, reason="disabled")
         if self.search_tool is None:
@@ -483,10 +589,12 @@ class WebSearchToolRunner:
             query_text = str(manual_query or "").strip()
             if not query_text:
                 return build_web_search_status_block(performed=False, reason="manual_query_missing")
-            return self._search_and_format(SearchQuery(query=query_text, max_results=self.max_results))
+            return self._search_and_format(query_text, can_search)
         if not self.auto_enabled:
             return build_web_search_status_block(performed=False, reason="auto_disabled")
         decision = self.decide(latest_user_message or message, recent_context=recent_context)
+        if can_search is not None and not can_search():
+            return _SCREEN_SEARCH_UNAVAILABLE
         if not decision.should_search or not decision.query:
             reason = "decision_failed" if decision.reason == "decision_failed" else "auto_decision_no_search"
             return build_web_search_status_block(
@@ -494,7 +602,7 @@ class WebSearchToolRunner:
                 reason=reason,
                 decision_reason=decision.reason,
             )
-        return self._search_and_format(SearchQuery(query=decision.query, max_results=self.max_results))
+        return self._search_and_format(decision.query, can_search)
 
     def decide(self, latest_user_message: str, recent_context: str = "") -> WebSearchDecision:
         if callable(self.decision_provider):

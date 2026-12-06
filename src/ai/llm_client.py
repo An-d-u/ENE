@@ -92,7 +92,12 @@ from .summary_parser import (
 from .markdown_document_prompt import build_markdown_document_prompt
 from .summary_prompt import build_summary_prompt
 from .tool_calling import (
-    build_web_search_context_from_settings,
+    WEB_SEARCH_DECISION_SYSTEM_PROMPT,
+    WEB_SEARCH_FUNCTION,
+    WebSearchTurn,
+    build_web_search_status_block,
+    is_web_search_combination_unsupported,
+    prepare_web_search,
     compose_contextual_message,
     create_web_search_decision_provider,
 )
@@ -115,19 +120,35 @@ GEMINI_MAX_OUTPUT_TOKENS = 8192
 _GEMINI_RESPONSE_CAPABILITY_REGISTRY = ResponseCapabilityRegistry()
 
 
+class _SearchCombinationUnsupported(Exception):
+    """서버가 검색 함수와 현재 답변 형식의 조합을 명시적으로 거절했다."""
+
+
+def _search_function_calls(response):
+    candidate = next(iter(response.candidates or ()), None)
+    if not candidate or candidate.finish_reason != genai.types.FinishReason.STOP or not candidate.content:
+        return None, ()
+    calls = [p.function_call for p in candidate.content.parts or () if p.function_call]
+    if not all(call.name for call in calls) or not any(call.name == WEB_SEARCH_FUNCTION["name"] for call in calls):
+        return None, ()
+    return candidate.content, calls
+
+
 @dataclass(frozen=True, repr=False)
 class _ScreenPrompt:
     prompt: str
     frame: ScreenFrame | None
 
-    def generate(self, client, *, model, history, config, allow_text_fallback):
+    def generate(self, client, *, model, history, config, allow_text_fallback, continuation=(), search_context=""):
         """이미지를 SDK 채팅이나 디버그 기록에 맡기지 않고 이번 전송에만 추가한다."""
         jpeg = self.frame.read() if self.frame is not None else None
+        authorized = bool(jpeg) or self.frame is None
+        prompt = compose_contextual_message(self.prompt, web_search_context=search_context) if authorized and search_context else self.prompt
         if jpeg:
             parts = [genai.types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"),
-                     genai.types.Part.from_text(text=self.prompt)]
+                     genai.types.Part.from_text(text=prompt)]
         elif allow_text_fallback:
-            parts = [genai.types.Part.from_text(text=f"{SCREEN_UNAVAILABLE_HINT}\n\n{self.prompt}")]
+            parts = [genai.types.Part.from_text(text=f"{SCREEN_UNAVAILABLE_HINT}\n\n{prompt}")]
         else:
             return None
         if allow_text_fallback:
@@ -136,12 +157,16 @@ class _ScreenPrompt:
             config["system_instruction"] = str(config.get("system_instruction", "")) + summary_instruction(structured=bool(schema))
             if schema:
                 config["response_json_schema"] = summary_schema(schema)
-        # SDK 자체 HTTP 재시도는 직렬화한 본문을 그대로 재사용하므로 한 번으로 제한한다.
-        return client.models.generate_content(
-            model=model,
-            contents=[*history, genai.types.Content(role="user", parts=parts)],
-            config={**config, "http_options": {"retry_options": {"attempts": 1}}},
-        )
+        contents = [*history, genai.types.Content(role="user", parts=parts), *(continuation if authorized else ())]
+        # SDK 자체 HTTP 재시도는 직렬화한 본문을 재사용하므로 한 번으로 제한한다.
+        config = {**config, "http_options": {"retry_options": {"attempts": 1}}}
+        if jpeg and self.frame.read() is None:
+            if not allow_text_fallback:
+                return None
+            # SDK 입력을 구성하는 동안 권한이 회수되면 화면에서 파생된 검색 교환도 모두 버린다.
+            text = genai.types.Part.from_text(text=f"{SCREEN_UNAVAILABLE_HINT}\n\n{self.prompt}")
+            contents = [*history, genai.types.Content(role="user", parts=[text])]
+        return client.models.generate_content(model=model, contents=contents, config=config)
 
 
 def _mood_policy_callbacks(
@@ -250,9 +275,20 @@ def _sdk_history_binary_values(history) -> set[str] | None:
                 signature = getattr(part, "thought_signature", None)
             if not fields or fields - {
                 "text", "thought", "inline_data", "inlineData", "media_resolution", "mediaResolution",
-                "thought_signature", "thoughtSignature",
+                "thought_signature", "thoughtSignature", "function_call", "functionCall", "function_response", "functionResponse",
             }:
                 return None
+            for snake, camel, key in (("function_call", "functionCall", "args"), ("function_response", "functionResponse", "response")):
+                if snake in fields or camel in fields:
+                    fn = part.get(snake, part.get(camel)) if isinstance(part, dict) else getattr(part, snake)
+                    if not isinstance(fn, (dict, genai.types.FunctionCall, genai.types.FunctionResponse)):
+                        return None
+                    data = fn if isinstance(fn, dict) else fn.model_dump(exclude_none=True)
+                    # 검색 교환에서 검증 가능한 텍스트만 허용한다. 중첩 이미지 등 다른 형식은 기존 기준을 따른다.
+                    args = data.get(key)
+                    if (data.keys() - {"name", "id", key} or not isinstance(args, dict)
+                            or not all(isinstance(value, str) for value in args.values())):
+                        return None
             values = [signature] if signature is not None else []
             if blob is not None:
                 values.append(blob.get("data") if isinstance(blob, dict) else getattr(blob, "data", None))
@@ -520,19 +556,23 @@ class GeminiClient:
         with debug_request("llm", "gemini", kwargs.get("model"), kwargs):
             return await self.client.aio.models.generate_content(**kwargs)
 
-    def _send_chat_message(self, contents, *, response_mode=None, history_snapshot=(), **kwargs):
+    def _send_chat_message(self, contents, *, response_mode=None, history_snapshot=(),
+                           chat=None, detect_search_rejection=False, image_request=None, **kwargs):
         """시스템 지침과 SDK가 실제로 재전송하는 대화 기록을 함께 저장한다."""
+        chat = self.chat if chat is None else chat
         def payload():
             return {
                 "config": kwargs.get("config") or getattr(self, "_debug_chat_config", {}),
-                "history": self.chat.get_history(curated=True),
+                "history": chat.get_history(curated=True),
                 "contents": contents,
             }
         with debug_request("llm", "gemini", getattr(self, "model_name", None), payload):
             try:
-                return self.chat.send_message(contents, **kwargs)
+                return chat.send_message(contents, **kwargs)
             except genai.errors.APIError as failure:
                 code = failure.code
+                if detect_search_rejection and is_web_search_combination_unsupported(code, failure.message):
+                    raise _SearchCombinationUnsupported() from None
                 if (response_mode is None or type(contents) not in (str, list)
                         or type(code) is not int or not 400 <= code < 600):
                     raise
@@ -561,7 +601,7 @@ class GeminiClient:
                             binary_values, sent,
                         )
                         detail = redact(failure.message)
-                error_type = ImageRequestHTTPError if parts else ChatRequestHTTPError
+                error_type = ImageRequestHTTPError if (parts if image_request is None else image_request) else ChatRequestHTTPError
                 public_error = error_type(str(code), detail)
                 record_debug_error(status_code=code, error_body=detail or None)
                 error = (StructuredOutputUnsupported(response_mode, provider="gemini")
@@ -705,16 +745,19 @@ class GeminiClient:
         *,
         request_kind: LLMRequestKind,
         include_sub_prompt: bool,
+        decision_system_prompt: str | None = None,
     ) -> str:
         """히스토리를 남기지 않는 일회성 생성 호출."""
         response = self._generate_content(
             model=self.model_name,
             contents=message,
-            config=self._build_chat_config(
-                include_sub_prompt=include_sub_prompt,
-                request_kind=request_kind,
-            ),
+            config=({"system_instruction": decision_system_prompt, "temperature": 0}
+                    if decision_system_prompt is not None else self._build_chat_config(
+                        include_sub_prompt=include_sub_prompt, request_kind=request_kind,
+                    )),
         )
+        if decision_system_prompt is not None and getattr(self, "_response_turn_usage_stack", None):
+            self._record_and_print_response_turn_usage(response, label="웹검색 판단")
         return self._extract_response_text_or_empty(response, label="one-shot")
 
     async def generate_life_record_once(
@@ -833,7 +876,18 @@ class GeminiClient:
                 prompt,
                 request_kind=LLMRequestKind.DECISION,
                 include_sub_prompt=False,
+                decision_system_prompt=WEB_SEARCH_DECISION_SYSTEM_PROMPT,
             )
+        )
+
+    def _prepare_web_search(self, message, latest="", recent="", progress=None):
+        return prepare_web_search(
+            getattr(self, "settings", None), function_calling=getattr(self, "client", None) is not None,
+            message=message,
+            latest_user_message=latest, recent_context=recent, progress_callback=progress,
+            decision_provider=GeminiClient._create_web_search_decision_provider(self),
+            search_cache=GeminiClient._get_web_search_cache(self),
+            turn_index=GeminiClient._next_web_search_turn_index(self),
         )
 
     def _empty_text_fallback_response(self) -> LLM_RESPONSE_TUPLE:
@@ -1193,6 +1247,7 @@ class GeminiClient:
         contents,
         *,
         history_user_content: str,
+        web_search: WebSearchTurn | None = None,
         label: str,
         settings_source: dict | None = None,
         response_mode: ResponseMode | None = None,
@@ -1203,7 +1258,7 @@ class GeminiClient:
         try:
             return self._execute_final_response_transaction(
                 contents,
-                history_user_content=history_user_content,
+                history_user_content=history_user_content, web_search=web_search,
                 label=label,
                 settings_source=settings_source,
                 response_mode=response_mode,
@@ -1217,6 +1272,7 @@ class GeminiClient:
         contents,
         *,
         history_user_content: str,
+        web_search: WebSearchTurn | None = None,
         label: str,
         settings_source: dict | None = None,
         response_mode: ResponseMode | None = None,
@@ -1272,8 +1328,58 @@ class GeminiClient:
             })
             return normalized
 
+        continuation = ()
+        temporary_user = None
+        fallback_context = ""
+
+        can_search = (lambda: contents.frame.read() is not None) if isinstance(contents, _ScreenPrompt) and contents.frame is not None else None
+
+        def send_attempt(attempt, config, *, declare=False):
+            nonlocal temporary_user
+            if declare:
+                declaration = {k: v for k, v in WEB_SEARCH_FUNCTION.items() if k != "parameters"}
+                declaration["parameters_json_schema"] = WEB_SEARCH_FUNCTION["parameters"]
+                config = {**config, "tools": [{"function_declarations": [declaration]}],
+                          "tool_config": {"function_calling_config": {"mode": "AUTO"}},
+                          "automatic_function_calling": {"disable": True}}
+            if isinstance(contents, _ScreenPrompt):
+                try:
+                    return contents.generate(
+                        self.client, model=self.model_name, history=history_snapshot, config=config,
+                        allow_text_fallback=True, continuation=continuation, search_context=fallback_context,
+                    )
+                except genai.errors.APIError as error:
+                    if declare and is_web_search_combination_unsupported(error.code, error.message):
+                        raise _SearchCombinationUnsupported() from None
+                    raise
+
+            if web_search is None:
+                return GeminiClient._send_chat_message(
+                    self, contents, response_mode=attempt.mode, history_snapshot=history_snapshot,
+                    **({"config": config} if config is not None else {}),
+                )
+            # SDK 임시 채팅만 함수와 결과를 보유한다. 서명 있는 모델 응답도 그대로 재사용한다.
+            history = list(history_snapshot)
+            message = contents
+            if continuation:
+                history.extend([temporary_user, continuation[0]])
+                message = continuation[1].parts
+            elif fallback_context:
+                def with_context(text):
+                    return compose_contextual_message(text, web_search_context=fallback_context)
+                message = ([*contents[:-1], with_context(contents[-1])] if isinstance(contents, list)
+                           else with_context(contents))
+            chat = self.client.chats.create(model=self.model_name, config=config, history=history)
+            response = GeminiClient._send_chat_message(
+                self, message, response_mode=attempt.mode, history_snapshot=history, config=config,
+                chat=chat, detect_search_rejection=declare, image_request=isinstance(contents, list),
+            )
+            if not continuation:
+                temporary_user = chat.get_history()[len(history_snapshot)]
+            return response
+
         def requester(attempt: ResponseAttempt) -> ProviderResponse:
-            nonlocal non_repair_attempts
+            nonlocal non_repair_attempts, continuation, fallback_context
             if attempt.phase == "repair":
                 prompt = build_response_repair_prompt(
                     attempt.preserved_reply,
@@ -1310,7 +1416,7 @@ class GeminiClient:
                 )
             request_config = None
             if non_repair_attempts:
-                if not isinstance(contents, _ScreenPrompt):
+                if not isinstance(contents, _ScreenPrompt) and web_search is None:
                     self._restore_history_snapshot(
                         history_snapshot,
                         response_mode=attempt.mode,
@@ -1339,16 +1445,40 @@ class GeminiClient:
                     )
             non_repair_attempts += 1
             try:
-                if isinstance(contents, _ScreenPrompt):
-                    response = contents.generate(
-                        self.client, model=self.model_name, history=history_snapshot,
-                        config=request_config or self._debug_chat_config, allow_text_fallback=True,
-                    )
-                else:
-                    response = GeminiClient._send_chat_message(
-                        self, contents, response_mode=attempt.mode, history_snapshot=history_snapshot,
-                        **({"config": request_config} if request_config is not None else {}),
-                    )
+                config = request_config
+                if config is None and (isinstance(contents, _ScreenPrompt) or web_search is not None):
+                    config = self._debug_chat_config
+                declare = web_search is not None and non_repair_attempts == 1 and attempt.phase == "primary"
+                if declare:
+                    model = self.model_name.removeprefix("models/").lower()
+                    # Gemini 1·2의 JSON 스키마 조합은 기존 판단을 사용하고, 새 모델은 직접 시도한다.
+                    if ((model, attempt.mode) in getattr(self, "_search_rejections", ())
+                            or (attempt.mode is ResponseMode.JSON_SCHEMA and re.match(r"gemini-[12](?:[.-]|$)", model))):
+                        fallback_context = web_search.fallback_context(can_search=can_search)
+                        declare = False
+                try:
+                    response = send_attempt(attempt, config, declare=declare)
+                except _SearchCombinationUnsupported:
+                    self._search_rejections = {*getattr(self, "_search_rejections", ()), (model, attempt.mode)}
+                    fallback_context = web_search.fallback_context(can_search=can_search)
+                    response = send_attempt(attempt, config)
+                    declare = False
+                if declare:
+                    model_turn, calls = _search_function_calls(response)
+                    if calls:
+                        self._record_and_print_response_turn_usage(response, label="웹검색 판단")
+                        if can_search is None or can_search():
+                            results = []
+                            for call in calls:
+                                if call.name == WEB_SEARCH_FUNCTION["name"] and not web_search.result_context:
+                                    text = web_search.execute(call.args, can_search=can_search)
+                                else:
+                                    reason = "search_round_limit" if call.name == WEB_SEARCH_FUNCTION["name"] else "unsupported_tool"
+                                    text = build_web_search_status_block(performed=False, reason=reason)
+                                results.append(genai.types.Part(function_response=genai.types.FunctionResponse(
+                                    name=call.name, id=call.id, response={"result": text})))
+                            continuation = (model_turn, genai.types.Content(role="user", parts=results))
+                        response = send_attempt(attempt, config)
             except Exception as failure:
                 self._record_response_turn_usage(None)
                 if (
@@ -1393,19 +1523,19 @@ class GeminiClient:
             raise
 
         final_mode = ResponseMode(result.metadata.response_mode)
-        if isinstance(contents, _ScreenPrompt):
-            # 화면은 SDK 이력에 한 번도 추가하지 않고 검증된 대화 텍스트만 확정한다.
+        if isinstance(contents, _ScreenPrompt) or web_search is not None:
+            # 화면·검색 내역은 버리고, 사용자가 직접 올린 첨부와 검증한 최종 답변만 남긴다.
             self._restore_history_snapshot(
                 [*history_snapshot,
-                 {"role": "user", "parts": [{"text": history_user_content}]},
+                 temporary_user or {"role": "user", "parts": [{"text": history_user_content}]},
                  {"role": "model", "parts": [{"text": result.payload[0]}]}],
                 response_mode=final_mode,
                 generation_params=generation_snapshot,
                 settings_source=settings_snapshot,
             )
         else:
-            self._replace_latest_user_history_text(history_user_content)
             self._replace_latest_model_history_with_visible_reply(result.payload[0])
+        self._replace_latest_user_history_text(history_user_content)
         diagnostics["outcome"] = "validated"
         self._last_response_delivery_metadata = result.metadata
         if isinstance(contents, _ScreenPrompt) and contents.frame is not None:
@@ -1555,15 +1685,8 @@ class GeminiClient:
             primary_query,
             **memory_context_kwargs,
         )
-        web_search_context = build_web_search_context_from_settings(
-            getattr(self, "settings", None),
-            message=message,
-            latest_user_message=str(latest_user_message or ""),
-            recent_context=support_context,
-            progress_callback=progress_callback,
-            decision_provider=GeminiClient._create_web_search_decision_provider(self),
-            search_cache=GeminiClient._get_web_search_cache(self),
-            turn_index=GeminiClient._next_web_search_turn_index(self),
+        web_search_context, web_search = GeminiClient._prepare_web_search(
+            self, message, str(latest_user_message or ""), support_context, progress_callback,
         )
         
         # 메모리가 있으면 메시지 앞에 추가
@@ -1582,6 +1705,7 @@ class GeminiClient:
         return self.send_message(
             enhanced_message,
             history_user_content=message,
+            **({"_web_search": web_search} if web_search is not None else {}),
             **({"request_device": request_device} if request_device is not None else {}),
             **({"_screen_prompt": _screen_prompt} if _screen_prompt is not None else {}),
             mood_event_context=mood_event_context,
@@ -1725,15 +1849,8 @@ class GeminiClient:
                 primary_query,
                 **memory_context_kwargs,
             )
-            web_search_context = build_web_search_context_from_settings(
-                getattr(self, "settings", None),
-                message=message,
-                latest_user_message=str(latest_user_message or ""),
-                recent_context=support_context,
-                progress_callback=progress_callback,
-                decision_provider=GeminiClient._create_web_search_decision_provider(self),
-                search_cache=GeminiClient._get_web_search_cache(self),
-                turn_index=GeminiClient._next_web_search_turn_index(self),
+            web_search_context, web_search = GeminiClient._prepare_web_search(
+                self, message, str(latest_user_message or ""), support_context, progress_callback,
             )
             enhanced_message = compose_contextual_message(
                 message,
@@ -1763,6 +1880,7 @@ class GeminiClient:
                 result = self._execute_final_response(
                     contents,
                     history_user_content=message,
+                    **({"web_search": web_search} if web_search is not None else {}),
                     label="멀티모달",
                     settings_source=settings_snapshot,
                     response_mode=response_mode,
@@ -1989,6 +2107,7 @@ class GeminiClient:
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
         _screen_prompt: _ScreenPrompt | None = None,
+        _web_search: WebSearchTurn | None = None,
     ) -> LLM_RESPONSE_TUPLE:
         """
         메시지 전송 및 응답 받기
@@ -2001,6 +2120,11 @@ class GeminiClient:
         """
         self._last_response_diagnostics = {"outcome": "error", "attempts": []}
         clean_history = history_user_content if history_user_content is not None else message
+        settings = getattr(self, "settings", None)
+        if history_user_content is None and getattr(settings, "get", lambda *args: False)("web_search_enabled", False):
+            context, _web_search = GeminiClient._prepare_web_search(self, message)
+            if context:
+                message = compose_contextual_message(message, web_search_context=context)
         request_message = message
         if request_device is not None:
             request_message = append_input_device_context(
@@ -2026,6 +2150,7 @@ class GeminiClient:
                     (_ScreenPrompt(request_message, _screen_prompt.frame)
                      if _screen_prompt is not None else request_message),
                     history_user_content=clean_history,
+                    **({"web_search": _web_search} if _web_search is not None else {}),
                     label="텍스트",
                     settings_source=settings_snapshot,
                     response_mode=response_mode,

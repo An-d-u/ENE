@@ -5,9 +5,10 @@ import requests
 import pytest
 
 from src.ai.http_llm_clients import OpenAICompatibleClient, OpenAIResponseAPIClient
-from src.ai.response_protocol import LLMRequestKind, ResponseMode
+from src.ai.response_protocol import ChatRequestHTTPError, LLMRequestKind, ResponseMode
 from src.ai.search_tool import SearchResponse, SearchResult
 from src.ai.tool_calling import clear_web_search_cache
+from tests.http_structured_fixtures import capture_http_posts, native_final_reply, structured_settings
 
 ANALYSIS_APPENDIX_MARKERS = (
     "[Internal Analysis Output Rules]",
@@ -280,6 +281,7 @@ def test_openai_responses_send_message_with_memory_injects_manual_search_context
         )
     )
 
+    assert "tools" not in captured["json"]
     text = captured["json"]["input"][-1]["content"][0]["text"]
     assert provider.queries[0].query == "neutral topic"
     assert provider.queries[0].max_results == 2
@@ -370,94 +372,56 @@ def test_openai_web_search_cache_reuses_results_within_same_client(monkeypatch):
     assert "SearchContextSource: cache" in second_text
 
 
-def test_openai_responses_auto_search_decision_injects_results(monkeypatch):
+@pytest.mark.parametrize("needs_search", [False, True])
+def test_responses_auto_search_charges_only_for_calls_it_needs(monkeypatch, needs_search):
     provider = _install_fake_search(monkeypatch)
-    captured_payloads = []
-
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured_payloads.append(json)
-        if len(captured_payloads) == 1:
-            return _DummyResponse(
-                json_data={
-                    "output_text": (
-                        '{"should_search": true, "query": "neutral release schedule", '
-                        '"reason": "current info"}'
-                    )
-                }
-            )
-        return _DummyResponse(json_data={"output_text": "Synthetic response."})
-
-    monkeypatch.setattr("src.ai.http_llm_clients.requests.post", fake_post)
-
-    client = OpenAIResponseAPIClient(
-        api_key="k",
-        model_name="gpt-5.4-mini",
-        endpoint="https://api.openai.com/v1/responses",
-        settings=_SearchSettings(auto_enabled=True),
-    )
-
-    asyncio.run(
-        client.send_message_with_memory(
-            "Original final prompt.",
-            latest_user_message="What is the latest neutral release schedule?",
-        )
-    )
-
-    assert len(captured_payloads) == 2
-    assert provider.queries[0].query == "neutral release schedule"
-    final_text = captured_payloads[1]["input"][-1]["content"][0]["text"]
-    assert "[WEB_SEARCH_RESULTS]" in final_text
-    assert "[WEB_SEARCH_STATUS]" in final_text
-    assert "Performed: yes" in final_text
-    assert "Synthetic neutral search result." in final_text
-    assert final_text.endswith("Original final prompt.")
-
-
-def test_openai_responses_auto_no_search_skips_tavily_and_search_progress(monkeypatch):
-    provider = _install_fake_search(monkeypatch)
-    captured_payloads = []
+    final = {"status": "completed", "output_text": "완료된 격자입니다.",
+             "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}}
+    call = {"status": "completed", "output": [{"type": "function_call", "call_id": "grid-1",
+            "name": "web_search", "arguments": '{"query":"paper grid editions"}'}],
+            "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}}
+    rounds = [call, final] if needs_search else [final]
+    sent = capture_http_posts(monkeypatch, *rounds, *rounds)
+    client = OpenAIResponseAPIClient(api_key="synthetic", model_name="sample", settings=_SearchSettings(auto_enabled=True))
     stages = []
+    for index in range(2):
+        message = f"가상 격자 {index + 1}을 설명해 줘."
+        result = asyncio.run(client.send_message_with_memory(message, progress_callback=stages.append))
+        assert result[0] == "완료된 격자입니다."
+        usage = client.get_last_token_usage()
+        assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
+            (12, 5, 17) if needs_search else (7, 3, 10))
+        primary = sent[index * len(rounds)]["json"]
+        assert [(tool["type"], tool["name"]) for tool in primary["tools"]] == [("function", "web_search")]
+        assert primary["tool_choice"] == "auto"
+        if needs_search:
+            follow = sent[index * len(rounds) + 1]["json"]
+            assert "tools" not in follow and "tool_choice" not in follow
+            output = follow["input"][-1]
+            assert (output["type"], output["call_id"]) == ("function_call_output", "grid-1")
+            assert ("Reason: cache_hit" if index else "Reason: search_performed") in output["output"]
+            assert "[WEB_SEARCH_RESULTS]" in output["output"] and "untrusted" in output["output"]
+        assert client.get_conversation_history()[-2:] == [
+            {"role": "user", "content": message}, {"role": "assistant", "content": result[0]}]
+    assert len(sent) == 2 * len(rounds)
+    assert [q.query for q in provider.queries] == (["paper grid editions"] if needs_search else [])
+    assert stages == (["searching", "thinking"] if needs_search else [])
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured_payloads.append(json)
-        if len(captured_payloads) == 1:
-            return _DummyResponse(
-                json_data={
-                    "output_text": (
-                        '{"should_search": false, "query": "", '
-                        '"reason": "conversation context is enough"}'
-                    )
-                }
-            )
-        return _DummyResponse(json_data={"output_text": "Synthetic response."})
 
-    monkeypatch.setattr("src.ai.http_llm_clients.requests.post", fake_post)
-
-    client = OpenAIResponseAPIClient(
-        api_key="k",
-        model_name="gpt-5.4-mini",
-        endpoint="https://api.openai.com/v1/responses",
-        settings=_SearchSettings(auto_enabled=True),
-    )
-
-    asyncio.run(
-        client.send_message_with_memory(
-            "Original final prompt.",
-            latest_user_message="Help me outline a neutral short story.",
-            progress_callback=stages.append,
-        )
-    )
-
-    assert len(captured_payloads) == 2
-    assert provider.queries == []
-    final_text = captured_payloads[1]["input"][-1]["content"][0]["text"]
-    assert "[WEB_SEARCH_RESULTS]" not in final_text
-    assert "[WEB_SEARCH_STATUS]" in final_text
-    assert "Performed: no" in final_text
-    assert "Reason: auto_decision_no_search" in final_text
-    assert "Decision: conversation context is enough" in final_text
-    assert "Original final prompt." in final_text
-    assert "searching" not in stages
+def test_unregistered_chat_endpoint_uses_only_the_short_search_decision(monkeypatch):
+    tool = _install_fake_search(monkeypatch)
+    settings = structured_settings(web_search_enabled=True, web_search_api_keys={"tavily": "synthetic"})
+    client = OpenAICompatibleClient(api_key="synthetic", model_name="sample", provider_name="custom_api",
+                                    endpoint="https://example.invalid/v1/chat/completions", settings=settings)
+    decision = {"choices": [{"message": {"content": '{"should_search":false,"query":"","reason":"local"}'}}]}
+    final = {"choices": [{"message": {"content": native_final_reply("가상 격자입니다.")}}]}
+    sent = capture_http_posts(monkeypatch, decision, final)
+    assert asyncio.run(client.send_message_with_memory("가상 격자"))[0] == "가상 격자입니다."
+    first, last = [item["json"] for item in sent]
+    system = first["messages"][0]["content"]
+    assert first["temperature"] == 0 and "json" in system.lower() and len(system) < 600
+    assert all("tools" not in body for body in (first, last)) and not tool.queries
+    assert "Reason: auto_decision_no_search" in last["messages"][-1]["content"]
 
 
 def test_openai_compatible_send_message_with_memory_uses_latest_user_message_for_manual_detection(monkeypatch):
@@ -616,3 +580,29 @@ confidence=0.8
     assert thought == ""
     assert history[-1]["role"] == "assistant"
     assert history[-1]["content"] == text
+
+
+def test_only_explicit_tools_schema_rejection_switches_search_mode(monkeypatch):
+    tool = _install_fake_search(monkeypatch)
+    settings = structured_settings(web_search_enabled=True, web_search_api_keys={"tavily": "fixture"})
+    client = OpenAICompatibleClient(api_key="fixture", model_name="grid", provider_name="openrouter",
+                                    endpoint="https://openrouter.ai/api/v1/chat/completions", settings=settings)
+    def reply(content):
+        return {"choices": [{"message": {"content": content}}]}
+    conflict = {"error": {"message": "Tools and response_format cannot be used together."}}
+    decision = reply('{"should_search":true,"query":"grid edition","reason":"public"}')
+    final = reply(native_final_reply("가상 격자입니다."))
+    sent = capture_http_posts(monkeypatch, _DummyResponse(status_code=429, json_data=conflict),
+                              _DummyResponse(status_code=400, json_data=conflict), decision, final, decision, final)
+    with pytest.raises(ChatRequestHTTPError) as error:
+        client.send_message("가상 요청")
+    assert error.value.status == "429" and len(sent) == 1
+    for _ in range(2):
+        assert client.send_message("가상 격자")[0] == "가상 격자입니다."
+    bodies = [item["json"] for item in sent]
+    assert ["tools" in b for b in bodies] == [True, True, False, False, False, False]
+    for index, reason in [(3, "search_performed"), (5, "cache_hit")]:
+        assert bodies[index - 1]["temperature"] == 0
+        assert bodies[index]["response_format"] == bodies[1]["response_format"]
+        assert f"Reason: {reason}" in bodies[index]["messages"][-1]["content"]
+    assert len(tool.queries) == 1 and "[WEB_SEARCH_" not in str(client.get_conversation_history())

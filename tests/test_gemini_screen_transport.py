@@ -14,7 +14,7 @@ from PIL import Image
 import pytest
 
 from src.ai.llm_client import GeminiClient
-from src.ai.response_protocol import ImageRequestHTTPError
+from src.ai.response_protocol import ImageRequestHTTPError, ProviderRefusalError
 from src.core.debug_logging import configure_debug_logging
 from src.core.screen_frame import SCREEN_UNAVAILABLE_HINT, ScreenFrame
 from tests.structured_response_fixtures import valid_envelope_json
@@ -26,10 +26,11 @@ def jpeg():
     return buffer.getvalue()
 
 
-def response(text):
-    return httpx.Response(200, json={"candidates": [{
-        "finishReason": "STOP", "content": {"role": "model", "parts": [{"text": text}]},
-    }]})
+def response(text, tokens=None):
+    data = {"candidates": [{"finishReason": "STOP", "content": {"role": "model", "parts": [{"text": text}]}}]}
+    if tokens is not None:
+        data["usageMetadata"] = {"promptTokenCount": tokens[0], "candidatesTokenCount": tokens[1], "totalTokenCount": sum(tokens)}
+    return httpx.Response(200, json=data)
 
 
 @pytest.fixture
@@ -68,6 +69,183 @@ def sdk(monkeypatch):
     yield make
     for client in clients:
         client.client.close()
+
+
+def search_client(sdk, handle, monkeypatch, search=None):
+    from src.ai.search_tool import SearchResponse, SearchResult, TavilySearchProvider
+
+    def local_search(_provider, query):
+        if search:
+            search(query.query)
+        return SearchResponse(query.query, "tavily", [SearchResult("합성 자료", "https://example.org/sample")])
+
+    monkeypatch.setattr(TavilySearchProvider, "search", local_search)
+    client, requests = sdk(handle)
+    client.settings.update(web_search_enabled=True, web_search_auto_enabled=True,
+                           web_search_api_keys={"tavily": "synthetic-key"})
+    return client, requests
+
+
+def gemini_tool_response(finish="STOP"):
+    return httpx.Response(200, json={"candidates": [{"finishReason": finish, "content": {
+        "role": "model", "parts": [{"thoughtSignature": "YWJj", "functionCall": {
+            "name": "web_search", "id": "search-1", "args": {"query": "synthetic prism"}}}]}}],
+        "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 4, "totalTokenCount": 11}})
+
+
+@pytest.mark.parametrize("entry", ["direct", "memory", "images", "screen"])
+def test_function_search_uses_one_or_two_sdk_requests_and_commits_only_visible_history(sdk, monkeypatch, entry):
+    lookups, progress = [], []
+    def handle(body):
+        if len(requests) in (2, 4):
+            data = gemini_tool_response().json()
+            data["candidates"][0]["content"]["parts"].append({"functionCall": {
+                "id": "search-2", "name": "web_search", "args": {"query": "second prism"}}})
+            return httpx.Response(200, json=data)
+        return response(valid_envelope_json(reply="합성 결과"), (3, 2))
+
+    client, requests = search_client(sdk, handle, monkeypatch, lookups.append)
+    def send():
+        if entry == "direct":
+            return client.send_message("합성 질문")
+        if entry == "memory":
+            return asyncio.run(client.send_message_with_memory("합성 질문", progress_callback=progress.append))
+        if entry == "images":
+            url = "data:image/jpeg;base64," + base64.b64encode(jpeg()).decode()
+            return asyncio.run(client.send_message_with_images("합성 질문", [{"dataUrl": url}], progress_callback=progress.append))
+        return asyncio.run(client.send_screen_question("합성 질문", ScreenFrame(jpeg(), lambda: True), progress_callback=progress.append))
+
+    assert send()[0] == "합성 결과" and len(requests) == 1
+    assert send()[0] == "합성 결과" and len(requests) == 3
+    for body in requests[:2]:
+        declarations, = body["tools"]
+        function, = declarations["functionDeclarations"]
+        assert declarations.keys() == {"functionDeclarations"} and function["name"] == "web_search"
+        assert body["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+    final = requests[2]
+    assert "tools" not in final and "toolConfig" not in final
+    assert final["generationConfig"]["responseMimeType"] == "application/json"
+    model, result = final["contents"][-2:]
+    assert model["parts"][0]["thoughtSignature"] == "YWJj"
+    answer = result["parts"][0]["functionResponse"]
+    assert (answer["name"], answer["id"]) == ("web_search", "search-1")
+    assert "[WEB_SEARCH_RESULTS]" in str(answer["response"])
+    second = result["parts"][1]["functionResponse"]
+    assert second["id"] == "search-2" and "search_round_limit" in str(second["response"])
+    assert lookups == ["synthetic prism"]
+    if entry != "direct":
+        assert progress == ["searching", "thinking"]
+    assert client.get_last_token_usage() == {"input_tokens": 10, "output_tokens": 6, "total_tokens": 16}
+    for curated in (False, True):
+        history = client.chat.get_history(curated=curated)
+        assert len(history) == 4
+        assert [h.parts[-1].text for h in history] == ["합성 질문", "합성 결과"] * 2
+        assert all(not p.function_call and not p.function_response for h in history for p in h.parts)
+        assert bool(history[-2].parts[0].inline_data) == (entry == "images")
+    if entry == "memory":
+        assert send()[0] == "합성 결과" and len(requests) == 5
+        assert lookups == ["synthetic prism"] and progress == ["searching", "thinking"]
+        assert not any(part.get("functionCall") or part.get("functionResponse")
+                       for turn in requests[3]["contents"] for part in turn["parts"])
+
+
+@pytest.mark.parametrize("revoke", ["model", "search", "serialize"])
+def test_revoking_screen_before_tool_or_final_strips_the_entire_screen_exchange(sdk, monkeypatch, revoke):
+    allowed, lookups = [True], []
+    def handle(body):
+        if len(requests) == 1:
+            if revoke == "model":
+                allowed[0] = False
+            return gemini_tool_response()
+        return response(valid_envelope_json())
+    def lookup(query):
+        lookups.append(query)
+        if revoke == "search":
+            allowed[0] = False
+
+    client, requests = search_client(sdk, handle, monkeypatch, lookup)
+    if revoke == "serialize":
+        from_bytes = types.Part.from_bytes
+        def serialize(**kwargs):
+            part = from_bytes(**kwargs)
+            if requests:
+                allowed[0] = False
+            return part
+        monkeypatch.setattr(types.Part, "from_bytes", staticmethod(serialize))
+    asyncio.run(client.send_screen_question("합성 질문", ScreenFrame(jpeg(), lambda: allowed[0])))
+    assert len(requests) == 2 and lookups == ([] if revoke == "model" else ["synthetic prism"])
+    final = json.dumps(requests[1], ensure_ascii=False)
+    assert SCREEN_UNAVAILABLE_HINT in final
+    assert not any(marker in final for marker in ("inlineData", "functionCall", "functionResponse", "YWJj", "synthetic prism"))
+
+
+@pytest.mark.parametrize("revoke", ["initial", "decision", "search"])
+def test_screen_rejecting_functions_checks_permission_during_fallback(sdk, monkeypatch, revoke):
+    allowed, lookups, decisions = [True], [], []
+    def handle(body):
+        if "tools" in body:
+            if revoke == "initial":
+                allowed[0] = False
+            return httpx.Response(400, json={"error": {"code": 400, "message": "Tools and JSON schema cannot be combined."}})
+        if body["generationConfig"].get("temperature") == 0:
+            decisions.append(body)
+            if revoke == "decision":
+                allowed[0] = False
+            return response('{"should_search":true,"query":"synthetic fallback","reason":"synthetic"}')
+        return response(valid_envelope_json())
+
+    def search(query):
+        lookups.append(query)
+        allowed[0] = False
+    client, requests = search_client(sdk, handle, monkeypatch, search)
+    asyncio.run(client.send_screen_question("합성 입력", ScreenFrame(jpeg(), lambda: allowed[0])))
+    assert len(decisions) == int(revoke != "initial")
+    assert lookups == (["synthetic fallback"] if revoke == "search" else [])
+    final = json.dumps(requests[-1], ensure_ascii=False)
+    assert SCREEN_UNAVAILABLE_HINT in final
+    assert all(x not in final for x in ("inlineData", "synthetic fallback", "[WEB_SEARCH_"))
+
+
+@pytest.mark.parametrize("finish", ["MAX_TOKENS", "SAFETY"])
+def test_incomplete_or_blocked_function_calls_never_search(sdk, monkeypatch, finish):
+    lookups = []
+    def handle(body):
+        return gemini_tool_response(finish) if len(requests) == 1 else response(valid_envelope_json())
+    client, requests = search_client(sdk, handle, monkeypatch, lookups.append)
+    if finish == "SAFETY":
+        with pytest.raises(ProviderRefusalError):
+            client.send_message("합성 입력")
+    else:
+        assert client.send_message("합성 입력")[0]
+    assert not lookups
+    assert all("tools" not in body for body in requests[1:])
+
+
+@pytest.mark.parametrize("unsupported", [
+    "Function calling and response_mime_type application/json cannot be used together.",
+    "Function calling is not supported for this model.", None,
+])
+def test_explicit_combination_rejection_keeps_schema_and_caches_the_decision_path(sdk, monkeypatch, unsupported):
+    def handle(body):
+        if "tools" in body:
+            return httpx.Response(400, json={"error": {"code": 400, "message": unsupported}})
+        if body["generationConfig"].get("temperature") == 0:
+            return response('{"should_search":false,"query":"","reason":"synthetic"}', (2, 1))
+        return response(valid_envelope_json(), (3, 2))
+
+    client, requests = search_client(sdk, handle, monkeypatch)
+    if unsupported is None:
+        client.model_name = "gemini-2.5-flash"
+    for _ in range(2):
+        assert client.send_message("가상 대화")[0]
+        assert client.get_last_token_usage() == {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8}
+    assert ["tools" in body for body in requests] == ([True] if unsupported else []) + [False] * 4
+    for body in requests[-4::2]:
+        assert body["generationConfig"]["temperature"] == 0
+        assert "합성 역할 지침" not in str(body["systemInstruction"])
+    for body in requests[-3::2]:
+        assert body["generationConfig"]["responseMimeType"] == "application/json"
+    assert len(client.chat.get_history()) == 4
 
 
 def test_screen_question_only_sends_jpeg_once_and_preserves_user_turn(sdk, monkeypatch, tmp_path):
@@ -236,15 +414,18 @@ def test_observation_is_stateless_while_user_request_runs(sdk):
     assert len(requests) == 2
 
 
-def test_manual_image_exposes_http_reason_without_reflected_image_or_credentials(sdk, tmp_path):
+@pytest.mark.parametrize("after_search", [False, True])
+def test_manual_image_exposes_http_reason_without_reflected_image_or_credentials(sdk, monkeypatch, tmp_path, after_search):
     fragments = []
     def reject(body):
-        data = body["contents"][-1]["parts"][0]["inlineData"]["data"]
+        if after_search and "tools" in body:
+            return gemini_tool_response()
+        data = next(p["inlineData"]["data"] for h in body["contents"] for p in h["parts"] if "inlineData" in p)
         fragments.append(data[12:36])
         message = f"합성 격자 크기를 확인하세요. {fragments[-1]} Bearer sample:user-secret"
         return httpx.Response(422, json={"error": {"code": 422, "message": message}})
 
-    client, calls = sdk(reject)
+    client, calls = search_client(sdk, reject, monkeypatch) if after_search else sdk(reject)
     image = {"dataUrl": "data:image/jpeg;base64," + base64.b64encode(jpeg()).decode()}
     configure_debug_logging({"debug_mode": True}, root=tmp_path)
     try:
@@ -254,6 +435,6 @@ def test_manual_image_exposes_http_reason_without_reflected_image_or_credentials
         configure_debug_logging({"debug_mode": False}, root=tmp_path)
     public = error.value.public_message()
     logged = next(tmp_path.rglob("*.jsonl")).read_text("utf-8")
-    assert len(calls) == 1 and public.startswith("image_request_error:HTTP 422")
+    assert len(calls) == 1 + after_search and public.startswith("image_request_error:HTTP 422")
     assert all("합성 격자 크기" in text and fragments[0] not in text and "user-secret" not in text
                for text in (public, logged))

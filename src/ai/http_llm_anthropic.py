@@ -272,6 +272,7 @@ class AnthropicClient(_ScreenClientMixin):
         *,
         request_kind: LLMRequestKind,
         include_sub_prompt: bool = True,
+        search_decision_usage=None,
     ) -> str:
         context = self._build_request_context(
             message,
@@ -279,16 +280,19 @@ class AnthropicClient(_ScreenClientMixin):
             request_kind=request_kind,
             include_sub_prompt=include_sub_prompt,
             include_history=False,
+            web_search_decision=search_decision_usage is not None,
         )
         payload = {
             "model": self.model_name,
-            "max_tokens": max(1, self.generation_params["max_tokens"] or DEFAULT_GENERATION_PARAMS["max_tokens"]),
+            "max_tokens": max(1, context.generation_params["max_tokens"] or DEFAULT_GENERATION_PARAMS["max_tokens"]),
             "system": context.system_prompt,
             "messages": [{"role": "user", "content": [{"type": "text", "text": str(context.user_content)}]}],
         }
+        if search_decision_usage is not None:
+            payload["temperature"] = 0
         response = _post_with_safe_errors(self.provider_name, self.endpoint, requests.post, headers=self._headers(), json=payload, timeout=60)
         _raise_for_status_with_detail(response, self.provider_name)
-        data = response.json()
+        data = self._one_shot_response_data(response, search_decision_usage)
         text_parts = [p.get("text", "") for p in data.get("content", []) if p.get("type") == "text"]
         return "\n".join(text_parts).strip()
 
@@ -307,7 +311,7 @@ class AnthropicClient(_ScreenClientMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -321,6 +325,7 @@ class AnthropicClient(_ScreenClientMixin):
         return self.send_message(
             enhanced,
             history_user_content=message,
+            **({"_web_search": turn} if turn else {}),
             **({"request_device": request_device} if request_device is not None else {}),
             mood_event_context=mood_event_context,
         )
@@ -341,7 +346,7 @@ class AnthropicClient(_ScreenClientMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -383,6 +388,7 @@ class AnthropicClient(_ScreenClientMixin):
             user_content=blocks,
             history_user_content=history_blocks,
             provider_format=self.wire_format,
+            web_search=turn,
             mood_event_context=mood_event_context,
         )
 
@@ -393,8 +399,10 @@ class AnthropicClient(_ScreenClientMixin):
         *,
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
+        _web_search=None,
     ) -> LLM_RESPONSE_TUPLE:
-        request_message = append_input_device_context(message, request_device, self._prompt_language())
+        request_message, _web_search = self._direct_search(message, history_user_content, _web_search)
+        request_message = append_input_device_context(request_message, request_device, self._prompt_language())
         return self._execute_final_response(
             lambda descriptor: self._request_anthropic(
                 descriptor.context.user_content,
@@ -405,6 +413,7 @@ class AnthropicClient(_ScreenClientMixin):
                 history_user_content if history_user_content is not None else message
             ),
             provider_format=self.wire_format,
+            web_search=_web_search,
             mood_event_context=mood_event_context,
         )
 

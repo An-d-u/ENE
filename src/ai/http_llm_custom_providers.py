@@ -171,6 +171,7 @@ class GoogleCloudClient(_ScreenClientMixin):
         *,
         request_kind: LLMRequestKind,
         include_sub_prompt: bool = True,
+        search_decision_usage=None,
     ) -> str:
         context = self._build_request_context(
             message,
@@ -178,12 +179,13 @@ class GoogleCloudClient(_ScreenClientMixin):
             request_kind=request_kind,
             include_sub_prompt=include_sub_prompt,
             include_history=False,
+            web_search_decision=search_decision_usage is not None,
         )
         payload = {
             "contents": [{"role": "user", "parts": [{"text": str(context.user_content)}]}],
             "generation_config": {
-                "temperature": self.generation_params["temperature"],
-                "topP": self.generation_params["top_p"],
+                "temperature": context.generation_params["temperature"],
+                "topP": context.generation_params["top_p"],
             },
             "systemInstruction": {
                 "parts": [{
@@ -191,11 +193,11 @@ class GoogleCloudClient(_ScreenClientMixin):
                 }]
             },
         }
-        if self.generation_params["max_tokens"] > 0:
-            payload["generation_config"]["maxOutputTokens"] = self.generation_params["max_tokens"]
+        if context.generation_params["max_tokens"] > 0:
+            payload["generation_config"]["maxOutputTokens"] = context.generation_params["max_tokens"]
         response = _post_with_safe_errors(self.provider_name, self._endpoint(), requests.post, debug_model=self.model_name, headers=self._headers(), json=payload, timeout=60)
         _raise_for_status_with_detail(response, self.provider_name)
-        data = response.json()
+        data = self._one_shot_response_data(response, search_decision_usage)
         candidates = data.get("candidates", []) or []
         for cand in candidates:
             content = cand.get("content", {}) or {}
@@ -336,7 +338,7 @@ class GoogleCloudClient(_ScreenClientMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -350,6 +352,7 @@ class GoogleCloudClient(_ScreenClientMixin):
         return self.send_message(
             enhanced,
             history_user_content=message,
+            **({"_web_search": turn} if turn else {}),
             **({"request_device": request_device} if request_device is not None else {}),
             mood_event_context=mood_event_context,
         )
@@ -370,7 +373,7 @@ class GoogleCloudClient(_ScreenClientMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -392,6 +395,7 @@ class GoogleCloudClient(_ScreenClientMixin):
             user_content=enhanced,
             history_user_content=history_parts,
             provider_format=self.wire_format,
+            web_search=turn,
             attachments_metadata=self._image_context_metadata(images_data),
             mood_event_context=mood_event_context,
         )
@@ -403,8 +407,10 @@ class GoogleCloudClient(_ScreenClientMixin):
         *,
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
+        _web_search=None,
     ) -> LLM_RESPONSE_TUPLE:
-        request_message = append_input_device_context(message, request_device, self._prompt_language())
+        request_message, _web_search = self._direct_search(message, history_user_content, _web_search)
+        request_message = append_input_device_context(request_message, request_device, self._prompt_language())
         return self._execute_final_response(
             lambda descriptor: self._request_google(
                 descriptor.context.user_content,
@@ -415,6 +421,7 @@ class GoogleCloudClient(_ScreenClientMixin):
                 history_user_content if history_user_content is not None else message
             ),
             provider_format=self.wire_format,
+            web_search=_web_search,
             mood_event_context=mood_event_context,
         )
 
@@ -531,6 +538,7 @@ class CohereClient(_CommonMixin):
         *,
         request_kind: LLMRequestKind,
         include_sub_prompt: bool = True,
+        search_decision_usage=None,
     ) -> str:
         context = self._build_request_context(
             message,
@@ -538,20 +546,21 @@ class CohereClient(_CommonMixin):
             request_kind=request_kind,
             include_sub_prompt=include_sub_prompt,
             include_history=False,
+            web_search_decision=search_decision_usage is not None,
         )
         payload = {
             "model": self.model_name,
             "message": context.user_content,
             "chat_history": [],
             "preamble": context.system_prompt,
-            "temperature": self.generation_params["temperature"],
-            "p": self.generation_params["top_p"],
+            "temperature": context.generation_params["temperature"],
+            "p": context.generation_params["top_p"],
         }
-        if self.generation_params["max_tokens"] > 0:
-            payload["max_tokens"] = self.generation_params["max_tokens"]
+        if context.generation_params["max_tokens"] > 0:
+            payload["max_tokens"] = context.generation_params["max_tokens"]
         response = _post_with_safe_errors(self.provider_name, self.endpoint, requests.post, headers=self._headers(), json=payload, timeout=60)
         _raise_for_status_with_detail(response, self.provider_name)
-        data = response.json()
+        data = self._one_shot_response_data(response, search_decision_usage)
         text = data.get("text")
         if isinstance(text, str):
             return text.strip()
@@ -648,7 +657,7 @@ class CohereClient(_CommonMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -662,6 +671,7 @@ class CohereClient(_CommonMixin):
         return self.send_message(
             enhanced,
             history_user_content=message,
+            **({"_web_search": turn} if turn else {}),
             **({"request_device": request_device} if request_device is not None else {}),
             mood_event_context=mood_event_context,
         )
@@ -682,7 +692,7 @@ class CohereClient(_CommonMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -696,6 +706,7 @@ class CohereClient(_CommonMixin):
         return self.send_message(
             enhanced,
             history_user_content=message,
+            **({"_web_search": turn} if turn else {}),
             **({"request_device": request_device} if request_device is not None else {}),
             mood_event_context=mood_event_context,
         )
@@ -707,8 +718,10 @@ class CohereClient(_CommonMixin):
         *,
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
+        _web_search=None,
     ) -> LLM_RESPONSE_TUPLE:
-        request_message = append_input_device_context(message, request_device, self._prompt_language())
+        request_message, _web_search = self._direct_search(message, history_user_content, _web_search)
+        request_message = append_input_device_context(request_message, request_device, self._prompt_language())
         return self._execute_final_response(
             lambda descriptor: self._request_cohere(
                 descriptor.context.user_content,
@@ -719,6 +732,7 @@ class CohereClient(_CommonMixin):
                 history_user_content if history_user_content is not None else message
             ),
             provider_format=self.wire_format,
+            web_search=_web_search,
             mood_event_context=mood_event_context,
         )
 
