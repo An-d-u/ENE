@@ -1,65 +1,25 @@
 from __future__ import annotations
 
-from datetime import datetime
 import json
 from types import SimpleNamespace
-from zoneinfo import ZoneInfo
+from unittest.mock import Mock
 
 import pytest
 
 from src.ai.life_record_manager import LifeRecordManager
 from src.ai.life_record_types import parse_and_validate_life_record_output
-from src.ai.response_protocol import OneShotTokenUsage, ResponseStatus
+from src.ai.life_record_prompt import LifeMoodSnapshot
+from src.ai.response_protocol import ResponseDeliveryMetadata
 from src.core.bridge_mixins.life_records import (
     LifeRecordBridgeMixin,
     PreparedChatRequest,
 )
 from src.core.bridge import WebBridge
 from src.core.bridge_state import LifeRecordBridgeState
-from src.core.bridge_workers import LifeRecordWorkerResult
 from src.core.life_session_tracker import InactiveStartCandidate
 from src.core.local_time import resolve_local_time_context
 
-
-SEOUL = ZoneInfo("Asia/Seoul")
-START = datetime(2099, 8, 6, 23, 0, tzinfo=SEOUL)
-END = datetime(2099, 8, 7, 10, 0, tzinfo=SEOUL)
-
-
-class _Signal:
-    def __init__(self, events=None, name=""):
-        self._callbacks = []
-        self.events = events
-        self.name = name
-
-    def connect(self, callback):
-        self._callbacks.append(callback)
-
-    def emit(self, *args):
-        if self.events is not None:
-            self.events.append((self.name, *args))
-        for callback in tuple(self._callbacks):
-            callback(*args)
-
-
-class _Worker:
-    instances = []
-
-    def __init__(self, llm_client, request):
-        self.llm_client = llm_client
-        self.request = request
-        self.result_ready = _Signal()
-        self.error_occurred = _Signal()
-        self.finished = _Signal()
-        self.started = False
-        self.interrupted = False
-        type(self).instances.append(self)
-
-    def start(self):
-        self.started = True
-
-    def requestInterruption(self):
-        self.interrupted = True
+from tests.life_record_runtime_fixtures import END, START, LifeWorker, Signal, valid_output, worker_result
 
 
 class _Profile:
@@ -89,10 +49,10 @@ class _Bridge(LifeRecordBridgeMixin):
             "assistant_display_name": "루미",
             "user_address_name": "여행자",
         }
-        self.life_record_notice = _Signal(events, "notice")
-        self.life_record_items_updated = _Signal(events, "items")
-        self.request_pending_stage_changed = _Signal(events, "stage")
-        self.request_pending_changed = _Signal(events, "pending")
+        self.life_record_notice = Signal(events, "notice")
+        self.life_record_items_updated = Signal(events, "items")
+        self.request_pending_stage_changed = Signal(events, "stage")
+        self.request_pending_changed = Signal(events, "pending")
         self.commits = []
         self.events = events
 
@@ -126,8 +86,6 @@ class _DeferredBridge(_Bridge):
 
 
 def _prepared(message="합성 복귀 인사"):
-    from src.ai.life_record_prompt import LifeMoodSnapshot
-
     return PreparedChatRequest(
         received_at=END,
         language="ko",
@@ -138,78 +96,13 @@ def _prepared(message="합성 복귀 인사"):
 
 
 def _output():
-    raw = json.dumps(
-        {
-            "entries": [
-                {
-                    "started_at": START.isoformat(),
-                    "ended_at": END.isoformat(),
-                    "place": "광장",
-                    "activity": "밤에는 쉬고 아침에는 산책했다.",
-                }
-            ],
-            "ending_state": {"place": "광장", "summary": "산책을 마쳤다."},
-        },
-        ensure_ascii=False,
-    )
     return parse_and_validate_life_record_output(
-        raw,
-        inactive_started_at=START,
-        returned_at=END,
-        timezone_name="Asia/Seoul",
+        valid_output(), inactive_started_at=START, returned_at=END, timezone_name="Asia/Seoul",
     )
 
 
-def _begin(bridge):
-    request = _prepared()
-    operation_id = bridge.life_record_state.try_begin_operation(
-        "auto_generating", pending_request=request
-    )
-    bridge.life_record_state.pending_world_markdown = "# 합성 마을\n- 광장\n- 도서관"
-    return operation_id
-
-
-def test_authoritative_reload_retains_the_injected_time_context(tmp_path):
-    context = resolve_local_time_context("Asia/Seoul").context
-    manager = LifeRecordManager(
-        tmp_path / "life_records.json",
-        time_context=context,
-    )
-    bridge = _Bridge(manager, [])
-    bridge.life_record_state.time_context = context
-
-    authoritative = bridge._reload_authoritative_life_record_manager()
-
-    assert authoritative.time_context is context
-
-
-def test_auto_start_uses_exact_snapshots_and_never_includes_pending_message(
-    monkeypatch, tmp_path
-):
-    events = []
-    bridge = _Bridge(LifeRecordManager(tmp_path / "life_records.json"), events)
-    operation_id = _begin(bridge)
-    _Worker.instances.clear()
-    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", _Worker)
-
-    bridge._start_auto_life_record_generation(operation_id)
-
-    worker = _Worker.instances[-1]
-    assert worker.started is True
-    assert bridge.life_record_state.worker is worker
-    assert worker.request.inactive_started_at == START
-    assert worker.request.returned_at == END
-    assert worker.request.timezone == "Asia/Seoul"
-    assert "합성 복귀 인사" not in worker.request.prompt
-    assert "합성 마을" in worker.request.prompt
-    assert "아침 산책을 한다." in worker.request.prompt
-    assert "루미" in worker.request.prompt
-    assert "여행자" in worker.request.prompt
-
-
-def test_success_saves_before_update_then_resumes_once_and_accumulates_usage(
-    monkeypatch, tmp_path
-):
+@pytest.fixture
+def start_flow(tmp_path, monkeypatch):
     events = []
 
     class OrderedManager(LifeRecordManager):
@@ -217,174 +110,134 @@ def test_success_saves_before_update_then_resumes_once_and_accumulates_usage(
             events.append(("save", record.id))
             return super().add(record)
 
-    manager = OrderedManager(tmp_path / "life_records.json")
-    bridge = _Bridge(manager, events)
-    operation_id = _begin(bridge)
-    _Worker.instances.clear()
-    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", _Worker)
-    bridge._start_auto_life_record_generation(operation_id)
-    worker = _Worker.instances[-1]
-    result = LifeRecordWorkerResult(
-        operation_id=operation_id,
-        output=_output(),
-        status=ResponseStatus.COMPLETE,
-        token_usage=OneShotTokenUsage(8, 5, 13),
-        attempt_count=2,
-    )
+    def begin(*, deferred=False, observe_save=False, stage_pending=False, view_zone="Asia/Seoul"):
+        manager_type = OrderedManager if observe_save else LifeRecordManager
+        bridge_type = _DeferredBridge if deferred else _Bridge
+        bridge = bridge_type(manager_type(tmp_path / "life_records.json"), events)
+        state = bridge.life_record_state
+        state.view_timezone = view_zone
+        operation_id = state.try_begin_operation("auto_generating", pending_request=_prepared())
+        state.pending_world_markdown = "# 합성 마을\n- 광장\n- 도서관"
+        if stage_pending:
+            bridge._emit_life_record_stage("life_record")
+            bridge._emit_life_record_pending(True)
+        bridge._start_auto_life_record_generation(operation_id)
+        worker, = LifeWorker.instances
+        assert worker.started is True
+        assert state.worker is worker
+        return bridge, worker, operation_id
+
+    LifeWorker.instances.clear()
+    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", LifeWorker)
+    yield begin
+    LifeWorker.instances.clear()
+
+
+def test_authoritative_reload_retains_the_injected_time_context(tmp_path):
+    context = resolve_local_time_context("Asia/Seoul").context
+    manager = LifeRecordManager(tmp_path / "life_records.json", time_context=context)
+    bridge = _Bridge(manager, [])
+    bridge.life_record_state.time_context = context
+
+    assert bridge._reload_authoritative_life_record_manager().time_context is context
+
+
+def test_auto_start_uses_exact_snapshots_and_never_includes_pending_message(start_flow):
+    _bridge, worker, _operation_id = start_flow()
+    request = worker.request
+
+    assert request.inactive_started_at == START
+    assert request.returned_at == END
+    assert request.timezone == "Asia/Seoul"
+    assert _prepared().message not in request.prompt
+    for expected in ("합성 마을", "아침 산책을 한다.", "루미", "여행자"):
+        assert expected in request.prompt
+
+
+def _saved_update(bridge):
+    payload, = [json.loads(event[1]) for event in bridge.events if event[0] == "items"]
+    return payload
+
+
+def test_success_saves_before_update_then_resumes_once_and_accumulates_usage(start_flow):
+    bridge, worker, operation_id = start_flow(observe_save=True)
+    result = worker_result(operation_id, _output(), usage=(8, 5, 13), attempt_count=2)
 
     worker.result_ready.emit(operation_id, result)
     assert bridge.commits == []
     assert bridge.life_record_state.worker is worker
     worker.finished.emit()
 
-    names = [event[0] for event in events]
-    assert (
-        names.index("save")
-        < names.index("items")
-        < names.index("stage")
-        < names.index("commit")
-    )
-    payload = json.loads(next(event[1] for event in events if event[0] == "items"))
-    assert payload["record"]["id"] == manager.latest().id
-    assert payload["latest_id"] == manager.latest().id
+    names = [event[0] for event in bridge.events]
+    assert names.index("save") < names.index("items") < names.index("stage") < names.index("commit")
+    payload = _saved_update(bridge)
+    latest = bridge.life_record_manager.latest()
+    assert payload["record"]["id"] == payload["latest_id"] == latest.id
     assert payload["affected_dates"] == ["2099-08-06", "2099-08-07"]
     assert bridge.life_record_state.prior_token_usage == {
-        "input_tokens": 8,
-        "output_tokens": 5,
-        "total_tokens": 13,
+        "input_tokens": 8, "output_tokens": 5, "total_tokens": 13,
     }
     assert bridge.commits == [_prepared()]
     assert bridge.life_record_state.phase == "normal_reply"
 
     worker.finished.emit()
     worker.result_ready.emit(operation_id, result)
-    assert len(bridge.commits) == 1
-    assert [event[0] for event in events].count("save") == 1
+    assert bridge.commits == [_prepared()]
+    assert [event[0] for event in bridge.events].count("save") == 1
 
 
 @pytest.mark.parametrize("terminal_kind", ["result", "error"])
-def test_finished_first_defers_until_queued_terminal_signal(
-    monkeypatch, tmp_path, terminal_kind
-):
-    events = []
-    manager = LifeRecordManager(tmp_path / "life_records.json")
-    bridge = _DeferredBridge(manager, events)
-    operation_id = _begin(bridge)
-    _Worker.instances.clear()
-    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", _Worker)
-    bridge._start_auto_life_record_generation(operation_id)
-    worker = _Worker.instances[-1]
-    result = LifeRecordWorkerResult(
-        operation_id=operation_id,
-        output=_output() if terminal_kind == "result" else None,
-        status=ResponseStatus.COMPLETE if terminal_kind == "result" else None,
-        token_usage=OneShotTokenUsage(2, 3, 5),
-        attempt_count=1,
-        error_code=None if terminal_kind == "result" else "generation_failed",
-    )
+def test_finished_first_defers_until_queued_terminal_signal(start_flow, terminal_kind):
+    bridge, worker, operation_id = start_flow(deferred=True)
+    success = terminal_kind == "result"
 
     worker.finished.emit()
-
     assert bridge.life_record_state.worker is worker
     assert bridge.commits == []
     assert len(bridge.deferred_finalizers) == 1
 
-    signal = worker.result_ready if terminal_kind == "result" else worker.error_occurred
-    signal.emit(operation_id, result)
+    if success:
+        worker.result_ready.emit(operation_id, worker_result(operation_id, _output(), usage=(2, 3, 5)))
+    else:
+        result = worker_result(operation_id, status=None, error_code="generation_failed", usage=(2, 3, 5))
+        worker.error_occurred.emit(operation_id, result)
     bridge.flush_life_finalizers()
 
     assert bridge.life_record_state.worker is None
     assert bridge.commits == [_prepared()]
-    if terminal_kind == "result":
-        assert manager.latest() is not None
-        assert not any(event[:2] == ("notice", "generation_failed") for event in events)
-    else:
-        assert manager.latest() is None
-        assert ("notice", "generation_failed") in events
+    assert (bridge.life_record_manager.latest() is not None) is success
+    assert (("notice", "generation_failed") in bridge.events) is (not success)
 
 
-def test_first_valid_result_cannot_be_overwritten_by_later_malformed_or_error_signal(
-    monkeypatch, tmp_path
-):
-    events = []
-    manager = LifeRecordManager(tmp_path / "life_records.json")
-    bridge = _DeferredBridge(manager, events)
-    operation_id = _begin(bridge)
-    _Worker.instances.clear()
-    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", _Worker)
-    bridge._start_auto_life_record_generation(operation_id)
-    worker = _Worker.instances[-1]
-    valid = LifeRecordWorkerResult(
-        operation_id=operation_id,
-        output=_output(),
-        status=ResponseStatus.COMPLETE,
-        token_usage=OneShotTokenUsage(2, 3, 5),
-        attempt_count=1,
-    )
-
+def test_first_valid_result_cannot_be_overwritten_by_later_malformed_or_error_signal(start_flow):
+    bridge, worker, operation_id = start_flow(deferred=True)
     worker.finished.emit()
-    worker.result_ready.emit(operation_id, valid)
+    worker.result_ready.emit(operation_id, worker_result(operation_id, _output(), usage=(2, 3, 5)))
     worker.result_ready.emit(operation_id, object())
     worker.error_occurred.emit(operation_id, "generation_failed")
     bridge.flush_life_finalizers()
 
-    assert manager.latest() is not None
-    assert not any(event[:2] == ("notice", "generation_failed") for event in events)
+    assert bridge.life_record_manager.latest() is not None
+    assert ("notice", "generation_failed") not in bridge.events
     assert bridge.commits == [_prepared()]
 
 
-def test_life_record_resume_emits_exact_stage_and_pending_sequence(
-    monkeypatch, tmp_path
-):
-    events = []
-    bridge = _Bridge(LifeRecordManager(tmp_path / "life_records.json"), events)
-    operation_id = _begin(bridge)
-    _Worker.instances.clear()
-    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", _Worker)
-    bridge._emit_life_record_stage("life_record")
-    bridge._emit_life_record_pending(True)
-    bridge._start_auto_life_record_generation(operation_id)
-    worker = _Worker.instances[-1]
-    result = LifeRecordWorkerResult(
-        operation_id=operation_id,
-        output=_output(),
-        status=ResponseStatus.COMPLETE,
-        token_usage=OneShotTokenUsage(2, 3, 5),
-        attempt_count=1,
-    )
-
-    worker.result_ready.emit(operation_id, result)
+def test_life_record_resume_emits_exact_stage_and_pending_sequence(start_flow):
+    bridge, worker, operation_id = start_flow(stage_pending=True)
+    worker.result_ready.emit(operation_id, worker_result(operation_id, _output(), usage=(2, 3, 5)))
     worker.finished.emit()
 
-    assert [event for event in events if event[0] in {"stage", "pending"}] == [
-        ("stage", "life_record"),
-        ("pending", True),
-        ("stage", "thinking"),
+    assert [event for event in bridge.events if event[0] in {"stage", "pending"}] == [
+        ("stage", "life_record"), ("pending", True), ("stage", "thinking"),
     ]
 
 
-def test_saved_update_uses_current_view_timezone_dates(monkeypatch, tmp_path):
-    events = []
-    manager = LifeRecordManager(tmp_path / "life_records.json")
-    bridge = _Bridge(manager, events)
-    bridge.life_record_state.view_timezone = "America/Los_Angeles"
-    operation_id = _begin(bridge)
-    _Worker.instances.clear()
-    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", _Worker)
-    bridge._start_auto_life_record_generation(operation_id)
-    worker = _Worker.instances[-1]
-    result = LifeRecordWorkerResult(
-        operation_id=operation_id,
-        output=_output(),
-        status=ResponseStatus.COMPLETE,
-        token_usage=OneShotTokenUsage(1, 1, 2),
-        attempt_count=1,
-    )
-    worker.result_ready.emit(operation_id, result)
+def test_saved_update_uses_current_view_timezone_dates(start_flow):
+    bridge, worker, operation_id = start_flow(view_zone="America/Los_Angeles")
+    worker.result_ready.emit(operation_id, worker_result(operation_id, _output()))
     worker.finished.emit()
 
-    payload = json.loads(next(event[1] for event in events if event[0] == "items"))
-    assert payload["affected_dates"] == ["2099-08-06"]
+    assert _saved_update(bridge)["affected_dates"] == ["2099-08-06"]
 
 
 def test_public_bridge_declares_life_record_update_signal():
@@ -392,175 +245,89 @@ def test_public_bridge_declares_life_record_update_signal():
 
 
 @pytest.mark.parametrize("failure_kind", ["generation", "save"])
-def test_failure_emits_safe_notice_and_resumes_without_replacing_latest(
-    monkeypatch, tmp_path, failure_kind
-):
-    events = []
-    manager = LifeRecordManager(tmp_path / "life_records.json")
-    bridge = _Bridge(manager, events)
-    operation_id = _begin(bridge)
-    _Worker.instances.clear()
-    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", _Worker)
-    bridge._start_auto_life_record_generation(operation_id)
-    worker = _Worker.instances[-1]
-    result = LifeRecordWorkerResult(
-        operation_id=operation_id,
-        output=_output() if failure_kind == "save" else None,
-        status=ResponseStatus.COMPLETE if failure_kind == "save" else None,
-        token_usage=OneShotTokenUsage(None, None, None),
-        attempt_count=1,
-        error_code=None if failure_kind == "save" else "private-provider-detail",
-    )
+def test_failure_emits_safe_notice_and_resumes_without_replacing_latest(start_flow, monkeypatch, failure_kind):
+    bridge, worker, operation_id = start_flow()
+    manager = bridge.life_record_manager
+    usage = (None, None, None)
     if failure_kind == "save":
-        monkeypatch.setattr(
-            manager,
-            "add",
-            lambda _record: (_ for _ in ()).throw(RuntimeError("비밀 원문")),
-        )
-        worker.result_ready.emit(operation_id, result)
+        monkeypatch.setattr(manager, "add", Mock(side_effect=RuntimeError("합성 저장 오류 원문")))
+        worker.result_ready.emit(operation_id, worker_result(operation_id, _output(), usage=usage))
     else:
+        result = worker_result(operation_id, status=None, error_code="private-provider-detail", usage=usage)
         worker.error_occurred.emit(operation_id, result)
     worker.finished.emit()
 
     assert manager.latest() is None
-    assert (
-        "notice",
-        "save_failed" if failure_kind == "save" else "generation_failed",
-    ) in events
+    assert ("notice", "save_failed" if failure_kind == "save" else "generation_failed") in bridge.events
     assert bridge.commits == [_prepared()]
-    assert "비밀 원문" not in repr(events)
+    for private in ("합성 저장 오류 원문", "private-provider-detail"):
+        assert private not in repr(bridge.events)
 
 
-def test_stale_callback_never_saves_emits_or_resumes(monkeypatch, tmp_path):
-    events = []
-    manager = LifeRecordManager(tmp_path / "life_records.json")
-    bridge = _Bridge(manager, events)
-    operation_id = _begin(bridge)
-    _Worker.instances.clear()
-    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", _Worker)
-    bridge._start_auto_life_record_generation(operation_id)
-    worker = _Worker.instances[-1]
-    bridge.life_record_state.begin_shutdown()
-    result = LifeRecordWorkerResult(
-        operation_id=operation_id,
-        output=_output(),
-        status=ResponseStatus.COMPLETE,
-        token_usage=OneShotTokenUsage(1, 1, 2),
-        attempt_count=1,
-    )
-
-    worker.result_ready.emit(operation_id, result)
+@pytest.mark.parametrize("stale", ["after-shutdown", "mismatched-payload"])
+def test_stale_or_mismatched_result_cannot_save(start_flow, stale):
+    bridge, worker, operation_id = start_flow()
+    payload_id = operation_id
+    if stale == "after-shutdown":
+        bridge.life_record_state.begin_shutdown()
+    else:
+        payload_id += 1
+    worker.result_ready.emit(operation_id, worker_result(payload_id, _output()))
     worker.finished.emit()
 
-    assert manager.latest() is None
-    assert bridge.commits == []
-    assert events == []
+    assert bridge.life_record_manager.latest() is None
+    if stale == "after-shutdown":
+        assert bridge.commits == []
+        assert bridge.events == []
+    else:
+        assert ("notice", "generation_failed") in bridge.events
 
 
-def test_result_payload_operation_id_must_match_signal_operation(monkeypatch, tmp_path):
-    events = []
-    manager = LifeRecordManager(tmp_path / "life_records.json")
-    bridge = _Bridge(manager, events)
-    operation_id = _begin(bridge)
-    _Worker.instances.clear()
-    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", _Worker)
-    bridge._start_auto_life_record_generation(operation_id)
-    worker = _Worker.instances[-1]
-    mismatched = LifeRecordWorkerResult(
-        operation_id=operation_id + 1,
-        output=_output(),
-        status=ResponseStatus.COMPLETE,
-        token_usage=OneShotTokenUsage(1, 1, 2),
-        attempt_count=1,
-    )
-
-    worker.result_ready.emit(operation_id, mismatched)
-    worker.finished.emit()
-
-    assert manager.latest() is None
-    assert ("notice", "generation_failed") in events
-
-
-def _normal_reply_bridge():
-    from PyQt6.QtCore import QCoreApplication
-    from src.ai.response_protocol import ResponseDeliveryMetadata
-
-    if QCoreApplication.instance() is None:
-        QCoreApplication([])
-    bridge = WebBridge()
-    worker = SimpleNamespace(
-        response_metadata=ResponseDeliveryMetadata.empty(),
-        isRunning=lambda: False,
-    )
+@pytest.fixture
+def normal_reply(offline_chat_bridge):
+    bridge = offline_chat_bridge
+    bridge.settings = None
+    worker = SimpleNamespace(response_metadata=ResponseDeliveryMetadata.empty(), isRunning=lambda: False)
     bridge.worker = worker
     operation_id = bridge.life_record_state.try_begin_operation("normal_reply")
     return bridge, worker, operation_id
 
 
-def test_non_tts_finalizer_releases_pending_and_drains_once_after_message(monkeypatch):
-    bridge, worker, operation_id = _normal_reply_bridge()
+def _enable_tts(bridge):
+    bridge.enable_tts = True
+    bridge.tts_client = object()
+    bridge.audio_player = object()
+    bridge._play_tts = Mock()
+
+
+@pytest.mark.parametrize("tts", [False, True], ids=["text", "tts-recovered"])
+def test_finalizer_releases_pending_and_drains_once_after_message(normal_reply, tts):
+    bridge, worker, operation_id = normal_reply
     events = []
     bridge.message_received.connect(lambda *_args: events.append("message"))
-    bridge.request_pending_changed.connect(
-        lambda active: events.append(f"pending:{active}")
-    )
-    monkeypatch.setattr(
-        bridge, "_drain_queues_after_worker_finished", lambda: events.append("drain")
-    )
+    bridge.request_pending_changed.connect(lambda active: events.append(f"pending:{active}"))
+    bridge._drain_queues_after_worker_finished = lambda: events.append("drain")
+    if tts:
+        _enable_tts(bridge)
 
-    bridge._on_response_ready("합성 답변", "normal", "", [], response_worker=worker)
+    bridge._on_response_ready("합성 답변", "normal", "읽을 합성 문장" if tts else "", [], response_worker=worker)
+    if tts:
+        assert bridge.life_record_state.phase == "normal_reply"
+        assert "pending:False" not in events
+        bridge._on_tts_error("private-detail")
 
     assert bridge.life_record_state.phase == "idle"
     assert bridge.life_record_state.operation_id == operation_id
     assert events.count("drain") == 1
-    assert (
-        events.index("message") < events.index("pending:False") < events.index("drain")
-    )
+    assert events.index("message") < events.index("pending:False") < events.index("drain")
 
 
-def test_tts_finalizer_keeps_lock_until_text_is_recovered(monkeypatch):
-    bridge, worker, operation_id = _normal_reply_bridge()
-    events = []
-    bridge.enable_tts = True
-    bridge.tts_client = object()
-    bridge.audio_player = object()
-    bridge.message_received.connect(lambda *_args: events.append("message"))
-    bridge.request_pending_changed.connect(
-        lambda active: events.append(f"pending:{active}")
-    )
-    monkeypatch.setattr(bridge, "_play_tts", lambda _text: events.append("tts-start"))
-    monkeypatch.setattr(
-        bridge, "_drain_queues_after_worker_finished", lambda: events.append("drain")
-    )
-
-    bridge._on_response_ready(
-        "합성 음성 답변", "normal", "읽을 합성 문장", [], response_worker=worker
-    )
-
-    assert bridge.life_record_state.phase == "normal_reply"
-    assert "pending:False" not in events
-    bridge._on_tts_error("private-detail")
-
-    assert bridge.life_record_state.phase == "idle"
-    assert bridge.life_record_state.operation_id == operation_id
-    assert events.count("drain") == 1
-    assert (
-        events.index("message") < events.index("pending:False") < events.index("drain")
-    )
-
-
-def test_stale_tts_error_cannot_finalize_newer_normal_operation(monkeypatch):
-    bridge, worker, operation_id = _normal_reply_bridge()
-    bridge.enable_tts = True
-    bridge.tts_client = object()
-    bridge.audio_player = object()
-    monkeypatch.setattr(bridge, "_play_tts", lambda _text: None)
-    bridge._on_response_ready(
-        "합성 음성 답변", "normal", "읽을 합성 문장", [], response_worker=worker
-    )
+def test_stale_tts_error_cannot_finalize_newer_normal_operation(normal_reply):
+    bridge, worker, operation_id = normal_reply
+    _enable_tts(bridge)
+    bridge._on_response_ready("합성 음성 답변", "normal", "읽을 합성 문장", [], response_worker=worker)
 
     bridge._on_tts_error("tts_error", operation_id=operation_id + 1)
-
     assert bridge.life_record_state.phase == "normal_reply"
     assert bridge.pending_response is not None
     bridge._on_tts_error("tts_error", operation_id=operation_id)

@@ -1,416 +1,211 @@
 import asyncio
 from copy import deepcopy
-import json
 import threading
 from types import MappingProxyType
 
 import pytest
-import requests
 
-from src.ai.http_llm_clients import (
-    AnthropicClient,
-    OpenAICompatibleClient,
-    OpenAIResponseAPIClient,
-)
 from src.ai import http_llm_common
 from src.ai.http_llm_common import HTTPStructuredOneShotResponse
 from src.ai.response_protocol import (
-    LIFE_RECORD_SCHEMA_ID,
+    OneShotTokenUsage,
     ResponseStatus,
     get_life_record_output_schema,
 )
-
-
-RAW_LIFE_RECORD = '{"entries":[],"ending_state":{}}'
-SYSTEM_INSTRUCTION = "SYNTHETIC-BASE-SYSTEM\n\nSYNTHETIC-LIFE-CONTRACT"
-HISTORY_SENTINEL = "SYNTHETIC-HISTORY-MUST-NOT-BE-SENT"
-
-
-class _Response:
-    def __init__(self, body):
-        self._body = body
-        self.status_code = 200
-        self.text = ""
-
-    def raise_for_status(self):
-        return None
-
-    def json(self):
-        return self._body
-
-
-def _openai_chat():
-    return OpenAICompatibleClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://api.openai.com/v1/chat/completions",
-        provider_name="openai",
-    )
-
-
-def _openai_responses():
-    return OpenAIResponseAPIClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://api.openai.com/v1/responses",
-        provider_name="openai",
-    )
-
-
-def _openai_responses_with_policy(
-    model_name,
-    *,
-    provider_name="openai",
-    endpoint="https://api.openai.com/v1/responses",
-):
-    return OpenAIResponseAPIClient(
-        api_key="synthetic-key",
-        model_name=model_name,
-        endpoint=endpoint,
-        provider_name=provider_name,
-        generation_params={
-            "temperature": 2.0,
-            "top_p": 0.4,
-            "max_tokens": 1234,
-            "reasoning_effort": " MAX ",
-        },
-    )
-
-
-def _anthropic():
-    return AnthropicClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://api.anthropic.com/v1/messages",
-    )
-
-
-def _openai_chat_with_policy(
-    *,
-    provider_name="openai",
-    endpoint="https://api.openai.com/v1/chat/completions",
-    model_name="gpt-5.6-sol",
-):
-    return OpenAICompatibleClient(
-        api_key="synthetic-key",
-        model_name=model_name,
-        endpoint=endpoint,
-        provider_name=provider_name,
-        generation_params={
-            "temperature": 2.0,
-            "top_p": 0.4,
-            "max_tokens": 1234,
-            "reasoning_effort": " XHIGH ",
-        },
-    )
-
-
-def _without_max_items(value):
-    copied = deepcopy(value)
-
-    def visit(item):
-        if isinstance(item, dict):
-            item.pop("maxItems", None)
-            for nested in item.values():
-                visit(nested)
-        elif isinstance(item, list):
-            for nested in item:
-                visit(nested)
-
-    visit(copied)
-    return copied
-
-
-def _anthropic_payload_matches(payload, schema):
-    return (
-        payload["system"] == SYSTEM_INSTRUCTION
-        and payload["messages"]
-        == [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "SYNTHETIC-LIFE-PROMPT"}
-                ],
-            }
-        ]
-        and payload["output_config"]
-        == {
-            "format": {
-                "type": "json_schema",
-                "schema": _without_max_items(schema),
-            }
-        }
-        and "tools" not in payload
-        and "tool_choice" not in payload
-    )
-
-
-def _chat_body(
-    text=RAW_LIFE_RECORD,
-    *,
-    finish_reason="stop",
-    refusal=None,
-    usage=None,
-):
-    message = {"content": text}
-    if refusal is not None:
-        message["refusal"] = refusal
-    body = {
-        "choices": [{"message": message, "finish_reason": finish_reason}],
-    }
-    if usage is not None:
-        body["usage"] = usage
-    return body
-
-
-def _responses_body(
-    text=RAW_LIFE_RECORD,
-    *,
-    status="completed",
-    part_type="output_text",
-    finish_reason="",
-    usage=None,
-):
-    part = {"type": part_type}
-    if part_type == "refusal":
-        part["refusal"] = text
-    else:
-        part["text"] = text
-    item = {
-        "type": "message",
-        "status": status,
-        "content": [part],
-    }
-    body = {"status": status, "output": [item]}
-    if finish_reason:
-        body["incomplete_details"] = {"reason": finish_reason}
-    if usage is not None:
-        body["usage"] = usage
-    return body
-
-
-def _anthropic_body(
-    text=RAW_LIFE_RECORD,
-    *,
-    stop_reason="end_turn",
-    usage=None,
-):
-    body = {
-        "content": [{"type": "text", "text": text}] if text is not None else [],
-        "stop_reason": stop_reason,
-    }
-    if usage is not None:
-        body["usage"] = usage
-    return body
+from tests.http_structured_fixtures import DummyHTTPResponse
+from tests.life_record_http_fixtures import (
+    ENDPOINTS,
+    PROMPT,
+    RAW,
+    SUCCESS_BODY,
+    anthropic_body,
+    assert_private_context,
+    assert_wire_format,
+    chat_body,
+    cohere_body,
+    expected_schema,
+    gateway,
+    generate,
+    google_body,
+    life_client,
+    messages,
+    ollama_body,
+    responses_body,
+)
+from tests.life_record_http_fixtures import record_life_http as record_life_http
 
 
 @pytest.mark.parametrize(
-    ("factory", "body", "assert_payload", "expected_usage"),
+    "wire,body,usage,expected_usage,status,reason",
     [
         (
-            _openai_chat,
-            _chat_body(
-                usage={
-                    "prompt_tokens": 11,
-                    "completion_tokens": 7,
-                    "total_tokens": 18,
-                }
-            ),
-            lambda payload, schema: (
-                payload["messages"]
-                == [
-                    {"role": "system", "content": SYSTEM_INSTRUCTION},
-                    {"role": "user", "content": "SYNTHETIC-LIFE-PROMPT"},
-                ]
-                and payload["response_format"]
-                == {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": LIFE_RECORD_SCHEMA_ID,
-                        "strict": True,
-                        "schema": schema,
-                    },
-                }
-            ),
+            "openai_chat",
+            chat_body(),
+            {"usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}},
             (11, 7, 18),
+            ResponseStatus.COMPLETE,
+            "stop",
         ),
         (
-            _openai_responses,
-            _responses_body(
-                usage={
-                    "input_tokens": 13,
-                    "output_tokens": 5,
-                    "total_tokens": 18,
-                }
-            ),
-            lambda payload, schema: (
-                payload["instructions"] == SYSTEM_INSTRUCTION
-                and payload["input"]
-                == [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": "SYNTHETIC-LIFE-PROMPT",
-                            }
-                        ],
-                    }
-                ]
-                and payload["text"]
-                == {
-                    "format": {
-                        "type": "json_schema",
-                        "name": LIFE_RECORD_SCHEMA_ID,
-                        "strict": True,
-                        "schema": schema,
-                    }
-                }
-                and payload["store"] is False
-            ),
+            "openai_responses",
+            responses_body(),
+            {"usage": {"input_tokens": 13, "output_tokens": 5, "total_tokens": 18}},
             (13, 5, 18),
+            ResponseStatus.COMPLETE,
+            "",
         ),
         (
-            _anthropic,
-            _anthropic_body(usage={"input_tokens": 17, "output_tokens": 3}),
-            _anthropic_payload_matches,
+            "anthropic",
+            anthropic_body(),
+            {"usage": {"input_tokens": 17, "output_tokens": 3}},
             (17, 3, None),
+            ResponseStatus.COMPLETE,
+            "end_turn",
+        ),
+        (
+            "mistral",
+            chat_body(finish="length"),
+            {"usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}},
+            (5, 3, 8),
+            ResponseStatus.INCOMPLETE,
+            "length",
+        ),
+        (
+            "google_cloud",
+            google_body("MAX_TOKENS"),
+            {
+                "usageMetadata": {
+                    "promptTokenCount": 7,
+                    "candidatesTokenCount": 4,
+                    "totalTokenCount": 11,
+                }
+            },
+            (7, 4, 11),
+            ResponseStatus.INCOMPLETE,
+            "max_tokens",
+        ),
+        (
+            "cohere",
+            cohere_body(),
+            {"meta": {"billed_units": {"input_tokens": 6, "output_tokens": 2}}},
+            (6, 2, None),
+            ResponseStatus.COMPLETE,
+            "complete",
+        ),
+        (
+            "ollama",
+            ollama_body(done=False, reason="length"),
+            {"prompt_eval_count": 7, "eval_count": 3, "total_tokens": 10},
+            (7, 3, 10),
+            ResponseStatus.INCOMPLETE,
+            "length",
         ),
     ],
-    ids=("openai-chat", "openai-responses", "anthropic"),
+    ids=list(ENDPOINTS),
 )
 def test_native_life_record_payload_is_historyless_strict_and_normalizes_usage(
-    monkeypatch,
-    factory,
-    body,
-    assert_payload,
-    expected_usage,
+    life_http, monkeypatch, wire, body, usage, expected_usage, status, reason
 ):
-    captured = []
-    main_thread = threading.get_ident()
-
+    client = life_client(wire)
+    history = deepcopy(client.get_conversation_history())
+    threads = []
+    calls = life_http({**body, **usage}, observe=lambda _: threads.append(threading.get_ident()))
     monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
+        client, "_parse_response", lambda *_: pytest.fail("일반 응답 파서가 호출됐습니다.")
     )
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured.append((json, threading.get_ident()))
-        return _Response(body)
+    result = generate(client)
 
-    monkeypatch.setattr(requests, "post", fake_post)
-    client = factory()
-    client._history = [
-        {"role": "user", "content": HISTORY_SENTINEL},
-        {"role": "assistant", "content": HISTORY_SENTINEL},
-    ]
-    monkeypatch.setattr(
-        client,
-        "_parse_response",
-        lambda *_args, **_kwargs: pytest.fail("일반 응답 parser를 호출하면 안 됩니다."),
-    )
-
-    result = asyncio.run(
-        client.generate_life_record_once("SYNTHETIC-LIFE-PROMPT")
-    )
-
-    assert len(captured) == 1
-    payload, request_thread = captured[0]
-    schema = get_life_record_output_schema()
-    assert assert_payload(payload, schema)
-    assert request_thread != main_thread
-    assert HISTORY_SENTINEL not in json.dumps(payload, ensure_ascii=False)
-    assert client.get_conversation_history() == [
-        {"role": "user", "content": HISTORY_SENTINEL},
-        {"role": "assistant", "content": HISTORY_SENTINEL},
-    ]
-    assert result.text == RAW_LIFE_RECORD
-    assert result.status is ResponseStatus.COMPLETE
-    assert result.finish_reason in {"", "stop", "end_turn"}
-    assert (
-        result.token_usage.input_tokens,
-        result.token_usage.output_tokens,
-        result.token_usage.total_tokens,
-    ) == expected_usage
+    (request,) = calls
+    (sent_thread,) = threads
+    assert sent_thread != threading.get_ident()
+    assert request["timeout"] == 60.0
+    assert request["url"] == ENDPOINTS[wire].replace("{model}", client.model_name)
+    if wire == "anthropic":
+        headers = {
+            "x-api-key": "synthetic-key",
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+    elif wire == "google_cloud":
+        headers = {"x-goog-api-key": "synthetic-key", "Content-Type": "application/json"}
+    else:
+        headers = {"Authorization": "Bearer synthetic-key", "Content-Type": "application/json"}
+    assert request["headers"] == headers
+    assert_private_context(wire, request["json"])
+    assert_wire_format(wire, request["json"], native=True)
+    if wire == "ollama":
+        assert request["json"] == {
+            "model": "synthetic-model",
+            "messages": messages(),
+            "stream": False,
+            "options": {"temperature": 0.4, "top_p": 0.8, "num_predict": 321},
+            "format": get_life_record_output_schema(),
+        }
+    assert client.get_conversation_history() == history
+    assert result.text == RAW
+    assert result.status is status
+    assert result.finish_reason == reason
+    assert result.token_usage == OneShotTokenUsage(*expected_usage)
 
 
-@pytest.mark.parametrize(
-    ("factory", "body"),
-    [
-        (_openai_chat, _chat_body()),
-        (_openai_responses, _responses_body()),
-        (_anthropic, _anthropic_body()),
-    ],
-    ids=("openai-chat", "openai-responses", "anthropic"),
-)
-def test_native_life_record_uses_a_fresh_schema_for_every_call(
-    monkeypatch,
-    factory,
-    body,
-):
+_SCHEMA_PATHS = {
+    "openai_chat": ("response_format", "json_schema", "schema"),
+    "openai_responses": ("text", "format", "schema"),
+    "anthropic": ("output_config", "format", "schema"),
+}
+
+
+def _sent_schema(wire, payload):
+    for key in _SCHEMA_PATHS[wire]:
+        payload = payload[key]
+    return payload
+
+
+@pytest.mark.parametrize("wire", _SCHEMA_PATHS)
+def test_native_life_record_uses_a_fresh_schema_for_every_call(life_http, wire):
+    client = life_client(wire)
     schemas = []
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
+    life_http(
+        SUCCESS_BODY[wire](),
+        SUCCESS_BODY[wire](),
+        observe=lambda p: schemas.append(_sent_schema(wire, p)),
     )
+    original = get_life_record_output_schema()
+    generate(client, "SYNTHETIC-ONE")
+    (first,) = schemas
+    assert first == expected_schema(wire, original)
+    first["properties"]["entries"]["minItems"] = 9
+    generate(client, "SYNTHETIC-TWO")
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        if "response_format" in json:
-            schema = json["response_format"]["json_schema"]["schema"]
-        elif "text" in json:
-            schema = json["text"]["format"]["schema"]
-        else:
-            schema = json["output_config"]["format"]["schema"]
-        schemas.append(schema)
-        return _Response(body)
-
-    monkeypatch.setattr(requests, "post", fake_post)
-    client = factory()
-
-    asyncio.run(client.generate_life_record_once("SYNTHETIC-PROMPT-ONE"))
-    schemas[0]["properties"]["entries"]["minItems"] = 9
-    asyncio.run(client.generate_life_record_once("SYNTHETIC-PROMPT-TWO"))
-
-    assert schemas[0] is not schemas[1]
-    expected = get_life_record_output_schema()
-    if factory is _anthropic:
-        expected = _without_max_items(expected)
-    assert schemas[1] == expected
+    first, second = schemas
+    assert first is not second
+    assert second == expected_schema(wire, original)
+    assert original["properties"]["entries"]["maxItems"] == 24
+    assert get_life_record_output_schema() == original
 
 
-def test_life_record_descriptor_defensively_freezes_nested_transport_data(
-    monkeypatch,
-):
+def test_life_record_descriptor_defensively_freezes_nested_transport_data(monkeypatch):
     schema = get_life_record_output_schema()
-    usage = {
-        "input_tokens": 3,
-        "output_tokens": 2,
-        "total_tokens": 5,
-    }
-    client = _openai_chat()
+    usage = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    client = life_client("openai_chat")
     client.extra_headers["X-Synthetic-Metadata"] = {"values": ["original"]}
-    monkeypatch.setattr(
-        http_llm_common,
-        "get_life_record_output_schema",
-        lambda: schema,
-    )
+    monkeypatch.setattr(http_llm_common, "get_life_record_output_schema", lambda: schema)
 
-    descriptor = client._build_life_record_request_descriptor("SYNTHETIC-PROMPT")
-    response = HTTPStructuredOneShotResponse(
-        text=RAW_LIFE_RECORD,
-        status=ResponseStatus.COMPLETE,
-        usage=usage,
-    )
-
+    descriptor = client._build_life_record_request_descriptor(PROMPT)
+    response = HTTPStructuredOneShotResponse(text=RAW, status=ResponseStatus.COMPLETE, usage=usage)
     schema["properties"]["entries"]["minItems"] = 9
     client.generation_params["max_tokens"] = 999
     client.extra_headers["X-Synthetic-Metadata"]["values"].append("mutated")
     usage["input_tokens"] = 99
 
-    assert isinstance(descriptor.request.schema, MappingProxyType)
-    assert isinstance(descriptor.request.generation_params, MappingProxyType)
-    assert isinstance(descriptor.headers, MappingProxyType)
-    assert isinstance(response.usage, MappingProxyType)
+    for frozen in (
+        descriptor.request.schema,
+        descriptor.request.generation_params,
+        descriptor.headers,
+        response.usage,
+    ):
+        assert isinstance(frozen, MappingProxyType)
     assert descriptor.request.schema["properties"]["entries"]["minItems"] == 1
     assert descriptor.request.generation_params["max_tokens"] != 999
     assert descriptor.headers["X-Synthetic-Metadata"]["values"] == ("original",)
@@ -425,110 +220,73 @@ def test_life_record_descriptor_defensively_freezes_nested_transport_data(
 
 
 @pytest.mark.parametrize(
-    ("factory", "requester_name", "module", "body", "schema_path", "auth_header"),
+    "wire,requester,auth_header,auth",
     [
+        ("openai_chat", "_request_openai_life_record", "Authorization", "Bearer synthetic-key"),
         (
-            _openai_chat,
-            "_request_openai_life_record",
-            "src.ai.http_llm_openai",
-            _chat_body(),
-            ("response_format", "json_schema", "schema"),
-            "Authorization",
-        ),
-        (
-            _openai_responses,
+            "openai_responses",
             "_request_responses_life_record",
-            "src.ai.http_llm_openai",
-            _responses_body(),
-            ("text", "format", "schema"),
             "Authorization",
+            "Bearer synthetic-key",
         ),
-        (
-            _anthropic,
-            "_request_anthropic_life_record",
-            "src.ai.http_llm_anthropic",
-            _anthropic_body(),
-            ("output_config", "format", "schema"),
-            "x-api-key",
-        ),
+        ("anthropic", "_request_anthropic_life_record", "x-api-key", "synthetic-key"),
     ],
-    ids=("openai-chat", "openai-responses", "anthropic"),
+    ids=("openai_chat", "openai_responses", "anthropic"),
 )
 def test_native_life_record_worker_uses_authoritative_descriptor_snapshot(
-    monkeypatch,
-    factory,
-    requester_name,
-    module,
-    body,
-    schema_path,
-    auth_header,
+    monkeypatch, wire, requester, auth_header, auth
 ):
     source_schema = get_life_record_output_schema()
     original_schema = deepcopy(source_schema)
+    started, release = threading.Event(), threading.Event()
+    client = life_client(wire)
+    provider_name = client.provider_name
+    module = type(client).__module__
+    send = getattr(client, requester)
     captured = {}
-    worker_started = threading.Event()
-    worker_release = threading.Event()
-    client = factory()
-    original_endpoint = client.endpoint
-    original_model = client.model_name
-    original_provider = client.provider_name
-    original_requester = getattr(client, requester_name)
+    monkeypatch.setattr(http_llm_common, "get_life_record_output_schema", lambda: source_schema)
 
+    def delayed(descriptor):
+        captured["descriptor"] = descriptor
+        started.set()
+        assert release.wait(2)
+        return send(descriptor)
+
+    def post(provider, endpoint, _post, **kwargs):
+        captured.update(provider=provider, endpoint=endpoint, **kwargs)
+        return DummyHTTPResponse(SUCCESS_BODY[wire]())
+
+    monkeypatch.setattr(client, requester, delayed)
+    monkeypatch.setattr(f"{module}._post_with_safe_errors", post)
     monkeypatch.setattr(
-        http_llm_common,
-        "get_life_record_output_schema",
-        lambda: source_schema,
+        f"{module}._raise_for_status_with_detail", lambda _, p: captured.update(status_provider=p)
     )
 
-    def delayed_requester(descriptor):
-        captured["descriptor"] = descriptor
-        worker_started.set()
-        assert worker_release.wait(2)
-        return original_requester(descriptor)
-
-    def fake_post(provider, endpoint, _post, **kwargs):
-        captured.update(provider=provider, endpoint=endpoint, **kwargs)
-        return _Response(body)
-
-    def fake_raise_for_status(_response, provider):
-        captured["status_provider"] = provider
-
-    monkeypatch.setattr(client, requester_name, delayed_requester)
-    monkeypatch.setattr(f"{module}._post_with_safe_errors", fake_post)
-    monkeypatch.setattr(f"{module}._raise_for_status_with_detail", fake_raise_for_status)
-
-    async def run_competing_mutation():
-        task = asyncio.create_task(
-            client.generate_life_record_once("SYNTHETIC-PROMPT")
-        )
-        assert await asyncio.to_thread(worker_started.wait, 2)
-        client.endpoint = "https://mutated.invalid/v1/transport"
-        client.model_name = "mutated-model"
-        client.provider_name = "mutated-provider"
-        client.wire_format = "mutated-wire"
-        client.api_key = "mutated-key"
-        client.generation_params["max_tokens"] = 999
-        source_schema["properties"]["entries"]["minItems"] = 9
-        worker_release.set()
+    async def mutate_during_request():
+        task = asyncio.create_task(client.generate_life_record_once(PROMPT))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            client.endpoint = "https://mutated.invalid/v1/transport"
+            client.model_name = "mutated-model"
+            client.provider_name = "mutated-provider"
+            client.wire_format = "mutated-wire"
+            client.api_key = "mutated-key"
+            client.generation_params["max_tokens"] = 999
+            source_schema["properties"]["entries"]["minItems"] = 9
+        finally:
+            release.set()
         await task
 
-    asyncio.run(run_competing_mutation())
-
+    asyncio.run(mutate_during_request())
     descriptor = captured["descriptor"]
-    wire_schema = captured["json"]
-    for key in schema_path:
-        wire_schema = wire_schema[key]
-    expected_schema = (
-        _without_max_items(original_schema)
-        if factory is _anthropic
-        else original_schema
+    assert captured["endpoint"] == ENDPOINTS[wire]
+    assert captured["provider"] == captured["status_provider"] == provider_name
+    assert captured["json"]["model"] == "synthetic-model"
+    assert captured["headers"][auth_header] == auth
+    token_field = "max_output_tokens" if wire == "openai_responses" else "max_tokens"
+    assert (
+        captured["json"][token_field] == descriptor.request.generation_params["max_tokens"] == 2048
     )
-    assert captured["endpoint"] == original_endpoint
-    assert captured["provider"] == original_provider
-    assert captured["status_provider"] == original_provider
-    assert captured["json"]["model"] == original_model
-    assert captured["headers"][auth_header].endswith("synthetic-key")
-    assert wire_schema == expected_schema
     assert captured["timeout"] == descriptor.timeout_seconds == 60.0
     assert descriptor.capability_key == http_llm_common.build_capability_key(
         descriptor.profile,
@@ -536,455 +294,196 @@ def test_native_life_record_worker_uses_authoritative_descriptor_snapshot(
         schema_id=descriptor.request.schema_id,
         schema_version=descriptor.request.schema_version,
     )
-    wire_schema["properties"]["entries"]["minItems"] = 11
+    schema = _sent_schema(wire, captured["json"])
+    assert schema == expected_schema(wire, original_schema)
+    schema["properties"]["entries"]["minItems"] = 11
     assert descriptor.request.schema["properties"]["entries"]["minItems"] == 1
 
 
 @pytest.mark.parametrize("worker_fails", [False, True], ids=("success", "error"))
-def test_life_record_cancellation_drains_worker_and_preserves_first_cancel(
-    worker_fails,
-    capsys,
-):
-    client = _openai_chat()
-    original_history = [{"role": "user", "content": "SYNTHETIC-HISTORY"}]
-    client._history = deepcopy(original_history)
-    worker_started = threading.Event()
-    worker_release = threading.Event()
-    active_workers = 0
-    calls = 0
-    state_lock = threading.Lock()
-    loop_failures = []
-    cancellations = []
+def test_life_record_cancellation_drains_worker_and_preserves_first_cancel(worker_fails, capsys):
+    client = life_client("openai_chat")
+    history = deepcopy(client.get_conversation_history())
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    calls, loop_failures = [], []
+    sentinel = "SYNTHETIC-WORKER-ERROR-SENTINEL"
 
-    def requester(_descriptor):
-        nonlocal active_workers, calls
-        with state_lock:
-            active_workers += 1
-            calls += 1
-        worker_started.set()
+    def requester(descriptor):
+        calls.append(descriptor)
+        started.set()
         try:
-            assert worker_release.wait(2)
+            assert release.wait(2)
             if worker_fails:
-                raise RuntimeError("SYNTHETIC-WORKER-ERROR-SENTINEL")
-            return HTTPStructuredOneShotResponse(
-                text=RAW_LIFE_RECORD,
-                status=ResponseStatus.COMPLETE,
-            )
+                raise RuntimeError(sentinel)
+            return HTTPStructuredOneShotResponse(text=RAW, status=ResponseStatus.COMPLETE)
         finally:
-            with state_lock:
-                active_workers -= 1
+            finished.set()
 
-    async def run_cancellation():
+    async def cancel_twice():
         loop = asyncio.get_running_loop()
-        loop.set_exception_handler(
-            lambda _loop, context: loop_failures.append(context)
-        )
-        task = asyncio.create_task(
-            client._generate_life_record_once("SYNTHETIC-PROMPT", requester)
-        )
-        assert await asyncio.to_thread(worker_started.wait, 2)
-        task.cancel("first-cancel")
-        await asyncio.sleep(0)
-        assert not task.done()
-        assert active_workers == 1
-        heartbeat = asyncio.create_task(asyncio.sleep(0))
-        await heartbeat
-        assert task.cancel("second-cancel")
-        await asyncio.sleep(0)
-        assert not task.done()
-        worker_release.set()
-        with pytest.raises(asyncio.CancelledError) as exc_info:
+        loop.set_exception_handler(lambda _, context: loop_failures.append(context))
+        task = asyncio.create_task(client._generate_life_record_once(PROMPT, requester))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert task.cancel("first-cancel")
+            await asyncio.sleep(0)
+            assert not task.done() and not finished.is_set()
+            await asyncio.create_task(asyncio.sleep(0))
+            assert task.cancel("second-cancel")
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError) as error:
             await task
-        cancellations.append(exc_info.value)
-        assert exc_info.value.args == ("first-cancel",)
+        assert finished.is_set()
+        assert error.value.args == ("first-cancel",)
+        assert error.value.__cause__ is error.value.__context__ is None
         await asyncio.sleep(0)
 
-    asyncio.run(run_cancellation())
-
-    assert calls == 1
-    assert active_workers == 0
+    asyncio.run(cancel_twice())
+    assert len(calls) == 1
     assert loop_failures == []
-    assert client.get_conversation_history() == original_history
-    assert cancellations[0].__cause__ is None
-    assert cancellations[0].__context__ is None
-    captured = capsys.readouterr()
-    assert "SYNTHETIC-WORKER-ERROR-SENTINEL" not in captured.out
-    assert "SYNTHETIC-WORKER-ERROR-SENTINEL" not in captured.err
-
-
-def test_anthropic_wire_schema_removes_only_max_items_from_a_fresh_copy(
-    monkeypatch,
-):
-    captured = {}
-    raw_schema = get_life_record_output_schema()
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
-    )
-
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured["schema"] = json["output_config"]["format"]["schema"]
-        return _Response(_anthropic_body())
-
-    monkeypatch.setattr(requests, "post", fake_post)
-
-    asyncio.run(_anthropic().generate_life_record_once("SYNTHETIC-PROMPT"))
-
-    assert raw_schema["properties"]["entries"]["maxItems"] == 24
-    assert captured["schema"]["properties"]["entries"]["minItems"] == 1
-    assert "maxItems" not in captured["schema"]["properties"]["entries"]
-    assert get_life_record_output_schema() == raw_schema
+    assert client.get_conversation_history() == history
+    output = capsys.readouterr()
+    assert sentinel not in output.out + output.err
 
 
 @pytest.mark.parametrize(
-    "model_name",
-    (
+    "model",
+    [
         "claude-sonnet-4-5-synthetic",
         "claude-sonnet-4-6-synthetic",
         "claude-sonnet-4-7-synthetic",
         "claude-sonnet-5-synthetic",
-    ),
+    ],
 )
-def test_anthropic_life_record_omits_sampling_parameters_for_future_models(
-    monkeypatch,
-    model_name,
-):
-    captured = {}
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
-    )
-    monkeypatch.setattr(
-        requests,
-        "post",
-        lambda *args, **kwargs: (
-            captured.update(payload=kwargs["json"])
-            or _Response(_anthropic_body())
-        ),
-    )
-    client = _anthropic()
-    client.model_name = model_name
-
-    asyncio.run(client.generate_life_record_once("SYNTHETIC-PROMPT"))
-
-    payload = captured["payload"]
-    assert "temperature" not in payload
-    assert "top_p" not in payload
-    assert payload["max_tokens"] == 2048
-    assert payload["output_config"]["format"]["type"] == "json_schema"
+def test_anthropic_life_record_omits_sampling_parameters_for_future_models(life_http, model):
+    calls = life_http(anthropic_body())
+    generate(life_client("anthropic", model=model))
+    (request,) = calls
+    assert {"temperature", "top_p"}.isdisjoint(request["json"])
+    assert request["json"]["max_tokens"] == 2048
+    assert_wire_format("anthropic", request["json"], native=True)
 
 
 @pytest.mark.parametrize(
-    ("client", "expected_sampling"),
+    "wire,provider,model,endpoint,effort",
     [
-        (_openai_chat_with_policy(), False),
+        ("openai_chat", "openai", "gpt-5.6-sol", None, "xhigh"),
         (
-            _openai_chat_with_policy(
-                provider_name="openrouter",
-                endpoint="https://openrouter.ai/api/v1/chat/completions",
-                model_name="o3-mini",
-            ),
-            True,
+            "openai_chat",
+            "openrouter",
+            "o3-mini",
+            "https://openrouter.ai/api/v1/chat/completions",
+            None,
+        ),
+        ("openai_chat", "custom_api", "gpt-5.6-sol", None, "xhigh"),
+        ("openai_chat", "custom_api", "gpt-5.6-sol", gateway("openai_chat"), None),
+        ("openai_responses", "custom_api", "o3-2025-01-31", None, "medium"),
+        ("openai_responses", "custom_api", "o3-2025-01-31", gateway("openai_responses"), None),
+        *(
+            (wire, "openai", model, None, "medium")
+            for wire in ("openai_chat", "openai_responses")
+            for model in ("o1-mini", "o3-2025-01-31", "o4")
         ),
     ],
-    ids=("official-openai-gpt-5.6", "compatible-openrouter-gpt-5.6"),
 )
-def test_openai_chat_life_record_applies_model_parameter_policy(
-    monkeypatch,
-    client,
-    expected_sampling,
-):
-    captured = {}
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
+def test_openai_life_record_model_policy(life_http, wire, provider, model, endpoint, effort):
+    params = {
+        "temperature": 2.0,
+        "top_p": 0.4,
+        "max_tokens": 1234,
+        "reasoning_effort": " XHIGH " if wire == "openai_chat" else " MAX ",
+    }
+    client = life_client(
+        wire, model=model, provider=provider, endpoint=endpoint, generation_params=params
     )
-    monkeypatch.setattr(
-        requests,
-        "post",
-        lambda *args, **kwargs: (
-            captured.update(payload=kwargs["json"])
-            or _Response(_chat_body())
-        ),
-    )
-
-    asyncio.run(client.generate_life_record_once("SYNTHETIC-PROMPT"))
-
-    payload = captured["payload"]
-    if expected_sampling:
-        assert payload["messages"] == [
-            {"role": "system", "content": SYSTEM_INSTRUCTION},
-            {"role": "user", "content": "SYNTHETIC-PROMPT"},
-        ]
+    assert client._build_life_record_request_descriptor(PROMPT).profile.provider == provider
+    calls = life_http(SUCCESS_BODY[wire]())
+    generate(client)
+    (request,) = calls
+    payload = request["json"]
+    if effort is None:
         assert payload["temperature"] == 2.0
         assert payload["top_p"] == 0.4
-        assert payload["max_tokens"] == 1234
-        assert "reasoning_effort" not in payload
-        assert "max_completion_tokens" not in payload
     else:
-        assert payload["messages"] == [
-            {"role": "developer", "content": SYSTEM_INSTRUCTION},
-            {"role": "user", "content": "SYNTHETIC-PROMPT"},
-        ]
-        assert "temperature" not in payload
-        assert "top_p" not in payload
-        assert payload["reasoning_effort"] == "xhigh"
-        assert payload["max_completion_tokens"] == 1234
-        assert "max_tokens" not in payload
-
-
-@pytest.mark.parametrize("model_name", ("o1-mini", "o3-2025-01-31", "o4"))
-def test_openai_chat_life_record_applies_o_series_reasoning_policy(
-    monkeypatch,
-    model_name,
-):
-    captured = {}
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
-    )
-    monkeypatch.setattr(
-        requests,
-        "post",
-        lambda *args, **kwargs: (
-            captured.update(payload=kwargs["json"])
-            or _Response(_chat_body())
-        ),
-    )
-
-    asyncio.run(
-        _openai_chat_with_policy(model_name=model_name).generate_life_record_once(
-            "SYNTHETIC-PROMPT"
-        )
-    )
-
-    payload = captured["payload"]
-    assert payload["messages"] == [
-        {"role": "developer", "content": SYSTEM_INSTRUCTION},
-        {"role": "user", "content": "SYNTHETIC-PROMPT"},
-    ]
-    assert "temperature" not in payload
-    assert "top_p" not in payload
-    assert "max_tokens" not in payload
-    assert payload["reasoning_effort"] == "medium"
-    assert payload["max_completion_tokens"] == 1234
-
-
-@pytest.mark.parametrize("model_name", ("o1-mini", "o3-2025-01-31", "o4"))
-def test_openai_responses_life_record_applies_o_series_reasoning_policy(
-    monkeypatch,
-    model_name,
-):
-    captured = {}
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
-    )
-    monkeypatch.setattr(
-        requests,
-        "post",
-        lambda *args, **kwargs: (
-            captured.update(payload=kwargs["json"])
-            or _Response(_responses_body())
-        ),
-    )
-
-    asyncio.run(
-        _openai_responses_with_policy(model_name).generate_life_record_once(
-            "SYNTHETIC-PROMPT"
-        )
-    )
-
-    payload = captured["payload"]
-    assert "temperature" not in payload
-    assert "top_p" not in payload
-    assert payload["reasoning"] == {"effort": "medium"}
-    assert payload["max_output_tokens"] == 1234
-
-
-def test_custom_official_openai_chat_uses_named_openai_model_policy(monkeypatch):
-    captured = {}
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
-    )
-    monkeypatch.setattr(
-        requests,
-        "post",
-        lambda *args, **kwargs: (
-            captured.update(payload=kwargs["json"])
-            or _Response(_chat_body())
-        ),
-    )
-    client = _openai_chat_with_policy(provider_name="custom_api")
-    descriptor = client._build_life_record_request_descriptor(
-        "SYNTHETIC-PROMPT"
-    )
-
-    asyncio.run(client.generate_life_record_once("SYNTHETIC-PROMPT"))
-
-    payload = captured["payload"]
-    assert descriptor.profile.provider == "custom_api"
-    assert payload["messages"][0] == {
-        "role": "developer",
-        "content": SYSTEM_INSTRUCTION,
-    }
-    assert "temperature" not in payload
-    assert "top_p" not in payload
-    assert payload["reasoning_effort"] == "xhigh"
-    assert payload["max_completion_tokens"] == 1234
-    assert "max_tokens" not in payload
-
-
-def test_custom_official_openai_responses_uses_named_openai_model_policy(
-    monkeypatch,
-):
-    captured = {}
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
-    )
-    monkeypatch.setattr(
-        requests,
-        "post",
-        lambda *args, **kwargs: (
-            captured.update(payload=kwargs["json"])
-            or _Response(_responses_body())
-        ),
-    )
-    client = _openai_responses_with_policy(
-        "o3-2025-01-31",
-        provider_name="custom_api",
-    )
-    descriptor = client._build_life_record_request_descriptor(
-        "SYNTHETIC-PROMPT"
-    )
-
-    asyncio.run(client.generate_life_record_once("SYNTHETIC-PROMPT"))
-
-    payload = captured["payload"]
-    assert descriptor.profile.provider == "custom_api"
-    assert "temperature" not in payload
-    assert "top_p" not in payload
-    assert payload["reasoning"] == {"effort": "medium"}
-    assert payload["max_output_tokens"] == 1234
-
-
-def test_arbitrary_custom_openai_chat_keeps_default_model_policy(monkeypatch):
-    captured = {}
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
-    )
-    monkeypatch.setattr(
-        requests,
-        "post",
-        lambda *args, **kwargs: (
-            captured.update(payload=kwargs["json"])
-            or _Response(_chat_body())
-        ),
-    )
-    client = _openai_chat_with_policy(
-        provider_name="custom_api",
-        endpoint="https://gateway.example.invalid/v1/chat/completions",
-    )
-
-    asyncio.run(client.generate_life_record_once("SYNTHETIC-PROMPT"))
-
-    payload = captured["payload"]
-    assert payload["messages"][0] == {
-        "role": "system",
-        "content": SYSTEM_INSTRUCTION,
-    }
-    assert payload["temperature"] == 2.0
-    assert payload["top_p"] == 0.4
-    assert payload["max_tokens"] == 1234
-    assert "max_completion_tokens" not in payload
-    assert "reasoning_effort" not in payload
-    assert payload["response_format"]["type"] == "json_schema"
-
-
-def test_arbitrary_custom_openai_responses_keeps_default_model_policy(
-    monkeypatch,
-):
-    captured = {}
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
-    )
-    monkeypatch.setattr(
-        requests,
-        "post",
-        lambda *args, **kwargs: (
-            captured.update(payload=kwargs["json"])
-            or _Response(_responses_body())
-        ),
-    )
-    client = _openai_responses_with_policy(
-        "o3-2025-01-31",
-        provider_name="custom_api",
-        endpoint="https://gateway.example.invalid/v1/responses",
-    )
-
-    asyncio.run(client.generate_life_record_once("SYNTHETIC-PROMPT"))
-
-    payload = captured["payload"]
-    assert payload["temperature"] == 2.0
-    assert payload["top_p"] == 0.4
-    assert payload["max_output_tokens"] == 1234
-    assert "reasoning" not in payload
-    assert payload["text"]["format"]["type"] == "json_schema"
+        assert {"temperature", "top_p"}.isdisjoint(payload)
+    if wire == "openai_chat":
+        assert payload["messages"] == messages("developer" if effort else "system")
+        if effort is None:
+            assert payload["max_tokens"] == 1234
+            assert {"reasoning_effort", "max_completion_tokens"}.isdisjoint(payload)
+        else:
+            assert payload["reasoning_effort"] == effort
+            assert payload["max_completion_tokens"] == 1234
+            assert "max_tokens" not in payload
+    else:
+        assert payload["max_output_tokens"] == 1234
+        if effort is None:
+            assert "reasoning" not in payload
+        else:
+            assert payload["reasoning"] == {"effort": effort}
+    assert_wire_format(wire, payload, native=True)
 
 
 @pytest.mark.parametrize(
-    ("factory", "body", "status", "finish_reason"),
+    "wire,body,status,reason",
     [
-        (_openai_chat, _chat_body(refusal="synthetic refusal"), ResponseStatus.REFUSAL, "stop"),
-        (_openai_chat, _chat_body(finish_reason="length"), ResponseStatus.INCOMPLETE, "length"),
-        (_openai_chat, _chat_body(text=""), ResponseStatus.EMPTY, "stop"),
-        (_openai_responses, _responses_body(text="synthetic refusal", part_type="refusal"), ResponseStatus.REFUSAL, ""),
-        (_openai_responses, _responses_body(status="incomplete", finish_reason="max_output_tokens"), ResponseStatus.INCOMPLETE, "max_output_tokens"),
-        (_openai_responses, _responses_body(text=""), ResponseStatus.EMPTY, ""),
-        (_anthropic, _anthropic_body(stop_reason="refusal"), ResponseStatus.REFUSAL, "refusal"),
-        (_anthropic, _anthropic_body(stop_reason="max_tokens"), ResponseStatus.INCOMPLETE, "max_tokens"),
-        (_anthropic, _anthropic_body(text=None), ResponseStatus.EMPTY, "end_turn"),
+        ("openai_chat", chat_body(refusal="synthetic refusal"), ResponseStatus.REFUSAL, "stop"),
+        ("openai_chat", chat_body(finish="length"), ResponseStatus.INCOMPLETE, "length"),
+        ("openai_chat", chat_body(text=""), ResponseStatus.EMPTY, "stop"),
+        (
+            "openai_responses",
+            responses_body("synthetic refusal", refusal=True),
+            ResponseStatus.REFUSAL,
+            "",
+        ),
+        (
+            "openai_responses",
+            responses_body(status="incomplete", reason="max_output_tokens"),
+            ResponseStatus.INCOMPLETE,
+            "max_output_tokens",
+        ),
+        ("openai_responses", responses_body(""), ResponseStatus.EMPTY, ""),
+        ("anthropic", anthropic_body(stop="refusal"), ResponseStatus.REFUSAL, "refusal"),
+        ("anthropic", anthropic_body(stop="max_tokens"), ResponseStatus.INCOMPLETE, "max_tokens"),
+        ("anthropic", anthropic_body(text=None), ResponseStatus.EMPTY, "end_turn"),
     ],
-    ids=(
-        "chat-refusal",
-        "chat-incomplete",
-        "chat-empty",
-        "responses-refusal",
-        "responses-incomplete",
-        "responses-empty",
-        "anthropic-refusal",
-        "anthropic-incomplete",
-        "anthropic-empty",
-    ),
 )
 def test_native_life_record_preserves_status_and_finish_without_retry(
-    monkeypatch,
-    factory,
-    body,
-    status,
-    finish_reason,
+    life_http, wire, body, status, reason
 ):
-    calls = []
-    monkeypatch.setattr(
-        "src.ai.http_llm_common.build_life_record_system_instruction",
-        lambda _settings: SYSTEM_INSTRUCTION,
-    )
-
-    def fake_post(*args, **kwargs):
-        calls.append(kwargs["json"])
-        return _Response(body)
-
-    monkeypatch.setattr(requests, "post", fake_post)
-
-    result = asyncio.run(factory().generate_life_record_once("SYNTHETIC-PROMPT"))
-
+    calls = life_http(body)
+    result = generate(life_client(wire))
     assert len(calls) == 1
     assert result.status is status
-    assert result.finish_reason == finish_reason
-    assert result.token_usage.input_tokens is None
-    assert result.token_usage.output_tokens is None
-    assert result.token_usage.total_tokens is None
+    assert result.finish_reason == reason
+    assert result.token_usage == OneShotTokenUsage(None, None, None)
+
+
+@pytest.mark.parametrize(
+    "finish",
+    [
+        "SAFETY",
+        "RECITATION",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "SPII",
+        "IMAGE_SAFETY",
+        "IMAGE_PROHIBITED_CONTENT",
+        "IMAGE_RECITATION",
+        "FINISH_REASON_UNSPECIFIED",
+    ],
+)
+def test_google_life_record_maps_finish_reasons_like_gemini_sdk(life_http, finish):
+    calls = life_http(google_body(finish))
+    result = generate(life_client("google_cloud"))
+    assert len(calls) == 1
+    if finish == "FINISH_REASON_UNSPECIFIED":
+        assert (result.status, result.finish_reason) == (
+            ResponseStatus.COMPLETE,
+            "finish_reason_unspecified",
+        )
+    else:
+        assert (result.status, result.finish_reason) == (ResponseStatus.REFUSAL, "content_filter")

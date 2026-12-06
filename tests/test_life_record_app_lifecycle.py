@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -14,28 +16,15 @@ from src.core.bridge_state import LifeRecordBridgeState
 from src.core.bridge_mixins.memory_summary import MemorySummaryBridgeMixin
 from src.core.life_session_tracker import InactiveStartCandidate
 from src.core.local_time import LocalTimeContext, LocalTimeResolution
+from tests.life_record_runtime_fixtures import Signal
 
 
 FIXED_NOW = datetime(2099, 4, 12, 9, 30, tzinfo=timezone.utc)
 
 
-class _Signal:
-    def __init__(self) -> None:
-        self.callback = None
-        self.callbacks = []
-
-    def connect(self, callback) -> None:
-        self.callback = callback
-        self.callbacks.append(callback)
-
-    def emit(self) -> None:
-        for callback in list(self.callbacks):
-            callback()
-
-
 class _Timer:
     def __init__(self, _parent) -> None:
-        self.timeout = _Signal()
+        self.timeout = Signal()
         self.interval = None
         self.started = False
 
@@ -104,56 +93,48 @@ def _valid_resolution() -> LocalTimeResolution:
     return LocalTimeResolution(context=context, view_timezone=zone, reason=None)
 
 
-def _bare_app(
-    tmp_path,
-    tracker_factory,
-    *,
-    manager_status="missing",
-    record_ids=(),
-):
+def _app_shell():
+    """시작/종료 단계를 직접 호출할 수 있는 Qt 앱 소유자를 만든다."""
     app = ENEApplication.__new__(ENEApplication)
     QObject.__init__(app)
-    app._life_time_resolver = _valid_resolution
-    app._life_session_tracker_factory = tracker_factory
-    app._life_record_manager_factory = lambda path, *, time_context=None: SimpleNamespace(
-        store_path=Path(path),
-        time_context=time_context,
-        store_status=manager_status,
+    return app
+
+
+def _start_runtime(tmp_path, *, manager_status="missing", record_ids=(), resolver=_valid_resolution,
+                   init_only=False, **tracker_options):
+    bridge = _Bridge()
+    app = _app_shell()
+    app.overlay_window = SimpleNamespace(bridge=bridge)
+    app._life_time_resolver = resolver
+    app._life_session_tracker_factory = Mock(side_effect=partial(_Tracker, **tracker_options))
+    app._life_record_manager_factory = lambda path, *, time_context: SimpleNamespace(
+        store_path=path, time_context=time_context, store_status=manager_status,
         records=tuple(SimpleNamespace(id=value) for value in record_ids),
     )
     app._life_timer_factory = _Timer
     app._life_data_root = tmp_path
     app.llm_client = SimpleNamespace()
-    return app
+
+    app._init_life_record_runtime()
+    if not init_only:
+        app._bind_life_record_runtime_to_bridge()
+        app._start_life_session_heartbeat()
+    return app, bridge
 
 
 def test_startup_binds_one_time_context_manager_candidate_and_heartbeat(tmp_path):
-    captured = {}
-
-    def tracker_factory(path, *, time_context):
-        tracker = _Tracker(Path(path), time_context=time_context)
-        captured["tracker"] = tracker
-        return tracker
-
-    app = _bare_app(tmp_path, tracker_factory)
-    bridge = _Bridge()
-    app.overlay_window = SimpleNamespace(bridge=bridge)
-
-    app._init_life_record_runtime()
-    app._bind_life_record_runtime_to_bridge()
-    app._start_life_session_heartbeat()
-
+    app, bridge = _start_runtime(tmp_path)
+    tracker = app.life_session_tracker
     state = bridge.life_record_state
-    assert captured["tracker"].path == tmp_path / "life_session_state.json"
-    assert captured["tracker"].time_context is app.life_time_context
-    assert captured["tracker"].start_kwargs == {
-        "persisted_record_ids": frozenset(),
-        "record_store_healthy": True,
-    }
+
+    app._life_session_tracker_factory.assert_called_once()
+    assert tracker.path == tmp_path / "life_session_state.json"
+    assert tracker.time_context is app.life_time_context
+    assert tracker.start_kwargs == {"persisted_record_ids": frozenset(), "record_store_healthy": True}
     assert app.life_record_manager.time_context is app.life_time_context
     assert state.time_context is app.life_time_context
     assert state.view_timezone == "Asia/Seoul"
-    assert state.candidate is captured["tracker"].candidate
+    assert state.candidate is tracker.candidate
     assert state.life_records_writable is True
     assert state.read_only_reason is None
     assert bridge.life_record_manager is app.life_record_manager
@@ -161,151 +142,67 @@ def test_startup_binds_one_time_context_manager_candidate_and_heartbeat(tmp_path
     assert app.life_heartbeat_timer.interval == 60_000
     assert app.life_heartbeat_timer.started is True
 
-    app.life_heartbeat_timer.timeout.callback()
-
-    assert captured["tracker"].heartbeat_calls == 1
+    app.life_heartbeat_timer.timeout.emit()
+    assert tracker.heartbeat_calls == 1
 
 
 def test_bridge_binding_shares_tracker_and_read_only_transition(tmp_path):
-    def tracker_factory(path, *, time_context):
-        return _Tracker(Path(path), time_context=time_context)
-
-    app = _bare_app(tmp_path, tracker_factory)
-    bridge = _Bridge()
-    app.overlay_window = SimpleNamespace(bridge=bridge)
-
-    app._init_life_record_runtime()
-    app._bind_life_record_runtime_to_bridge()
-    app._start_life_session_heartbeat()
-
+    app, bridge = _start_runtime(tmp_path)
     assert bridge.life_session_tracker is app.life_session_tracker
     assert callable(bridge._life_records_read_only_setter)
 
     bridge._life_records_read_only_setter("session_tracker_degraded")
 
-    assert app.life_records_writable is False
-    assert app.life_record_candidate is None
-    assert app.life_record_read_only_reason == "session_tracker_degraded"
+    state = bridge.life_record_state
+    assert app.life_records_writable is state.life_records_writable is False
+    assert app.life_record_candidate is state.candidate is None
+    assert app.life_record_read_only_reason == state.read_only_reason == "session_tracker_degraded"
     assert app.life_heartbeat_timer.started is False
-    assert bridge.life_record_state.life_records_writable is False
-    assert bridge.life_record_state.candidate is None
-    assert bridge.life_record_state.read_only_reason == "session_tracker_degraded"
 
 
-def test_clear_and_quit_summary_outcomes_have_distinct_completion_rules():
-    clear_completions = []
-    clear_bridge = SimpleNamespace(
-        _complete_conversation_clear=lambda: clear_completions.append("clear"),
-        summary_notice=SimpleNamespace(emit=lambda *_args: None),
-    )
+@pytest.mark.parametrize(("origin", "outcome", "completes"), [
+    ("clear", "cancelled", True), ("clear", "saved", True),
+    ("quit", "cancelled", False), ("quit", "saved", True),
+])
+def test_clear_and_quit_summary_completion_rules(origin, outcome, completes):
+    finish = Mock()
+    bridge = SimpleNamespace(_complete_conversation_clear=finish, summary_notice=Signal())
+    if origin == "clear":
+        MemorySummaryBridgeMixin._handle_summary_review_completion(bridge, origin, outcome)
+    else:
+        app = _app_shell()
+        app.overlay_window = SimpleNamespace(bridge=bridge)
+        app._finish_quit_application = finish
+        app._quit_after_summary_review = True
+        app._on_quit_summary_review_finished(origin, outcome)
 
-    MemorySummaryBridgeMixin._handle_summary_review_completion(
-        clear_bridge,
-        "clear",
-        "cancelled",
-    )
-    MemorySummaryBridgeMixin._handle_summary_review_completion(
-        clear_bridge,
-        "clear",
-        "saved",
-    )
-
-    quit_completions = []
-    app = ENEApplication.__new__(ENEApplication)
-    QObject.__init__(app)
-    app.overlay_window = SimpleNamespace(
-        bridge=SimpleNamespace(summary_notice=SimpleNamespace(emit=lambda *_args: None))
-    )
-    app._finish_quit_application = lambda: quit_completions.append("quit")
-    app._quit_after_summary_review = True
-    app._on_quit_summary_review_finished("quit", "cancelled")
-    app._quit_after_summary_review = True
-    app._on_quit_summary_review_finished("quit", "saved")
-
-    assert clear_completions == ["clear", "clear"]
-    assert quit_completions == ["quit"]
+    assert finish.call_count == int(completes)
 
 
 def test_startup_passes_authoritative_record_ids_to_tracker(tmp_path):
-    captured = {}
-
-    def tracker_factory(path, *, time_context):
-        tracker = _Tracker(Path(path), time_context=time_context)
-        captured["tracker"] = tracker
-        return tracker
-
-    app = _bare_app(
-        tmp_path,
-        tracker_factory,
-        manager_status="ready",
-        record_ids=("record-a", "record-b"),
-    )
-    app.overlay_window = SimpleNamespace(bridge=_Bridge())
-
-    app._init_life_record_runtime()
-
-    assert captured["tracker"].start_kwargs == {
-        "persisted_record_ids": frozenset({"record-a", "record-b"}),
-        "record_store_healthy": True,
+    ids = ("record-a", "record-b")
+    app, _bridge = _start_runtime(tmp_path, manager_status="ready", record_ids=ids, init_only=True)
+    assert app.life_session_tracker.start_kwargs == {
+        "persisted_record_ids": frozenset(ids), "record_store_healthy": True,
     }
 
 
 def test_startup_read_error_keeps_life_records_read_only(tmp_path):
-    captured = {}
-
-    def tracker_factory(path, *, time_context):
-        tracker = _Tracker(Path(path), time_context=time_context)
-        captured["tracker"] = tracker
-        return tracker
-
-    app = _bare_app(
-        tmp_path,
-        tracker_factory,
-        manager_status="read_error",
-    )
-    bridge = _Bridge()
-    app.overlay_window = SimpleNamespace(bridge=bridge)
-
-    app._init_life_record_runtime()
-    app._bind_life_record_runtime_to_bridge()
-
-    assert captured["tracker"].start_kwargs == {
-        "persisted_record_ids": frozenset(),
-        "record_store_healthy": False,
-    }
+    app, bridge = _start_runtime(tmp_path, manager_status="read_error")
+    assert app.life_session_tracker.start_kwargs == {"persisted_record_ids": frozenset(), "record_store_healthy": False}
     assert app.life_records_writable is False
     assert bridge.life_record_state.life_records_writable is False
     assert bridge.life_record_state.read_only_reason == "session_tracker_degraded"
+    assert app.life_heartbeat_timer is None
 
 
-@pytest.mark.parametrize(
-    ("writable", "reason", "session_id", "expected"),
-    [
-        (False, "session_lease_unavailable", None, "session_lease_unavailable"),
-        (False, "session_tracker_degraded", None, "session_tracker_degraded"),
-        (True, None, None, "session_tracker_degraded"),
-    ],
-)
-def test_startup_fails_closed_with_exact_tracker_reason_and_keeps_local_view_timezone(
-    tmp_path, writable, reason, session_id, expected
-):
-    def tracker_factory(path, *, time_context):
-        return _Tracker(
-            Path(path),
-            time_context=time_context,
-            writable=writable,
-            reason=reason,
-            session_id=session_id,
-        )
-
-    app = _bare_app(tmp_path, tracker_factory)
-    bridge = _Bridge()
-    app.overlay_window = SimpleNamespace(bridge=bridge)
-
-    app._init_life_record_runtime()
-    app._bind_life_record_runtime_to_bridge()
-    app._start_life_session_heartbeat()
-
+@pytest.mark.parametrize(("writable", "reason", "expected"), [
+    (False, "session_lease_unavailable", "session_lease_unavailable"),
+    (False, "session_tracker_degraded", "session_tracker_degraded"),
+    (True, None, "session_tracker_degraded"),
+])
+def test_startup_fails_closed_with_exact_tracker_reason_and_local_view_timezone(tmp_path, writable, reason, expected):
+    app, bridge = _start_runtime(tmp_path, writable=writable, reason=reason, session_id=None)
     state = bridge.life_record_state
     assert state.life_records_writable is False
     assert state.read_only_reason == expected
@@ -315,21 +212,10 @@ def test_startup_fails_closed_with_exact_tracker_reason_and_keeps_local_view_tim
 
 
 def test_timezone_failure_uses_utc_read_view_without_starting_tracker_or_timer(tmp_path):
-    tracker_calls = []
-    app = _bare_app(tmp_path, lambda *args, **kwargs: tracker_calls.append((args, kwargs)))
-    app._life_time_resolver = lambda: LocalTimeResolution(
-        context=None,
-        view_timezone=ZoneInfo("UTC"),
-        reason="timezone_unavailable",
-    )
-    bridge = _Bridge()
-    app.overlay_window = SimpleNamespace(bridge=bridge)
+    failure = LocalTimeResolution(context=None, view_timezone=ZoneInfo("UTC"), reason="timezone_unavailable")
+    app, bridge = _start_runtime(tmp_path, resolver=lambda: failure)
 
-    app._init_life_record_runtime()
-    app._bind_life_record_runtime_to_bridge()
-    app._start_life_session_heartbeat()
-
-    assert tracker_calls == []
+    app._life_session_tracker_factory.assert_not_called()
     assert app.life_record_manager is not None
     assert app.life_record_manager.time_context is None
     assert bridge.life_record_manager is app.life_record_manager
@@ -344,7 +230,7 @@ class _ShutdownWorker:
         self.order = order
         self.name = name
         self.running = running
-        self.finished = _Signal()
+        self.finished = Signal()
         self.stop_requests = 0
 
     def isRunning(self) -> bool:
@@ -362,7 +248,7 @@ class _ShutdownWorker:
 
 
 class _ShutdownScheduler:
-    def __init__(self, _parent) -> None:
+    def __init__(self) -> None:
         self.pending = []
 
     def schedule(self, _delay_ms: int, callback) -> None:
@@ -390,15 +276,13 @@ class _ShutdownTracker:
         return True
 
 
-def _shutdown_app(monkeypatch, *, workers=(), stop_result=True, poll_limit=3):
-    order = []
-    scheduler = _ShutdownScheduler(None)
-    app = ENEApplication.__new__(ENEApplication)
-    QObject.__init__(app)
+def _shutdown_app(monkeypatch, *, workers=(), stop_result=True, poll_limit=3, order=None):
+    order = [] if order is None else order
+    scheduler = _ShutdownScheduler()
+    app = _app_shell()
     bridge = _Bridge()
-    bridge.worker = workers[0] if len(workers) > 0 else None
-    bridge.tts_worker = workers[1] if len(workers) > 1 else None
-    bridge._summary_review_worker = workers[2] if len(workers) > 2 else None
+    for name, worker in zip(("worker", "tts_worker", "_summary_review_worker"), workers):
+        setattr(bridge, name, worker)
     bridge.stop_away_monitor = lambda: order.append("stop_away_monitor")
     bridge.begin_shutdown = lambda: (
         order.append("begin_shutdown"),
@@ -440,19 +324,15 @@ def test_shutdown_without_workers_commits_before_teardown_and_releases_lease_las
 
     app._finish_quit_application()
 
-    assert order.index("begin_shutdown") < order.index("life_timer")
-    assert order.index("life_timer") < order.index("stop_session")
-    assert order.index("stop_session") < order.index("overlay_shutdown")
-    assert order.index("overlay_close") < order.index("tray_hide")
-    assert order.index("tray_hide") < order.index("release_lease")
-    assert order.index("release_lease") < order.index("qapplication_quit")
+    expected = ["begin_shutdown", "life_timer", "stop_session", "overlay_shutdown",
+                "overlay_close", "tray_hide", "release_lease", "qapplication_quit"]
+    assert [event for event in order if event in expected] == expected
 
 
 def test_shutdown_drains_normal_life_tts_and_summary_workers_without_gui_wait(monkeypatch):
     order = []
     workers = tuple(_ShutdownWorker(order, name) for name in ("reply", "tts", "summary"))
-    app, bridge, scheduler, shutdown_order = _shutdown_app(monkeypatch, workers=workers)
-    order.extend(shutdown_order)
+    app, bridge, scheduler, _ = _shutdown_app(monkeypatch, workers=workers, order=order)
     life_worker = _ShutdownWorker(order, "life")
     bridge.life_record_state.worker = life_worker
 
@@ -474,20 +354,12 @@ def test_shutdown_drains_normal_life_tts_and_summary_workers_without_gui_wait(mo
 
 
 def test_shutdown_timeout_preserves_running_session_and_still_releases_lease(monkeypatch):
-    worker_order = []
-    worker = _ShutdownWorker(worker_order, "reply")
-    app, _bridge, scheduler, order = _shutdown_app(
-        monkeypatch,
-        workers=(worker,),
-        poll_limit=1,
-    )
+    worker = _ShutdownWorker([], "reply")
+    app, _bridge, scheduler, order = _shutdown_app(monkeypatch, workers=(worker,), poll_limit=1)
 
     app._finish_quit_application()
 
-    assert "promise_timer" not in order
-    assert "proactive_timer" not in order
-    assert "obs_tree_retry_timer" not in order
-    assert "life_timer" not in order
+    assert not {"promise_timer", "proactive_timer", "obs_tree_retry_timer", "life_timer"}.intersection(order)
     scheduler.run_next()
 
     assert app.life_session_tracker.stop_calls == 0
@@ -523,13 +395,12 @@ def test_shutdown_stop_failure_logs_only_safe_code_and_continues(monkeypatch, ca
 
 
 def test_about_to_quit_fallback_connection_is_idempotent(monkeypatch):
-    signal = _Signal()
+    signal = Signal()
     monkeypatch.setattr(
         "src.core.app.QApplication.instance",
         lambda: SimpleNamespace(aboutToQuit=signal),
     )
-    app = ENEApplication.__new__(ENEApplication)
-    QObject.__init__(app)
+    app = _app_shell()
     calls = []
     app._finish_quit_application = lambda **kwargs: calls.append(kwargs)
 
@@ -540,31 +411,18 @@ def test_about_to_quit_fallback_connection_is_idempotent(monkeypatch):
     assert calls == [{"_about_to_quit": True}]
 
 
-def test_about_to_quit_with_running_worker_uses_forced_path_without_stop_commit(monkeypatch):
+@pytest.mark.parametrize("cause", ["about-to-quit", "scheduler-failure"])
+def test_forced_shutdown_with_live_worker_releases_without_stop_commit(monkeypatch, cause):
     worker = _ShutdownWorker([], "reply")
-    app, _bridge, _scheduler, order = _shutdown_app(monkeypatch, workers=(worker,))
+    app, _bridge, scheduler, order = _shutdown_app(monkeypatch, workers=(worker,))
+    if cause == "scheduler-failure":
+        scheduler.schedule = Mock(side_effect=RuntimeError("합성 스케줄러 오류"))
 
-    app._finish_quit_application(_about_to_quit=True)
+    app._finish_quit_application(_about_to_quit=cause == "about-to-quit")
 
     assert app.life_session_tracker.stop_calls == 0
     assert app.life_session_tracker.release_calls == 1
-    assert "qapplication_quit" not in order
-
-
-def test_shutdown_scheduler_failure_uses_forced_path_without_stop_commit(monkeypatch):
-    class FailingScheduler:
-        def schedule(self, _delay_ms, _callback):
-            raise RuntimeError("Synthetic scheduler detail")
-
-    worker = _ShutdownWorker([], "reply")
-    app, _bridge, _scheduler, order = _shutdown_app(monkeypatch, workers=(worker,))
-    app._shutdown_drain_scheduler_factory = lambda _parent: FailingScheduler()
-
-    app._finish_quit_application()
-
-    assert app.life_session_tracker.stop_calls == 0
-    assert app.life_session_tracker.release_calls == 1
-    assert "qapplication_quit" in order
+    assert ("qapplication_quit" in order) is (cause == "scheduler-failure")
 
 
 def test_shutdown_treats_deleted_qthread_wrapper_as_already_drained(monkeypatch):
@@ -599,11 +457,7 @@ def test_shutdown_status_failure_for_live_worker_preserves_running_session(monke
             raise RuntimeError("Synthetic signal lookup failure")
 
     worker = StatusFailureWorker()
-    app, _bridge, scheduler, _order = _shutdown_app(
-        monkeypatch,
-        workers=(worker,),
-        poll_limit=1,
-    )
+    app, _bridge, scheduler, _order = _shutdown_app(monkeypatch, workers=(worker,), poll_limit=1)
 
     app._finish_quit_application()
 
@@ -618,10 +472,7 @@ def test_shutdown_discovers_replacement_worker_and_keeps_it_until_drained(monkey
     worker_order = []
     original = _ShutdownWorker(worker_order, "original")
     replacement = _ShutdownWorker(worker_order, "replacement")
-    app, bridge, scheduler, _order = _shutdown_app(
-        monkeypatch,
-        workers=(original,),
-    )
+    app, bridge, scheduler, _order = _shutdown_app(monkeypatch, workers=(original,))
 
     app._finish_quit_application()
     original.finish()
@@ -659,14 +510,8 @@ def test_shutdown_stops_timers_only_after_worker_drain(monkeypatch):
 
     assert timer_callbacks == ["called"]
     assert getattr(bridge, "obs_tree_worker", None) is None
-    for event in (
-        "stop_away_monitor",
-        "promise_timer",
-        "proactive_timer",
-        "obs_tree_retry_timer",
-        "life_timer",
-    ):
-        assert event not in order
+    timers = {"stop_away_monitor", "promise_timer", "proactive_timer", "obs_tree_retry_timer", "life_timer"}
+    assert not timers.intersection(order)
     assert app.life_session_tracker.stop_calls == 0
 
     worker.finish()
@@ -682,10 +527,7 @@ def test_shutdown_deduplicates_worker_aliases_when_discovered_during_drain(monke
     worker_order = []
     original = _ShutdownWorker(worker_order, "original")
     discovered = _ShutdownWorker(worker_order, "discovered")
-    app, bridge, scheduler, _order = _shutdown_app(
-        monkeypatch,
-        workers=(original,),
-    )
+    app, bridge, scheduler, _order = _shutdown_app(monkeypatch, workers=(original,))
 
     app._finish_quit_application()
     bridge.worker = discovered

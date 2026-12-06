@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -20,17 +21,11 @@ from src.ai.life_record_types import stable_life_record_id
 from src.core.bridge_state import LifeRecordBridgeState
 from src.core.life_session_tracker import InactiveStartCandidate
 from src.core.local_time import LocalTimeContext
+from tests.bridge_fixtures import FakeWorker
+from tests.life_record_runtime_fixtures import Signal
 
 
 NOW = datetime(2026, 8, 7, 10, 0, tzinfo=timezone.utc)
-
-
-class _Signal:
-    def __init__(self) -> None:
-        self.emitted: list[tuple] = []
-
-    def emit(self, *args) -> None:
-        self.emitted.append(args)
 
 
 class _Mood:
@@ -90,9 +85,9 @@ class _GateBridge(LifeRecordBridgeMixin):
             "life_record_min_inactive_minutes": 60,
         }
         self.mood_manager = _Mood()
-        self.life_record_notice = _Signal()
-        self.request_pending_stage_changed = _Signal()
-        self.request_pending_changed = _Signal()
+        self.life_record_notice = Signal()
+        self.request_pending_stage_changed = Signal()
+        self.request_pending_changed = Signal()
         self.world = "# 합성 마을\n\n광장과 공방이 있다."
         self.language_calls = 0
         self.committed: list[PreparedChatRequest] = []
@@ -127,88 +122,68 @@ class _ClaimTracker:
         return self.result
 
 
-def test_exact_threshold_stashes_one_private_frozen_request_before_chat_commit() -> None:
-    bridge = _GateBridge(minutes=60)
+def _request(bridge, message="합성 복귀 요청", *, received_at=NOW, request_type="text", **kwargs):
+    return bridge._prepare_chat_request(
+        received_at=received_at, request_type=request_type, message=message, **kwargs,
+    )
 
-    request = bridge._prepare_chat_request(
-        received_at=NOW.replace(microsecond=999999),
-        request_type="text",
-        message="합성 인사",
-        attachments=[{"name": "sample.txt", "nested": {"size": 3}}],
-        head_pat_count_before_message=2,
+
+def _anchored_bridge(*, claim_succeeds=True, order=None):
+    bridge = _GateBridge()
+    candidate = InactiveStartCandidate(NOW - timedelta(hours=1), "summary_graceful_exit", "summary-anchor")
+    claim = SimpleNamespace(
+        summary_id=candidate.summary_id, returned_at=NOW,
+        expected_record_id=stable_life_record_id(candidate.started_at, NOW),
+    ) if claim_succeeds else None
+    bridge.life_record_state.candidate = candidate
+    bridge.life_session_tracker = _ClaimTracker(claim, order=order)
+    return bridge
+
+
+def test_exact_threshold_stashes_one_private_frozen_request_before_chat_commit():
+    bridge = _GateBridge(minutes=60)
+    attachments = [{"name": "sample.txt", "nested": {"size": 3}}]
+    request = _request(
+        bridge, "합성 인사", received_at=NOW.replace(microsecond=999999),
+        attachments=attachments, head_pat_count_before_message=2,
     )
     bridge._dispatch_general_request(request)
+    attachments[0]["nested"]["size"] = 7
 
+    assert request.attachments[0]["nested"]["size"] == 3
     assert request.received_at == NOW
     assert request.language == "ko"
-    assert set(vars(request.mood_snapshot)) == {
-        "label",
-        "valence",
-        "energy",
-        "bond",
-        "stress",
-        "short_term_mood",
-    }
-    assert "합성 인사" not in repr(request)
+    assert set(vars(request.mood_snapshot)) == {"label", "valence", "energy", "bond", "stress", "short_term_mood"}
+    assert request.message not in repr(request)
     assert bridge.language_calls == 1
-    assert bridge.life_record_state.life_gate_open is False
-    assert bridge.life_record_state.pending_request is request
-    assert bridge.life_record_state.phase == "auto_generating"
+    state = bridge.life_record_state
+    assert state.life_gate_open is False
+    assert state.pending_request is request
+    assert state.phase == "auto_generating"
     assert bridge.committed == []
     assert bridge.mood_manager.events == ["snapshot"]
     assert bridge.request_pending_stage_changed.emitted == [("life_record",)]
     assert bridge.request_pending_changed.emitted == [(True,)]
-    assert bridge.started == [bridge.life_record_state.operation_id]
+    assert bridge.started == [state.operation_id]
 
 
-def test_claim_is_persisted_before_worker_and_snapshotted_for_generation() -> None:
+def test_claim_is_persisted_before_worker_and_snapshotted_for_generation():
     order = []
-    bridge = _GateBridge(minutes=60)
-    candidate = InactiveStartCandidate(
-        started_at=NOW - timedelta(minutes=60),
-        source="summary_graceful_exit",
-        summary_id="summary-anchor",
-    )
-    expected_id = stable_life_record_id(candidate.started_at, NOW)
-    claim = SimpleNamespace(
-        summary_id="summary-anchor",
-        returned_at=NOW,
-        expected_record_id=expected_id,
-    )
-    bridge.life_record_state.candidate = candidate
-    bridge.life_session_tracker = _ClaimTracker(claim, order=order)
-    bridge._start_auto_life_record_generation = lambda operation_id: (
-        order.append("worker"),
-        bridge.started.append(operation_id),
-    )
-    request = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="합성 복귀 요청",
-    )
+    bridge = _anchored_bridge(order=order)
+    bridge._start_auto_life_record_generation = lambda _id: order.append("worker")
 
-    bridge._dispatch_general_request(request)
+    bridge._dispatch_general_request(_request(bridge))
 
     assert order == ["claim", "worker"]
     assert bridge.life_session_tracker.calls == [("summary-anchor", NOW)]
-    assert bridge.life_record_state.generation_claim is claim
+    assert bridge.life_record_state.generation_claim is bridge.life_session_tracker.result
     assert bridge.life_record_state.life_gate_open is False
 
 
-def test_claim_failure_falls_back_without_consuming_anchor() -> None:
-    bridge = _GateBridge(minutes=60)
-    candidate = InactiveStartCandidate(
-        started_at=NOW - timedelta(minutes=60),
-        source="summary_graceful_exit",
-        summary_id="summary-anchor",
-    )
-    bridge.life_record_state.candidate = candidate
-    bridge.life_session_tracker = _ClaimTracker(None)
-    request = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="합성 fallback 요청",
-    )
+def test_claim_failure_falls_back_without_consuming_anchor():
+    bridge = _anchored_bridge(claim_succeeds=False)
+    candidate = bridge.life_record_state.candidate
+    request = _request(bridge)
 
     bridge._dispatch_general_request(request)
 
@@ -219,57 +194,24 @@ def test_claim_failure_falls_back_without_consuming_anchor() -> None:
     assert bridge.life_record_state.candidate is candidate
 
 
-def test_claim_failure_and_fallback_commit_failure_keep_gate_and_anchor() -> None:
-    bridge = _GateBridge(minutes=60)
-    candidate = InactiveStartCandidate(
-        started_at=NOW - timedelta(minutes=60),
-        source="summary_graceful_exit",
-        summary_id="summary-anchor",
-    )
-    bridge.life_record_state.candidate = candidate
-    bridge.life_session_tracker = _ClaimTracker(None)
-    bridge._commit_prepared_chat_request = lambda _request: (_ for _ in ()).throw(
-        RuntimeError("synthetic fallback failure")
-    )
-    request = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="실패할 합성 fallback 요청",
-    )
+@pytest.mark.parametrize("claim_required", [True, False], ids=["fallback", "normal"])
+def test_commit_failure_keeps_gate_and_candidate_available(claim_required):
+    bridge = _anchored_bridge(claim_succeeds=False) if claim_required else _GateBridge(minutes=59)
+    candidate = bridge.life_record_state.candidate
+    bridge._commit_prepared_chat_request = Mock(side_effect=RuntimeError("synthetic commit failure"))
 
-    with pytest.raises(RuntimeError, match="synthetic fallback failure"):
-        bridge._dispatch_general_request(request)
+    with pytest.raises(RuntimeError, match="synthetic commit failure"):
+        bridge._dispatch_general_request(_request(bridge))
 
     assert bridge.started == []
+    assert bridge.life_record_state.phase == "idle"
     assert bridge.life_record_state.life_gate_open is True
     assert bridge.life_record_state.candidate is candidate
 
 
-def test_closed_gate_prevents_second_claim_for_same_summary() -> None:
-    bridge = _GateBridge(minutes=60)
-    candidate = InactiveStartCandidate(
-        started_at=NOW - timedelta(minutes=60),
-        source="summary_graceful_exit",
-        summary_id="summary-anchor",
-    )
-    claim = SimpleNamespace(
-        summary_id="summary-anchor",
-        returned_at=NOW,
-        expected_record_id=stable_life_record_id(candidate.started_at, NOW),
-    )
-    bridge.life_record_state.candidate = candidate
-    bridge.life_session_tracker = _ClaimTracker(claim)
-    first = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="첫 합성 복귀 요청",
-    )
-    second = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="둘째 합성 복귀 요청",
-    )
-
+def test_closed_gate_prevents_second_claim_for_same_summary():
+    bridge = _anchored_bridge()
+    first, second = _request(bridge, "첫 합성 요청"), _request(bridge, "둘째 합성 요청")
     bridge._dispatch_general_request(first)
     bridge.life_record_state.finish_operation(bridge.life_record_state.operation_id)
     bridge._dispatch_general_request(second)
@@ -282,16 +224,7 @@ def test_closed_gate_prevents_second_claim_for_same_summary() -> None:
 def test_skip_decision_commits_once_and_does_not_rearm() -> None:
     bridge = _GateBridge(minutes=59)
     original_candidate = bridge.life_record_state.candidate
-    first = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="첫 합성 문장",
-    )
-    second = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="둘째 합성 문장",
-    )
+    first, second = _request(bridge, "첫 합성 문장"), _request(bridge, "둘째 합성 문장")
 
     bridge._dispatch_general_request(first)
     assert bridge.life_record_state.candidate is original_candidate
@@ -323,37 +256,13 @@ def test_existing_session_message_blocks_life_record_and_commits_normal_reply() 
     bridge.conversation_buffer = [
         ("user", "기존 합성 대화", "2026-08-07 09:59")
     ]
-    request = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="새 합성 요청",
-    )
+    request = _request(bridge, "새 합성 요청")
 
     bridge._dispatch_general_request(request)
 
     assert bridge.life_record_state.life_gate_open is False
     assert bridge.started == []
     assert bridge.committed == [request]
-
-
-def test_normal_commit_failure_keeps_gate_open_and_candidate_available() -> None:
-    bridge = _GateBridge(minutes=59)
-    candidate = bridge.life_record_state.candidate
-    request = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="실패할 합성 요청",
-    )
-    bridge._commit_prepared_chat_request = lambda _request: (_ for _ in ()).throw(
-        RuntimeError("synthetic commit failure")
-    )
-
-    with pytest.raises(RuntimeError, match="synthetic commit failure"):
-        bridge._dispatch_general_request(request)
-
-    assert bridge.life_record_state.life_gate_open is True
-    assert bridge.life_record_state.phase == "idle"
-    assert bridge.life_record_state.candidate is candidate
 
 
 def test_summary_and_clear_close_gate_without_reopening_it() -> None:
@@ -386,11 +295,7 @@ def test_summary_and_clear_close_gate_without_reopening_it() -> None:
 def test_empty_world_emits_safe_notice_and_continues_without_lock() -> None:
     bridge = _GateBridge(minutes=90)
     bridge.world = " \n"
-    request = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="합성 질문",
-    )
+    request = _request(bridge, "합성 질문")
 
     bridge._dispatch_general_request(request)
 
@@ -403,11 +308,7 @@ def test_empty_world_emits_safe_notice_and_continues_without_lock() -> None:
 
 def test_busy_arbiter_rejects_without_consuming_pending_or_candidate() -> None:
     bridge = _GateBridge(minutes=90)
-    original = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="보류된 합성 요청",
-    )
+    original = _request(bridge, "보류된 합성 요청")
     operation_id = bridge.life_record_state.try_begin_operation(
         "auto_generating",
         pending_request=original,
@@ -423,11 +324,7 @@ def test_busy_arbiter_rejects_without_consuming_pending_or_candidate() -> None:
 
 def test_operation_id_rejects_stale_callbacks_and_pending_is_taken_once() -> None:
     state = LifeRecordBridgeState()
-    request = _GateBridge()._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="합성 요청",
-    )
+    request = _request(_GateBridge(), "합성 요청")
     operation_id = state.try_begin_operation(
         "auto_generating",
         pending_request=request,
@@ -476,12 +373,8 @@ def test_stale_auto_finalizer_cannot_finalize_current_claim() -> None:
 
 
 def test_state_rejects_unknown_read_only_reason_and_releases_finished_worker() -> None:
-    try:
+    with pytest.raises(ValueError, match="^invalid_life_record_read_only_reason$"):
         LifeRecordBridgeState(read_only_reason="raw-provider-error")
-    except ValueError as exc:
-        assert str(exc) == "invalid_life_record_read_only_reason"
-    else:
-        raise AssertionError("알 수 없는 내부 오류 문장을 상태 코드로 보관하면 안 됩니다.")
 
     state = LifeRecordBridgeState(worker=object())
     operation_id = state.try_begin_operation("manual_regenerating")
@@ -505,25 +398,36 @@ def test_state_repr_hides_pending_life_world_prompt() -> None:
     assert "worker_error" not in repr(state)
 
 
-def test_busy_text_slot_rejects_before_any_side_effect() -> None:
-    bridge = WebBridge()
-    bridge.llm_client = object()
+@pytest.mark.parametrize(("slot", "args"), [
+    ("send_to_ai", ("/note 합성 명령",)),
+    ("send_to_ai_with_attachments", ("합성 요청", "[]")),
+    ("send_to_ai_with_images", ("합성 요청", "[]")),
+])
+def test_busy_send_slots_reject_before_any_side_effect(offline_chat_bridge, monkeypatch, slot, args):
+    bridge = offline_chat_bridge
     bridge.calendar_manager = _Calendar()
     bridge.life_record_state.phase = "auto_generating"
-    bridge._start_ai_worker = lambda *_args, **_kwargs: (_ for _ in ()).throw(
-        AssertionError("worker must not start")
-    )
-    bridge.send_to_ai("/note 합성 명령")
+    session = bridge._attachment_session
+    parsed = Mock(return_value=[])
+    worker_start = Mock()
+    monkeypatch.setattr("src.core.bridge_mixins.attachments.json.loads", parsed)
+    monkeypatch.setattr(bridge, "_start_ai_worker", worker_start)
 
+    getattr(bridge, slot)(*args)
+
+    parsed.assert_not_called()
+    worker_start.assert_not_called()
     assert bridge.calendar_manager.conversation_count == 0
     assert bridge.calendar_manager.pending_head_pats == 3
+    assert bridge._attachment_session is session
+    assert bridge._pending_attachment_cache == {}
+    assert bridge._message_attachment_records == {}
     assert bridge.conversation_buffer == []
     assert bridge.life_record_state.life_gate_open is True
 
 
-def test_idle_tool_command_captures_clock_but_does_not_consume_opportunity() -> None:
-    bridge = WebBridge()
-    bridge.llm_client = object()
+def test_idle_tool_command_captures_clock_but_does_not_consume_opportunity(offline_chat_bridge) -> None:
+    bridge = offline_chat_bridge
     captured: list[str] = []
     bridge._capture_life_received_at = lambda: captured.append("clock") or NOW
     bridge._handle_note_command = lambda message: message.startswith("/note")
@@ -534,9 +438,9 @@ def test_idle_tool_command_captures_clock_but_does_not_consume_opportunity() -> 
     assert bridge.life_record_state.life_gate_open is True
 
 
-def test_first_general_chat_snapshots_mood_without_preapplying_user_message() -> None:
-    bridge = WebBridge()
-    bridge.llm_client = object()
+def test_first_general_chat_snapshots_mood_without_preapplying_user_message(offline_chat_bridge) -> None:
+    bridge = offline_chat_bridge
+    bridge.settings = None
     bridge.calendar_manager = _Calendar()
     bridge.mood_manager = _Mood()
     bridge.life_record_state.life_records_writable = False
@@ -547,47 +451,10 @@ def test_first_general_chat_snapshots_mood_without_preapplying_user_message() ->
     assert bridge.mood_manager.events == ["snapshot"]
 
 
-def test_busy_attachment_slot_rejects_before_json_or_session_side_effects(monkeypatch) -> None:
-    bridge = WebBridge()
-    bridge.llm_client = object()
-    bridge.life_record_state.phase = "auto_generating"
-    original_session = bridge._attachment_session
-    monkeypatch.setattr(
-        "src.core.bridge_mixins.attachments.json.loads",
-        lambda _value: (_ for _ in ()).throw(AssertionError("JSON must not be parsed")),
-    )
-
-    bridge.send_to_ai_with_attachments("합성 요청", "[]")
-
-    assert bridge._attachment_session is original_session
-    assert bridge._pending_attachment_cache == {}
-    assert bridge._message_attachment_records == {}
-    assert bridge.conversation_buffer == []
-    assert bridge.life_record_state.life_gate_open is True
-
-
-def test_busy_legacy_image_slot_rejects_before_json_side_effects(monkeypatch) -> None:
-    bridge = WebBridge()
-    bridge.llm_client = object()
-    bridge.life_record_state.phase = "auto_generating"
-    parsed = []
-    monkeypatch.setattr(
-        "src.core.bridge_mixins.attachments.json.loads",
-        lambda value: parsed.append(value) or [],
-    )
-
-    bridge.send_to_ai_with_images("합성 요청", "[]")
-
-    assert bridge.conversation_buffer == []
-    assert bridge.life_record_state.life_gate_open is True
-    assert parsed == []
-
-
-def test_attachment_slot_captures_clock_once_and_commits_deep_snapshot(monkeypatch) -> None:
-    bridge = WebBridge()
-    bridge.llm_client = object()
+def test_attachment_slot_captures_clock_once_and_commits_deep_snapshot(offline_chat_bridge) -> None:
+    bridge = offline_chat_bridge
     bridge.life_record_state.life_records_writable = False
-    bridge._capture_life_received_at = lambda: NOW
+    bridge._capture_life_received_at = Mock(return_value=NOW)
     bridge._start_ai_worker = lambda *_args, **_kwargs: None
     captured: list[list[dict]] = []
 
@@ -610,35 +477,27 @@ def test_attachment_slot_captures_clock_once_and_commits_deep_snapshot(monkeypat
         '[{"id":"synthetic-file","nested":{"value":1}}]',
     )
 
+    bridge._capture_life_received_at.assert_called_once_with()
     assert captured[0][0]["nested"]["value"] == 99
     assert "2026-08-07 10:00" in bridge._last_request_payload["message_with_time"]
     assert bridge.conversation_buffer[0][2] == "2026-08-07 10:00"
 
 
-def test_prepared_text_language_survives_setting_change_in_all_prompt_labels(monkeypatch) -> None:
-    bridge = WebBridge()
-    bridge.llm_client = object()
+def test_prepared_text_language_survives_setting_change_in_all_prompt_labels(offline_chat_bridge, monkeypatch) -> None:
+    bridge = offline_chat_bridge
     bridge.settings = {"ui_language": "en"}
     bridge.life_record_state.life_records_writable = False
     bridge.conversation_buffer = [("assistant", "Synthetic earlier reply.", "2026-08-07 09:50")]
     bridge._start_ai_worker = lambda *_args, **_kwargs: None
-    request = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="text",
-        message="Synthetic current request.",
-    )
+    request = _request(bridge, "Synthetic current request.")
     bridge.settings["ui_language"] = "ja"
-    monkeypatch.setattr(
-        chat_flow_module,
-        "resolve_prompt_language",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("prepared commit must not resolve language again")
-        ),
-    )
+    resolve_language = Mock(side_effect=AssertionError("준비된 요청의 언어를 다시 선택했습니다."))
+    monkeypatch.setattr(chat_flow_module, "resolve_prompt_language", resolve_language)
 
     bridge._dispatch_general_request(request)
 
     payload = bridge._last_request_payload
+    resolve_language.assert_not_called()
     assert payload["message_with_time"].startswith("[Current Time: 2026-08-07 10:00]")
     assert "[Message Time: 2026-08-07 09:50]" in payload["recent_memory_context"]
     assert "[ENE] Synthetic earlier reply." in payload["recent_memory_context"]
@@ -646,9 +505,8 @@ def test_prepared_text_language_survives_setting_change_in_all_prompt_labels(mon
     assert "現在" not in payload["memory_search_text"]
 
 
-def test_prepared_attachment_language_is_forwarded_to_memory_inputs() -> None:
-    bridge = WebBridge()
-    bridge.llm_client = object()
+def test_prepared_attachment_language_is_forwarded_to_memory_inputs(offline_chat_bridge) -> None:
+    bridge = offline_chat_bridge
     bridge.settings = {"ui_language": "en"}
     bridge.life_record_state.life_records_writable = False
     bridge._start_ai_worker = lambda *_args, **_kwargs: None
@@ -664,12 +522,7 @@ def test_prepared_attachment_language_is_forwarded_to_memory_inputs() -> None:
         }
 
     bridge._build_memory_search_inputs = build_inputs
-    request = bridge._prepare_chat_request(
-        received_at=NOW,
-        request_type="attachments",
-        message="Synthetic attachment request.",
-        attachments=[],
-    )
+    request = _request(bridge, "Synthetic attachment request.", request_type="attachments", attachments=[])
     bridge.settings["ui_language"] = "ja"
 
     bridge._dispatch_general_request(request)
@@ -732,162 +585,81 @@ def test_busy_attachment_management_slots_have_zero_side_effects(
     ("reroll_last_response", ()),
     ("edit_last_user_message", ("수정된 합성 요청",)),
 ])
-def test_busy_retry_entrypoints_reject_before_rollback(method_name, args) -> None:
-    bridge = WebBridge()
-    bridge.llm_client = object()
+def test_busy_retry_entrypoints_reject_before_rollback(offline_chat_bridge, method_name, args) -> None:
+    bridge = offline_chat_bridge
     bridge._last_request_payload = {"type": "text", "message_with_time": "synthetic"}
     bridge.life_record_state.phase = "auto_generating"
-    bridge._rollback_last_turn_pair_for_retry = lambda: (_ for _ in ()).throw(
-        AssertionError("rollback must not run")
-    )
+    bridge._rollback_last_turn_pair_for_retry = Mock()
 
     getattr(bridge, method_name)(*args)
 
+    bridge._rollback_last_turn_pair_for_retry.assert_not_called()
     assert bridge._last_request_payload == {
         "type": "text",
         "message_with_time": "synthetic",
     }
 
 
-class _WorkerSignal:
-    def __init__(self) -> None:
-        self.callbacks = []
+def test_general_worker_keeps_normal_reply_until_visible_response_finalizer(monkeypatch):
+    # 화면·동반 앱·UI 신호가 없는 호출자도 응답을 표시할 때까지 같은 작업을 유지한다.
+    class Chat(ChatFlowBridgeMixin):
+        _with_ene_thought_context = staticmethod(lambda text: text)
+        _with_tts_output_reminder = staticmethod(lambda text: text)
 
-    def connect(self, callback) -> None:
-        self.callbacks.append(callback)
-
-    def emit(self, *args) -> None:
-        for callback in list(self.callbacks):
-            callback(*args)
-
-
-class _Worker:
-    def __init__(self, *_args, **_kwargs) -> None:
-        self.response_ready = _WorkerSignal()
-        self.error_occurred = _WorkerSignal()
-        self.finished = _WorkerSignal()
-        self.started = False
-
-    def start(self) -> None:
-        self.started = True
-
-    def isRunning(self) -> bool:
-        return self.started
-
-    def wait(self) -> None:
-        raise AssertionError("GUI thread must not wait")
-
-
-def test_general_worker_keeps_normal_reply_until_visible_response_finalizer(monkeypatch) -> None:
-    monkeypatch.setattr(chat_flow_module, "AIWorker", _Worker)
-    state = LifeRecordBridgeState()
-    dummy = SimpleNamespace(
-        life_record_state=state,
-        worker=None,
-        llm_client=object(),
-        _with_ene_thought_context=lambda value: value,
-        _with_tts_output_reminder=lambda value: value,
-        _emit_request_pending_stage_changed=lambda _value: None,
-        _emit_request_pending_changed=lambda _value: None,
-        _on_response_ready=lambda *_args, **_kwargs: None,
-        _on_error=lambda *_args, **_kwargs: None,
-        _drain_queues_after_worker_finished=lambda: None,
-    )
-    dummy._begin_normal_reply_operation = lambda: (
-        ChatFlowBridgeMixin._begin_normal_reply_operation(dummy)
-    )
-    dummy._on_normal_reply_worker_finished = lambda operation_id, worker: (
-        ChatFlowBridgeMixin._on_normal_reply_worker_finished(dummy, operation_id, worker)
-    )
-    dummy._finish_normal_operation = lambda operation_id: (
-        ChatFlowBridgeMixin._finish_normal_operation(dummy, operation_id)
-    )
-    dummy._connect_worker_finished_drain = lambda operation_id=None: (
-        ChatFlowBridgeMixin._connect_worker_finished_drain(dummy, operation_id)
-    )
-
-    assert ChatFlowBridgeMixin._start_ai_worker(dummy, "synthetic") is True
+    monkeypatch.setattr(chat_flow_module, "AIWorker", FakeWorker)
+    bridge = Chat()
+    bridge.llm_client = object()
+    bridge.worker = None
+    state = bridge.life_record_state = LifeRecordBridgeState()
+    assert bridge._start_ai_worker("synthetic") is True
     operation_id = state.operation_id
     assert state.matches_operation(operation_id, "normal_reply") is True
 
-    dummy.worker.finished.emit()
+    bridge.worker.finished.emit()
 
     assert state.matches_operation(operation_id, "normal_reply") is True
-    dummy._finish_normal_operation(operation_id)
+    bridge._finish_normal_operation(operation_id)
     assert state.phase == "idle"
 
 
-@pytest.mark.parametrize("method_name,args", [
+TOOL_STARTS = [
     ("_start_diary_worker", ("합성 일기", "synthetic")),
     ("_start_note_worker", ("합성 노트", "synthetic")),
-])
-def test_tool_worker_construction_failure_releases_normal_reply(
-    monkeypatch,
-    method_name,
-    args,
-) -> None:
-    class FailingWorker:
-        def __init__(self, *_args, **_kwargs) -> None:
-            raise RuntimeError("synthetic worker construction failure")
+]
 
-    monkeypatch.setattr(chat_flow_module, "AIWorker", FailingWorker)
-    state = LifeRecordBridgeState()
+
+@pytest.mark.parametrize(("method", "args"), TOOL_STARTS)
+def test_tool_worker_construction_failure_releases_normal_reply(monkeypatch, method, args):
+    # 복구 메서드를 따로 제공하지 않는 호출자도 기본 단계로 복귀해야 한다.
+    monkeypatch.setattr(chat_flow_module, "AIWorker", Mock(side_effect=RuntimeError("synthetic failure")))
     dummy = SimpleNamespace(
-        life_record_state=state,
-        worker=None,
-        llm_client=object(),
-        diary_service=object(),
-        note_service=object(),
-        obsidian_manager=object(),
+        life_record_state=LifeRecordBridgeState(), worker=None, llm_client=object(),
+        diary_service=object(), note_service=object(), obsidian_manager=object(),
     )
 
-    with pytest.raises(RuntimeError, match="synthetic worker construction failure"):
-        getattr(ChatFlowBridgeMixin, method_name)(dummy, *args)
+    with pytest.raises(RuntimeError, match="synthetic failure"):
+        getattr(ChatFlowBridgeMixin, method)(dummy, *args)
 
-    assert state.phase == "idle"
+    assert dummy.life_record_state.phase == "idle"
 
 
-@pytest.mark.parametrize("flow", ["chat", "diary", "note"])
-@pytest.mark.parametrize("failure_stage", ["constructor", "start"])
-def test_worker_start_failure_restores_phase_pending_stage_and_reroll(
-    monkeypatch,
-    flow,
-    failure_stage,
-) -> None:
-    class FailingWorker:
-        def __init__(self, *_args, **_kwargs) -> None:
-            if failure_stage == "constructor":
-                raise RuntimeError("synthetic constructor failure")
-            self.response_ready = _WorkerSignal()
-            self.error_occurred = _WorkerSignal()
-            self.finished = _WorkerSignal()
-
-        def start(self) -> None:
-            raise RuntimeError("synthetic start failure")
-
-        def isRunning(self) -> bool:
-            return False
-
-    monkeypatch.setattr(chat_flow_module, "AIWorker", FailingWorker)
-    bridge = WebBridge()
-    bridge.llm_client = object()
-    bridge._with_ene_thought_context = lambda value: value
-    bridge._with_tts_output_reminder = lambda value: value
+@pytest.mark.parametrize(("method", "args"), [("_start_ai_worker", ("synthetic",)), *TOOL_STARTS])
+@pytest.mark.parametrize("stage", ["constructor", "start"])
+def test_worker_start_failure_restores_phase_pending_stage_and_reroll(offline_chat_bridge, monkeypatch, method, args, stage):
+    bridge = offline_chat_bridge
+    fail = Mock(side_effect=RuntimeError(f"synthetic {stage} failure"))
+    if stage == "constructor":
+        monkeypatch.setattr(chat_flow_module, "AIWorker", fail)
+    else:
+        monkeypatch.setattr(chat_flow_module.AIWorker, "start", fail)
     bridge._is_rerolling = True
-    stages = []
-    pending = []
-    reroll = []
+    stages, pending, reroll = [], [], []
     bridge.request_pending_stage_changed.connect(stages.append)
     bridge.request_pending_changed.connect(pending.append)
     bridge.reroll_state_changed.connect(reroll.append)
 
-    with pytest.raises(RuntimeError, match="synthetic"):
-        if flow == "chat":
-            bridge._start_ai_worker("synthetic")
-        elif flow == "diary":
-            bridge._start_diary_worker("synthetic diary", "synthetic")
-        else:
-            bridge._start_note_worker("synthetic note", "synthetic")
+    with pytest.raises(RuntimeError, match=f"synthetic {stage} failure"):
+        getattr(bridge, method)(*args)
 
     assert bridge.life_record_state.phase == "idle"
     assert bridge.life_record_state.pending_request is None
@@ -897,60 +669,34 @@ def test_worker_start_failure_restores_phase_pending_stage_and_reroll(
     assert reroll[-1] is False
 
 
-class _StatusManager:
-    def __init__(self) -> None:
-        self.calls = []
-
-    def set_status(self, *args) -> None:
-        self.calls.append(args)
-
-
-def test_busy_auto_entrypoints_have_zero_queue_status_and_capture_side_effects() -> None:
-    promise_manager = _StatusManager()
-    promise_started = []
-    promise = SimpleNamespace(
+@pytest.mark.parametrize(("kind", "enqueue"), [
+    ("promise", PromiseBridgeMixin._enqueue_due_promise),
+    ("proactive", ProactiveBridgeMixin._enqueue_due_proactive_conversation),
+])
+def test_busy_auto_entrypoints_have_zero_queue_status_and_worker_side_effects(kind, enqueue):
+    queue, manager, start = [], SimpleNamespace(set_status=Mock()), Mock()
+    dummy = SimpleNamespace(
         life_record_state=LifeRecordBridgeState(phase="auto_generating"),
-        worker=None,
-        promise_manager=promise_manager,
-        promise_run_queue=[],
-        _should_suppress_duplicate_promise_fire=lambda _payload: False,
-        _start_promise_ai_worker=lambda payload: promise_started.append(payload),
-        _life_operation_accepts_input=lambda: False,
-    )
-    PromiseBridgeMixin._enqueue_due_promise(promise, {"id": "synthetic-promise"})
-
-    proactive_manager = _StatusManager()
-    proactive_started = []
-    proactive = SimpleNamespace(
-        life_record_state=LifeRecordBridgeState(phase="auto_generating"),
-        worker=None,
-        proactive_manager=proactive_manager,
-        proactive_run_queue=[],
-        _should_suppress_duplicate_proactive_fire=lambda _payload: False,
-        _start_proactive_ai_worker=lambda payload: proactive_started.append(payload),
-        _life_operation_accepts_input=lambda: False,
-    )
-    ProactiveBridgeMixin._enqueue_due_proactive_conversation(
-        proactive,
-        {"id": "synthetic-proactive"},
+        worker=None, _life_operation_accepts_input=lambda: False,
+        **{f"{kind}_manager": manager, f"{kind}_run_queue": queue,
+           f"_should_suppress_duplicate_{kind}_fire": lambda _payload: False,
+           f"_start_{kind}_ai_worker": start},
     )
 
-    away_started = []
+    enqueue(dummy, {"id": f"synthetic-{kind}"})
+
+    assert queue == []
+    manager.set_status.assert_not_called()
+    start.assert_not_called()
+
+
+def test_busy_away_check_cannot_start_screen_capture():
     away = SimpleNamespace(
-        enable_away_nudge=True,
-        away_check_in_progress=False,
-        user_message_count=1,
-        last_user_message_at=NOW - timedelta(hours=2),
-        worker=None,
-        _life_operation_accepts_input=lambda: False,
-        _start_away_capture_pipeline=lambda: away_started.append("capture"),
+        enable_away_nudge=True, away_check_in_progress=False, user_message_count=1,
+        last_user_message_at=NOW - timedelta(hours=2), worker=None,
+        _life_operation_accepts_input=lambda: False, _start_away_capture_pipeline=Mock(),
     )
+
     AwayNudgeBridgeMixin._check_away_nudge_condition(away)
 
-    assert promise.promise_run_queue == []
-    assert promise_manager.calls == []
-    assert promise_started == []
-    assert proactive.proactive_run_queue == []
-    assert proactive_manager.calls == []
-    assert proactive_started == []
-    assert away_started == []
+    away._start_away_capture_pipeline.assert_not_called()

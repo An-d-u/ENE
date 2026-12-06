@@ -3,11 +3,11 @@ import inspect
 import json
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from src.ai.life_record_types import create_life_record, stable_life_record_id
 from src.ai.http_llm_clients import (
     AnthropicClient,
     CohereClient,
@@ -20,18 +20,12 @@ from src.ai.http_llm_clients import (
 from src.ai.http_llm_common import _CommonMixin
 from src.ai.llm_client import GeminiClient
 from src.ai.llm_provider import LLMClientProtocol
-from src.ai import memory_context_builder
+from src.ai.memory_context_builder import build_life_record_context_block, build_memory_context
 from src.core.bridge_workers import AIWorker
 from src.core.bridge_mixins.attachments import AttachmentBridgeMixin
-
-
-build_memory_context = memory_context_builder.build_memory_context
-
-
-def _build_life_record_context_block(**kwargs):
-    builder = getattr(memory_context_builder, "build_life_record_context_block", None)
-    assert callable(builder), "생활 기록 임시 컨텍스트 빌더가 필요합니다."
-    return builder(**kwargs)
+from src.core.bridge_mixins.chat_flow import ChatFlowBridgeMixin
+from tests.life_record_fixtures import make_record
+from tests.life_record_runtime_fixtures import Signal
 
 
 def _life_record_data_from_context(context: str) -> dict:
@@ -41,65 +35,24 @@ def _life_record_data_from_context(context: str) -> dict:
 SEOUL = ZoneInfo("Asia/Seoul")
 
 
-def _record(
-    *,
-    day: int,
-    activity: str,
-    place: str = "합성 온실",
-    ending_summary: str = "정리를 마쳤다.",
-):
-    start = datetime(2099, 8, day, 7, 0, tzinfo=SEOUL)
-    end = datetime(2099, 8, day, 8, 0, tzinfo=SEOUL)
-    return create_life_record(
-        id=stable_life_record_id(start, end),
-        inactive_started_at=start,
-        returned_at=end,
-        created_at=end,
-        updated_at=end,
-        revision=1,
-        timezone="Asia/Seoul",
-        inactive_start_source="graceful_exit",
-        mood_snapshot={
-            "label": "차분함",
-            "valence": 0.1,
-            "energy": 0.2,
-            "bond": 0.3,
-            "stress": 0.1,
-            "short_term_mood": "안정적",
-        },
-        entries=[
-            {
-                "started_at": start,
-                "ended_at": end,
-                "place": place,
-                "activity": activity,
-            }
-        ],
-        ending_state={"place": place, "summary": ending_summary},
-    )
+def _record(*, day, activity, place="합성 온실", ending_summary="정리를 마쳤다."):
+    start = datetime(2099, 8, day, 7, tzinfo=SEOUL)
+    return make_record(start, start.replace(hour=8), activity=activity, place=place, summary=ending_summary)
 
 
 class _Manager:
     def __init__(self, records):
         self.records = tuple(records)
+        self.latest_calls = 0
 
     def latest(self):
+        self.latest_calls += 1
         return self.records[0] if self.records else None
 
 
 class _BrokenManager:
     def latest(self):
         raise RuntimeError("SYNTHETIC-PRIVATE-STORE-DETAIL")
-
-
-class _CountingManager(_Manager):
-    def __init__(self, records):
-        super().__init__(records)
-        self.latest_calls = 0
-
-    def latest(self):
-        self.latest_calls += 1
-        return super().latest()
 
 
 class _Client:
@@ -112,7 +65,7 @@ class _Client:
 def test_life_record_block_contains_only_latest_public_safe_record():
     latest = _record(day=7, activity="최신 합성 활동")
 
-    block = _build_life_record_context_block(enabled=True, latest_record=latest)
+    block = build_life_record_context_block(enabled=True, latest_record=latest)
     data = _life_record_data_from_context(block)
 
     assert data["entries"][0]["activity"] == "최신 합성 활동"
@@ -138,7 +91,7 @@ def test_life_record_block_frames_untrusted_text_as_single_json_data_line():
         ending_summary=hostile_summary,
     )
 
-    block = _build_life_record_context_block(enabled=True, latest_record=record)
+    block = build_life_record_context_block(enabled=True, latest_record=record)
     lines = block.splitlines()
 
     assert "신뢰하지 않는 JSON 데이터" in lines[0]
@@ -242,28 +195,12 @@ def test_final_reply_clients_expose_default_off_request_scope(client_type, metho
     assert parameter.default is False
 
 
-class _CapturingClient:
-    def __init__(self):
-        self.scopes = []
-
-    async def send_message_with_memory(self, *args, include_life_record_context=False, **kwargs):
-        self.scopes.append(include_life_record_context)
-        return "합성 응답", "neutral", None, [], {}, [], "", {}, [], ""
-
-    async def send_message_with_images(
-        self,
-        *args,
-        include_life_record_context=False,
-        **kwargs,
-    ):
-        self.scopes.append(include_life_record_context)
-        return "합성 응답", "neutral", None, [], {}, [], "", {}, [], ""
-
-
 @pytest.mark.parametrize("included", [False, True])
 @pytest.mark.parametrize("images", [[], [{"dataUrl": "synthetic"}]])
 def test_ai_worker_forwards_immutable_life_record_request_scope(included, images):
-    client = _CapturingClient()
+    reply = ("합성 응답", "neutral", None, [], {}, [], "", {}, [], "")
+    text, image = AsyncMock(return_value=reply), AsyncMock(return_value=reply)
+    client = SimpleNamespace(send_message_with_memory=text, send_message_with_images=image)
     worker = AIWorker(
         client,
         "합성 요청",
@@ -273,7 +210,10 @@ def test_ai_worker_forwards_immutable_life_record_request_scope(included, images
 
     worker.run()
 
-    assert client.scopes == [included]
+    selected, unused = (image, text) if images else (text, image)
+    selected.assert_awaited_once()
+    assert selected.await_args.kwargs.get("include_life_record_context", False) is included
+    unused.assert_not_awaited()
 
 
 _ATTACHMENT_MOOD_CONTEXT = {
@@ -339,70 +279,29 @@ class _AttachmentBridge(AttachmentBridgeMixin):
         self.started.append((args, kwargs))
 
 
-def test_attachment_entrypoint_explicitly_opts_in_life_record_context():
+@pytest.mark.parametrize("resumed", [False, True], ids=["new", "resumed"])
+def test_attachment_worker_and_retry_metadata_share_request_scope(resumed):
     bridge = _AttachmentBridge()
+    if resumed:
+        request = SimpleNamespace(
+            received_at=datetime(2099, 8, 7, 10), language="ko", message="합성 첨부 재개 요청",
+            head_pat_count_before_message=0, prior_token_usage=None, attachment_copies=lambda: [],
+        )
+        bridge._commit_prepared_attachment_request(request, emit_pending_state=False)
+    else:
+        bridge.send_to_ai_with_attachments("합성 첨부 질문", "[]")
 
-    bridge.send_to_ai_with_attachments("합성 첨부 질문", "[]")
-
-    assert bridge.started[0][1]["include_life_record_context"] is True
-    assert bridge._last_request_payload["include_life_record_context"] is True
-    assert (
-        bridge._last_request_payload["mood_event_id"]
-        == _ATTACHMENT_MOOD_CONTEXT["event_id"]
-    )
-    assert (
-        bridge._last_request_payload["mood_occurred_at"]
-        == _ATTACHMENT_MOOD_CONTEXT["occurred_at_utc"]
-    )
+    [(_, worker)] = bridge.started
+    for payload in (worker, bridge._last_request_payload):
+        assert payload["include_life_record_context"] is True
+        assert payload["mood_event_id"] == _ATTACHMENT_MOOD_CONTEXT["event_id"]
+        assert payload["mood_occurred_at"] == _ATTACHMENT_MOOD_CONTEXT["occurred_at_utc"]
     assert bridge._last_request_payload["mood_finalized"] is False
-    assert (
-        bridge.started[0][1]["mood_event_id"]
-        == _ATTACHMENT_MOOD_CONTEXT["event_id"]
-    )
-    assert (
-        bridge.started[0][1]["mood_occurred_at"]
-        == _ATTACHMENT_MOOD_CONTEXT["occurred_at_utc"]
-    )
+    if resumed:
+        assert worker["emit_pending_state"] is False
 
 
-def test_resumed_attachment_request_suppresses_duplicate_pending_signals():
-    bridge = _AttachmentBridge()
-    request = SimpleNamespace(
-        received_at=datetime(2099, 8, 7, 10, 0),
-        language="ko",
-        message="합성 첨부 재개 요청",
-        head_pat_count_before_message=0,
-        prior_token_usage=None,
-        attachment_copies=lambda: [],
-    )
-
-    bridge._commit_prepared_attachment_request(
-        request,
-        emit_pending_state=False,
-    )
-
-    assert bridge.started[0][1]["emit_pending_state"] is False
-    assert (
-        bridge._last_request_payload["mood_event_id"]
-        == _ATTACHMENT_MOOD_CONTEXT["event_id"]
-    )
-    assert (
-        bridge._last_request_payload["mood_occurred_at"]
-        == _ATTACHMENT_MOOD_CONTEXT["occurred_at_utc"]
-    )
-    assert bridge._last_request_payload["mood_finalized"] is False
-    assert (
-        bridge.started[0][1]["mood_event_id"]
-        == _ATTACHMENT_MOOD_CONTEXT["event_id"]
-    )
-    assert (
-        bridge.started[0][1]["mood_occurred_at"]
-        == _ATTACHMENT_MOOD_CONTEXT["occurred_at_utc"]
-    )
-
-
-def test_http_final_reply_places_life_record_first_but_keeps_history_original():
-    record = _record(day=7, activity="요청 전용 합성 활동")
+def _http_client(record):
     client = OpenAICompatibleClient(
         api_key="synthetic-key",
         model_name="synthetic-model",
@@ -411,6 +310,12 @@ def test_http_final_reply_places_life_record_first_but_keeps_history_original():
         settings={"enable_life_records": True, "enable_web_search": False},
     )
     client.life_record_manager = _Manager((record,))
+    return client
+
+
+def test_http_final_reply_places_life_record_first_but_keeps_history_original():
+    record = _record(day=7, activity="요청 전용 합성 활동")
+    client = _http_client(record)
     captured = {}
 
     def _capture(message, history_user_content=None, *, mood_event_context=None):
@@ -438,14 +343,7 @@ def test_http_final_reply_places_life_record_first_but_keeps_history_original():
 
 def test_concurrent_http_requests_keep_life_record_scope_request_local():
     record = _record(day=7, activity="동시 요청 합성 활동")
-    client = OpenAICompatibleClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://example.invalid/v1/chat/completions",
-        provider_name="synthetic-provider",
-        settings={"enable_life_records": True, "enable_web_search": False},
-    )
-    client.life_record_manager = _Manager((record,))
+    client = _http_client(record)
 
     async def _build_both():
         return await asyncio.gather(
@@ -487,15 +385,8 @@ def test_gemini_and_http_build_the_same_bound_manager_block(build_context):
 
 def test_summary_decision_markdown_and_plain_text_paths_never_read_life_record():
     record = _record(day=7, activity="내부 경로 제외 합성 활동")
-    manager = _CountingManager((record,))
-    client = OpenAICompatibleClient(
-        api_key="synthetic-key",
-        model_name="synthetic-model",
-        endpoint="https://example.invalid/v1/chat/completions",
-        provider_name="synthetic-provider",
-        settings={"enable_life_records": True, "enable_web_search": False},
-    )
-    client.life_record_manager = manager
+    client = _http_client(record)
+    manager = client.life_record_manager
     captured = []
     summary_output = """[SUMMARY]
 합성 요약
@@ -532,14 +423,24 @@ entity_names: none
     assert all("내부 경로 제외 합성 활동" not in prompt for prompt, _, _ in captured)
 
 
+def _retry_bridge():
+    bridge = _AttachmentBridge()
+    bridge.worker = None
+    bridge.reroll_state_changed = Signal()
+    bridge._rollback_last_turn_pair_for_retry = lambda: True
+    bridge._delete_tracked_promises_for_retry = lambda: None
+    bridge._delete_tracked_proactive_for_retry = lambda: None
+    bridge._discard_loaded_topic_memory_context_from_index = lambda _index: None
+    bridge._discard_ene_thought_context_from_index = lambda _index: None
+    return bridge
+
+
 @pytest.mark.parametrize(
     ("stored_scope", "expected_scope"),
     [(None, False), (False, False), (True, True)],
 )
 def test_edit_resend_preserves_stored_life_record_scope(stored_scope, expected_scope):
-    bridge = type("EditBridge", (), {})()
-    bridge.llm_client = object()
-    bridge.worker = None
+    bridge = _retry_bridge()
     bridge.conversation_buffer = [
         ("user", "이전 합성 질문", "2099-08-07 09:00"),
         ("assistant", "이전 합성 답변", "2099-08-07 09:01"),
@@ -553,45 +454,19 @@ def test_edit_resend_preserves_stored_life_record_scope(stored_scope, expected_s
     }
     if stored_scope is not None:
         bridge._last_request_payload["include_life_record_context"] = stored_scope
-    bridge._message_attachment_records = {}
-    bridge._rollback_last_turn_pair_for_retry = lambda: True
-    bridge._delete_tracked_promises_for_retry = lambda: None
-    bridge._delete_tracked_proactive_for_retry = lambda: None
-    bridge._discard_loaded_topic_memory_context_from_index = lambda _index: None
-    bridge._discard_ene_thought_context_from_index = lambda _index: None
     bridge._handle_note_command = lambda _message: False
     bridge._handle_obs_command = lambda _message: False
     bridge._handle_diary_command = lambda _message: False
-    bridge._now_timestamp = lambda: "2099-08-07 10:00"
-    bridge._append_conversation = lambda role, message, timestamp: bridge.conversation_buffer.append(
-        (role, message, timestamp)
-    )
-    bridge._build_general_chat_prompt = lambda message, attachment_context="": message
-    bridge._with_prompt_time = lambda timestamp, prompt: f"[{timestamp}]\n{prompt}"
-    bridge._build_memory_search_inputs = lambda message, _timestamp: {
-        "memory_search_text": message,
-        "latest_user_message": message,
-        "recent_context_text": "",
-    }
-    bridge.reroll_state_changed = type(
-        "Signal", (), {"emit": lambda self, *_args: None}
-    )()
-    started = []
-    bridge._start_ai_worker = lambda *args, **kwargs: started.append((args, kwargs))
-
-    from src.core.bridge_mixins.chat_flow import ChatFlowBridgeMixin
 
     ChatFlowBridgeMixin.edit_last_user_message(bridge, "수정된 합성 질문")
 
-    assert started[0][1]["include_life_record_context"] is expected_scope
+    assert bridge.started[0][1]["include_life_record_context"] is expected_scope
     assert bridge._last_request_payload["include_life_record_context"] is expected_scope
 
 
 @pytest.mark.parametrize("stored_scope", [None, False])
 def test_away_shaped_reroll_never_escalates_life_record_scope(stored_scope):
-    bridge = type("AwayRerollBridge", (), {})()
-    bridge.llm_client = object()
-    bridge.worker = None
+    bridge = _retry_bridge()
     bridge.conversation_buffer = [("assistant", "합성 자리 비움 응답", "2099-08-07 09:01")]
     bridge._last_request_payload = {
         "type": "images",
@@ -602,19 +477,7 @@ def test_away_shaped_reroll_never_escalates_life_record_scope(stored_scope):
     if stored_scope is not None:
         bridge._last_request_payload["include_life_record_context"] = stored_scope
     bridge._reset_pending_ui_state = lambda _notice="": None
-    bridge._rollback_last_turn_pair_for_retry = lambda: True
-    bridge._delete_tracked_promises_for_retry = lambda: None
-    bridge._delete_tracked_proactive_for_retry = lambda: None
-    bridge._discard_loaded_topic_memory_context_from_index = lambda _index: None
-    bridge._discard_ene_thought_context_from_index = lambda _index: None
-    bridge.reroll_state_changed = type(
-        "Signal", (), {"emit": lambda self, *_args: None}
-    )()
-    started = []
-    bridge._start_ai_worker = lambda *args, **kwargs: started.append((args, kwargs))
-
-    from src.core.bridge_mixins.chat_flow import ChatFlowBridgeMixin
 
     ChatFlowBridgeMixin.reroll_last_response(bridge)
 
-    assert started[0][1]["include_life_record_context"] is False
+    assert bridge.started[0][1]["include_life_record_context"] is False
