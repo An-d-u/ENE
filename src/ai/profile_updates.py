@@ -9,8 +9,8 @@ _ACKNOWLEDGMENT = re.compile(r"(?:응|네|예|넵|ㅇㅇ|그래|맞아(?:요)?|�
 _NAME_SIGNS = "+#%&*/@\\_$"
 # 전각 ASCII와 활자체만 접어 단위 기호 한 글자가 여러 글자 근거로 늘어나지 않게 한다.
 _EVIDENCE_FORMS = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)} | str.maketrans("’‐‑", "'--")
-# 한글·가나·한자는 조사나 다음 낱말과 붙여 쓸 수 있다.
-_WORD_CHAR = r"[^ 가-힣ぁ-ゖァ-ヺー㐀-鿿]"
+# 조사·웃음, 가운뎃점 목록과 키:값의 경계에서는 낱말만 인용할 수 있다.
+_WORD_CHAR = r"[^ ·:ㅋㅎ가-힣ぁ-ゖァ-ヺー㐀-鿿]"
 
 
 def parse_memory_time(value):
@@ -33,7 +33,10 @@ def _evidence_text(value):
             before = text[index - 1] if index else ""
             in_name = (
                 char == "." and after.isascii() and after.isalnum()
-                or char == "-" and after.isalnum() and not (before.isalpha() and after.isalpha())
+                or char == "-" and (
+                    after.isalnum() and not (before.isalpha() and after.isalpha())
+                    or before.isascii() and before.isalnum() and not (after.isascii() and after.isalnum())
+                )
                 or char in ":'·・" and before.isalnum() and after.isalnum()
             )
             if not in_name:
@@ -60,7 +63,8 @@ def iter_user_evidence(evidence, messages):
     if re.fullmatch(_WORD_CHAR, words[0][0]):
         pattern = rf"(?<!{_WORD_CHAR})" + pattern
     if re.fullmatch(_WORD_CHAR, words[-1][-1]):
-        pattern += rf"(?!{_WORD_CHAR})"
+        # 영문 소유격이 완성된 곳에서는 기본 이름만 인용해도 된다.
+        pattern += rf"(?=(?:'s)?(?!{_WORD_CHAR}))"
     fragment = re.compile(pattern)
     for message in messages or []:
         role = message.get("role") if isinstance(message, dict) else getattr(message, "role", "")
