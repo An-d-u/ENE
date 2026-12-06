@@ -1,9 +1,11 @@
 from dataclasses import FrozenInstanceError, fields, replace
+import json
 
 import pytest
 import requests
 
 import src.ai.response_pipeline as response_pipeline
+from src.ai.mood_policy import apply_urgent_footer
 from src.ai.response_pipeline import FinalResponseResult, ResponseAttempt
 from src.ai.response_protocol import (
     InvalidFinalResponseError,
@@ -783,3 +785,20 @@ def test_urgent_fallback_repairs_translation_only_for_the_new_visible_reply(stan
     assert "currently safe" in result.payload[0]
     assert result.payload[2] == expected_tts
     assert stale not in result.payload
+
+
+@pytest.mark.parametrize(("fields", "tts_language", "already_safe"), [
+    ({}, "ko", False), ({"mood_analysis": {"event": {}}}, "ja", False), ({}, "ja", True),
+])
+def test_urgent_retry_without_usable_analysis_delivers_only_fallback(fields, tts_language, already_safe):
+    fallback = apply_urgent_footer("지금은 안전을 우선하겠습니다.", "ko")
+    second = {"reply": fallback if already_safe else REPLY, "tts_text": "이전 원고", **fields}
+    request = RecordingRequester(mood_response("urgent", "distance"), provider_response(json.dumps(second)),
+                                 repair_response(tts_text="合成音声"))
+    result = request.run(mood_requirements(tts_language=tts_language, require_tts_text=True))
+
+    assert result.payload[0] == fallback and result.payload[10] is None
+    assert result.payload[2] == (fallback if tts_language == "ko" else "合成音声")
+    assert request.phases == ["primary", "policy_regenerate"] + ([] if tts_language == "ko" else ["repair"])
+    if tts_language != "ko":
+        assert result.attempts[-1].preserved_reply == fallback

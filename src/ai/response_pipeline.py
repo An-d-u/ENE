@@ -218,8 +218,8 @@ def execute_final_response(
         if has_valid_response_payload(payload):
             assert payload is not None
             analysis = payload[10]
+            snapshot: Mapping[object, object] = {}
             if analysis is not None:
-                snapshot: Mapping[object, object] = {}
                 preview_available = False
                 if mood_preview is not None:
                     try:
@@ -237,6 +237,7 @@ def execute_final_response(
                     if isinstance(current_snapshot, Mapping):
                         snapshot = current_snapshot
 
+            if analysis is not None or policy_regeneration_used:
                 decision = validate_mood_policy(
                     payload,
                     snapshot,
@@ -251,7 +252,7 @@ def execute_final_response(
                     policy_error_code = decision.error_code
                     continue
                 decision_payload = decision.payload
-                if decision_payload[0] != payload[0]:
+                if decision.action == "urgent_fallback" or decision_payload[0] != payload[0]:
                     synchronized_payload = list(decision_payload)
                     synchronized_payload[2] = (
                         decision_payload[0]

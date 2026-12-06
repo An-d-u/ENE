@@ -249,6 +249,12 @@ def _replace_reply(payload: Sequence[object], reply: str) -> LLM_RESPONSE_TUPLE:
     return (reply, *payload[1:])  # type: ignore[return-value]
 
 
+def _urgent_fallback(payload: LLM_RESPONSE_TUPLE, language: str, error_code: str) -> MoodPolicyDecision:
+    key = _language_key(language)
+    reply = apply_urgent_footer(_URGENT_FALLBACKS[key], key)
+    return MoodPolicyDecision("urgent_fallback", _replace_reply(payload, reply), error_code)
+
+
 def _clamp_stance(payload: Sequence[object], stance: str) -> LLM_RESPONSE_TUPLE:
     source = cast(Mapping[str, object], payload[10])
     source_event = cast(Mapping[str, object], source["event"])
@@ -277,10 +283,13 @@ def validate_mood_policy(
         return MoodPolicyDecision(action, payload, "mood_analysis_policy_invalid")
 
     analysis = payload[10]
-    if analysis is None:
+    if analysis is None and not retry_used:
         return MoodPolicyDecision("accept", payload)
     if not _valid_analysis(analysis):
         without_analysis = (*payload[:10], None)
+        if retry_used:
+            # 앞선 긴급 판정은 재시도 응답에서 분석을 생략해도 유지한다.
+            return _urgent_fallback(without_analysis, language, "mood_analysis_policy_invalid")
         return MoodPolicyDecision("clamp", without_analysis, "mood_analysis_policy_invalid")
 
     risk_class = analysis["risk_class"]
@@ -300,13 +309,7 @@ def validate_mood_policy(
         if not retry_used:
             return MoodPolicyDecision("retry", payload, error_code)
         clamped = _clamp_stance(payload, "cooperative")
-        language_key = _language_key(language)
-        fallback_reply = apply_urgent_footer(_URGENT_FALLBACKS[language_key], language_key)
-        return MoodPolicyDecision(
-            "urgent_fallback",
-            _replace_reply(clamped, fallback_reply),
-            error_code,
-        )
+        return _urgent_fallback(clamped, language, error_code)
     if risk_class == "concern":
         return MoodPolicyDecision("clamp", _clamp_stance(payload, "cooperative"), error_code)
     return MoodPolicyDecision("clamp", _clamp_stance(payload, default_stance(snapshot)), error_code)
