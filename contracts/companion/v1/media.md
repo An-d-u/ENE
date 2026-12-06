@@ -63,6 +63,7 @@ UUID는 기존 계약 검사기를 재사용하고 숫자는 boolean과 구분�
 - 준비된 스냅샷의 선택 필드 `response_motion`은 현재 모델의 PC 저장값을 전달한다. `mode`는 `classic/accent`, `preset`은 `standard/restrained/lively/gentle`, `enabled`는 감정 동작 사용 여부다. `head/body`와 `gestureHead/gestureBody`는 감정 동작과 응답 제스처의 고개·몸통 강도(0~2), `repeatLimit`는 최대 추가 반복(0~3)이다. `emotionOverrides`에는 현재 모델의 공개 표정에 직접 지정한 동작 ID 또는 `none`만 담는다. 지정하지 않은 표정은 APK 내 자동 연결표를 따른다. 필드가 없는 구형 PC에 연결하면 기존 방식으로 재생한다.
 - 준비된 스냅샷에는 최상위 선택 필드 `emotion_motion_overlap_percent`(0~100 정수)를 함께 보낼 수 있다. 응답 제스처와 겹칠 때 남길 감정 동작의 비율이며 기본값은 28이다. 이전 앱은 이 필드를 건너뛴다.
 - 복원하는 표정과 쓰다듬기에는 응답용 감정 동작을 시작하지 않는다. 휴대폰에서 이 설정을 수정하는 patch는 제공하지 않는다.
+- 모델의 `FileReferences`에서 Moc, Textures, Physics, Pose, Expressions, Motions만 읽어 해시 참조로 바꾼다. MotionSync 등 다른 키는 열거나 앱에 보내지 않는다. 모션 그룹은 공백·점·@가 포함된 이름을 보존한다. 제어문자, 경로 구분자, `.`·`..` 및 프로토타입 예약 이름은 거부한다.
 - `assets` 원소는 `{id, sha256, size, mime}`. `parameter_catalog`는 최대 256개 `{id,min,max,default}`이고 표시 문자열도 길이 128 이내다. 순서 변화가 버전을 바꾸지 않도록 정렬한다. 모델 경로나 표시 이름은 포함하지 않는다.
 - `GET /companion/v1/character/assets/{asset_id}`: 현재 manifest에 있는 자산만 제공한다. 자산 ID는 원본 바이트 SHA-256, 전달 해시는 안전한 참조로 변환한 뒤 계산한다. JSON 내 파일 참조는 같은 자산 묶음의 ID 상대 경로로 바꾸고 원래 파일명을 보내지 않는다. 지원하지 않는 선택적 Sound 참조는 제거하고 그 음향 파일은 전달하지 않는다.
 

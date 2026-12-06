@@ -68,8 +68,10 @@ def synthetic_model(root, references=None):
         "Textures": ["texture.png"],
         "Expressions": [{"Name": "bright", "File": "face.exp3.json"}],
         "Motions": {
-            "Idle": [{"File": "motion.motion3.json", "Sound": "not-transferred.wav"}]
+            "Idle": [{"File": "motion.motion3.json", "Sound": "not-transferred.wav"}],
+            "Tap.Body @2": [{"File": "motion.motion3.json"}],
         },
+        "MotionSync": "shape.motionsync3.json", "EditorPreview": {"Files": ["preview.png"]},
     }
     model = root / "shape.model3.json"
     model.write_text(
@@ -78,13 +80,20 @@ def synthetic_model(root, references=None):
     return model
 
 
-def test_bundle_rewrites_only_safe_references_and_drops_sound(tmp_path):
-    bundle = build_bundle(synthetic_model(tmp_path))
+def test_bundle_rewrites_only_safe_references_and_drops_sound(tmp_path, monkeypatch):
+    path = synthetic_model(tmp_path)
+    original_open = Path.open
+    def checked_open(file, *args, **kwargs):
+        assert file.name not in {"preview.png", "shape.motionsync3.json"}
+        return original_open(file, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", checked_open)
+    bundle = build_bundle(path)
     payload = json.loads(bundle.asset(bundle.entry_asset_id).body)
     refs = payload["FileReferences"]
     assert refs["Moc"] != "shape.moc3"
     assert refs["Textures"][0] != "texture.png"
     assert "Sound" not in refs["Motions"]["Idle"][0]
+    assert {"MotionSync", "EditorPreview"}.isdisjoint(refs)
     assert len(bundle.assets) == 5
     assert bundle.expression_ids == ("bright", "normal")
     assert all(len(asset.id) == len(asset.sha256) == 64 for asset in bundle.assets)
@@ -93,6 +102,20 @@ def test_bundle_rewrites_only_safe_references_and_drops_sound(tmp_path):
         for item in bundle.descriptors()
     )
     assert "MOC3" not in repr(bundle)
+
+
+@pytest.mark.parametrize(
+    "group",
+    ["", " ", ".", "..", "A/B", r"A\B", "A:B", "A\tB", "A\x7fB", "A\x85B",
+     "__proto__", "constructor", "prototype", "가" * 43],
+)
+def test_motion_groups_reject_invalid_identifiers(tmp_path, group):
+    path = synthetic_model(tmp_path, {
+        "Moc": "shape.moc3", "Textures": ["texture.png"],
+        "Motions": {group: [{"File": "motion.motion3.json"}]},
+    })
+    with pytest.raises(AssetError):
+        build_bundle(path)
 
 
 @pytest.mark.parametrize(
@@ -190,7 +213,7 @@ def test_extra_emotions_stay_inside_selected_root_and_unknown_fields_do_not_leav
         build_bundle(path, emotions=("../escape",))
 
 
-def test_cancellation_invalid_json_and_unknown_reference_fail_closed(tmp_path):
+def test_cancellation_and_missing_required_textures_fail_closed(tmp_path):
     path = synthetic_model(tmp_path)
     cancel = threading.Event()
     cancel.set()
@@ -200,7 +223,7 @@ def test_cancellation_invalid_json_and_unknown_reference_fail_closed(tmp_path):
         '{"Version":3,"FileReferences":{"Moc":"shape.moc3","NewExternalFile":"outside"}}',
         encoding="utf-8",
     )
-    with pytest.raises(AssetError):
+    with pytest.raises(AssetError, match="invalid_texture"):
         build_bundle(path)
 
 

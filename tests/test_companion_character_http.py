@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 
 from aiohttp import web
 import pytest
@@ -63,6 +64,7 @@ def test_manifest_and_assets_need_live_negotiated_connection(tmp_path):
                 assert response.headers["Cache-Control"] == "no-store"
                 snapshot = await response.json()
                 assert snapshot["model_version"] == bundle.model_version
+                assert snapshot["assets"] == bundle.descriptors()
             for asset in bundle.assets:
                 async with client.get(
                     base + "/character/assets/" + asset.id, headers=headers
@@ -70,10 +72,14 @@ def test_manifest_and_assets_need_live_negotiated_connection(tmp_path):
                     assert response.status == 200
                     assert response.headers["Content-Type"] == asset.mime
                     assert int(response.headers["Content-Length"]) == asset.size
-                    assert (
-                        hashlib.sha256(await response.read()).hexdigest()
-                        == asset.sha256
-                    )
+                    body = await response.read()
+                    assert hashlib.sha256(body).hexdigest() == asset.sha256
+                    if asset.id == snapshot["entry_asset_id"]:
+                        refs = json.loads(body)["FileReferences"]
+                        assert "MotionSync" not in refs
+                        assert refs["Motions"]["Tap.Body @2"][0]["File"] in {
+                            item["id"] for item in snapshot["assets"]
+                        }
             state.unavailable("unsupported")
             async with client.get(
                 base + "/character/assets/" + bundle.entry_asset_id, headers=headers
