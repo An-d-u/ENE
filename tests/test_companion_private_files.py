@@ -1,9 +1,11 @@
 """시험 소유 임시 폴더 안에서만 OS 접근 제한과 원자 보관을 검증한다."""
 
+from contextlib import nullcontext
 import json
 import os
 import stat
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -87,7 +89,7 @@ def test_file_names_cannot_escape_protected_directory(tmp_path, name):
     assert list(folder.path.iterdir()) == []
 
 
-def test_temporary_key_file_is_removed_on_success_and_failure(tmp_path):
+def test_temporary_key_file_is_removed_on_success_and_failure(tmp_path, monkeypatch):
     from src.core.companion.private_files import PrivateDirectory
 
     folder = PrivateDirectory(tmp_path / "tls")
@@ -99,6 +101,14 @@ def test_temporary_key_file_is_removed_on_success_and_failure(tmp_path):
         with folder.temporary_file(b"synthetic") as failed:
             raise RuntimeError("가상 로더 실패")
     assert not failed.exists()
+    if os.name == "nt":
+        def fail_transfer(_handle, _flags):
+            raise OSError("가상 핸들 변환 실패")
+
+        monkeypatch.setattr("msvcrt.open_osfhandle", fail_transfer)
+        with pytest.raises(OSError, match="가상 핸들 변환 실패"), folder.temporary_file(b"synthetic"):
+            pytest.fail("파일이 열리면 안 됨")
+        assert list(folder.path.iterdir()) == []
 
 
 def test_atomic_failure_preserves_old_bytes_and_removes_staging_file(tmp_path):
@@ -162,22 +172,128 @@ def test_cleanup_only_removes_recognized_owned_temporary_files(tmp_path):
     assert folder.read("keep.pem") == b"preserve"
 
 
-def test_directory_symlink_is_rejected_without_touching_target(tmp_path):
+@pytest.mark.parametrize("junction", [False, True] if os.name == "nt" else [False])
+def test_directory_link_is_rejected_without_touching_target(tmp_path, junction):
     from src.core.companion.private_files import PrivateDirectory, PrivateFileError
 
     target = PrivateDirectory(tmp_path / "tls")
     target.atomic_write("keep.json", b"preserve")
     link = tmp_path / "link"
+    if junction:
+        import _winapi
+
+        _winapi.CreateJunction(str(target.path), str(link))
+    else:
+        try:
+            link.symlink_to(target.path, target_is_directory=True)
+        except OSError:
+            pytest.skip("현재 시험 계정에 심볼릭 링크 생성 권한 없음")
     try:
-        link.symlink_to(target.path, target_is_directory=True)
-    except OSError:
-        pytest.skip("현재 시험 계정에 심볼릭 링크 생성 권한 없음")
-    try:
-        with pytest.raises(PrivateFileError, match="tls_storage_unsafe"):
-            PrivateDirectory(link)
+        if junction:
+            from src.core.companion.windows_private_files import reparse_tag
+
+            assert reparse_tag(link) == stat.IO_REPARSE_TAG_MOUNT_POINT
+            assert reparse_tag(target.path) == reparse_tag(tmp_path / "missing") == 0
+        for path in (link, link / "child"):
+            with pytest.raises(PrivateFileError, match="tls_storage_unsafe"):
+                PrivateDirectory(path)
+        assert not (target.path / "child").exists()
         assert target.read("keep.json") == b"preserve"
     finally:
-        link.unlink()
+        link.rmdir() if junction else link.unlink()
+
+
+@pytest.mark.parametrize(("marked", "tag", "native_tag", "accepted"), [
+    ("parent", 0x9000F01A, None, True), ("parent", 0x9000001C, None, True),
+    ("parent", 0xA0001234, None, False), ("parent", 0, None, False),
+    ("parent", 0, 0x9000001A, True), ("parent", 0, 0xA0000003, False),
+    ("tls", 0x9000001A, None, False), ("file", 0x9000001A, None, False),
+])
+def test_reparse_metadata_is_accepted_only_for_non_link_ancestors(
+    tmp_path, monkeypatch, marked, tag, native_tag, accepted
+):
+    from src.core.companion.private_files import PrivateDirectory, PrivateFileError
+
+    folder = PrivateDirectory(tmp_path / "tls")
+    folder.atomic_write("identity.json", b"synthetic")
+    marked_path = {"parent": tmp_path, "tls": folder.path, "file": folder.path / "identity.json"}[marked]
+    lstat = type(tmp_path).lstat
+    if native_tag is not None:
+        if os.name != "nt":
+            pytest.skip("Windows 원본 태그 조회")
+        from src.core.companion import windows_private_files as win
+
+        monkeypatch.setattr(win, "reparse_tag", lambda path: native_tag if path == marked_path else 0)
+
+    def metadata(path):
+        info = lstat(path)
+        if path == marked_path:
+            return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink,
+                                   st_file_attributes=0x400, st_reparse_tag=tag)
+        return info
+
+    monkeypatch.setattr(type(tmp_path), "lstat", metadata)
+    if accepted:
+        assert PrivateDirectory(folder.path).read("identity.json") == b"synthetic"
+    else:
+        with pytest.raises(PrivateFileError, match="tls_storage_unsafe"):
+            PrivateDirectory(folder.path).read("identity.json")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 전용 DACL")
+@pytest.mark.parametrize(("directory", "lock", "identity", "accepted"), [
+    ("(A;;0x1000a3;;;{user})", None, "(A;;0x110089;;;{user})", True),
+    ("(A;OICI;0x1301bf;;;{user})(A;OIIO;FR;;;SY)(A;CI;FR;;;BA)", None, None, True),
+    (None, "(A;ID;FR;;;{user})(A;;FW;;;{user})(A;;FR;;;BA)", "(A;;FR;;;{user})", True),
+    ("(A;ID;GRGWGX;;;{user})", None, "(A;OI;GRSD;;;{user})", True),
+    ("(A;;0x1200a3;;;{user})", None, "(A;;FRFW;;;{user})", False),
+    ("(A;;FR;;;{user})(A;OIIO;FA;;;{user})", None, None, False),
+    ("(A;;FA;;;{user})(A;OIIO;FR;;;WD)", None, None, False),
+    (None, "(A;;FR;;;{user})(A;;FA;;;BA)", None, "admin"),
+    (None, "(A;;FA;;;BA)", None, False),
+    (None, "(A;;FA;;;SY)", None, False),
+    (None, "(D;;FW;;;BA)(A;;FA;;;{user})", None, False),
+])
+def test_existing_windows_private_permissions(tmp_path, monkeypatch, directory, lock, identity, accepted):
+    import ctypes
+    import msvcrt
+
+    from src.core.companion import windows_private_files as win
+    from src.core.companion.private_files import PrivateDirectory, PrivateFileError
+
+    folder = tmp_path / "tls"
+    for name, aces, data in (("", directory, None), ("identity.lock", lock, b"\0"),
+                             ("identity.json", identity, b"before")):
+        # 임시 시험 객체 생성 시 NTFS에 직접 ACL을 지정하고 이후 재개 경로를 검사한다.
+        descriptor = win.P()
+        sddl = ("O:{user}D:P" + (aces or "(A;;FA;;;{user})")).format(user=win._current_sid())
+        assert win._parse_sd(sddl, 1, ctypes.byref(descriptor), None)
+        try:
+            attrs = win._SecurityAttributes(ctypes.sizeof(win._SecurityAttributes), descriptor, False)
+            if not name:
+                assert win._mkdir(str(folder), ctypes.byref(attrs))
+                if directory and not accepted and identity is None:
+                    break
+            else:
+                handle = win._create_file(str(folder / name), 0x40000000, 3, ctypes.byref(attrs), 1, 0x80, None)
+                assert handle != win.P(-1).value
+                with os.fdopen(msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY), "wb") as stream:
+                    stream.write(data)
+        finally:
+            win._free(descriptor)
+    if accepted == "admin":
+        # 호스트의 관리자 토큰 유무와 별도로, 활성 그룹이 보충하는 권한을 검사한다.
+        with monkeypatch.context() as enabled:
+            enabled.setattr(
+                win, "_token_member", lambda sid: win._sid_string(sid) == "S-1-5-32-544"
+            )
+            win.verify_private(folder / "identity.lock", directory=False)
+        accepted = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    with nullcontext() if accepted else pytest.raises(PrivateFileError, match="tls_storage_unsafe"):
+        with PrivateDirectory(folder).lease() as reopened:
+            assert reopened.read("identity.json") == b"before"
+            reopened.atomic_write("identity.json", b"after")
+            assert reopened.read("identity.json") == b"after"
 
 
 def test_two_owners_cannot_use_the_identity_directory_concurrently(tmp_path):

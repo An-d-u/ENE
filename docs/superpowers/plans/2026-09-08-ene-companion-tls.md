@@ -75,8 +75,8 @@ assert identity.leaf_not_after <= identity.ca_not_after
 
 진행 기록: 보호 파일의 첫 14개 시험 실패→14개 통과, 신원 보관·단독 소유 추가 후 11개 실패→구현 후 통과를 확인했다. 최종 T1/T2/기존 등록 집중 시험은 74개 통과·1개 건너뜀이다. Windows 실제 DACL 및 OS 파일 잠금을 검증했다. 심볼릭 링크 생성은 시험 계정 권한 부족으로 건너뛰었고 POSIX 분기는 이 Windows 호스트에서 실행하지 않았다. 동시 ENE 실행이 신원을 덮어쓰지 않도록 보관 소유 기간 내내 `identity.lock`을 OS 배타 잠금하며 잠금 파일은 교체·삭제하지 않는다. 초기화 중단 표식(증가한 세대·빈 지문)은 재시작에도 옛 CA를 채택하지 않는다. 네트워크 인증 경로 전환은 T3에서 진행한다.
 
-- [x] `test_companion_private_files.py`에서 생성 시 제한된 권한, 기존 과도한 권한 거절, 링크/재분석 지점 거절, 원자 저장 실패 전후, 임시 키 파일 정리를 작성한다. Windows 실제 API·POSIX 실제 mode를 각 OS에서 시험하며 운영체제를 속이는 광범위 mock은 사용하지 않는다.
-- [x] `python -m pytest tests/test_companion_private_files.py -q`의 실패를 확인한 뒤 보호 파일 래퍼를 구현한다. Windows는 보안 속성을 넣어 디렉터리를 생성하고 현재 SID/SYSTEM 두 ACE·보호 DACL·소유자를 확인한다. 디렉터리 안 파일도 쓰기 전 권한을 제한하며 다른 사용자의 기존 폴더를 수리한다며 접근권을 넓히지 않는다.
+- [x] `test_companion_private_files.py`에서 생성 시 제한된 권한, 기존 과도한 권한 거절, 경로를 바꾸지 않는 상위 재분석 태그 허용, 링크·접합점·다중 하드 링크 파일 차단, 원자 저장 실패 전후, 임시 키 파일 정리를 검사한다. 권한은 각 운영체제의 실제 파일로 시험한다.
+- [x] `python -m pytest tests/test_companion_private_files.py -q`로 보호 파일 래퍼를 검증한다. Windows는 폴더와 파일을 현재 SID/SYSTEM의 보호 DACL로 생성한다. 기존 객체는 현재 SID 소유·사용자 허용 항목·보호 DACL을 요구하고 현재 토큰의 작업 권한을 확인한다. 추가 허용 주체는 SYSTEM과 기본 Administrators뿐이며 기존 접근권을 자동으로 변경하지 않는다.
 - [x] `test_companion_tls_storage.py`와 기존 storage 시험에 재시작 동일 CA, 손상·개인키 불일치·루트 누락·지문 불일치·구형 등록·저장 결과 불명확을 추가하고 실패를 확인한다.
 - [x] 등록 레코드에 선택 `ca_sha256`을 추가한다. `TlsIdentityStore`는 등록 파일 옆의 `companion_tls/identity.json`에 버전·PC ID·CA/서버 인증서·키를 하나의 제한된 크기 레코드로 원자 보관한다. 등록이 없는 첫 실행만 자동 생성하며 기존 지문/등록에 키가 없거나 구형 토큰이면 `tls_repair_required`다. 새 페어링 지문 결합 및 구형 토큰 네트워크 거절은 T3에서 필수 적용한다.
 - [x] 로컬 초기화는 먼저 등록 세대를 증가시키고 토큰 폐기·CA 지문 비우기를 내구 확인한 뒤 새 신원을 저장하고 새 지문을 결합한다. 어느 단계에서 실패해도 기존 토큰을 새 CA에 결합하지 않는다. 초기화 함수는 네트워크 API가 아니며 T3의 로컬 UI만 호출한다.

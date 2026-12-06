@@ -49,12 +49,20 @@ def test_response_limit_and_status_cannot_smuggle_text():
 
 
 def test_summary_is_available_with_thoughts_off_only_for_the_current_message(display):
+    from src.ai.response_protocol import ResponseMode
+    from src.ai.visual_summary import extract_visual_summary
+    from src.core.screen_frame import ScreenFrame
+
     owner, bridge, answer, user = display
-    owner.chat_state.pc_messages[answer.id]["visual_summary"] = "합성 타일은 삼각형이다."
+    frame = ScreenFrame(b"synthetic", lambda: True, source="후면 카메라")
+    tiles = "🟦" * 500
+    _, frame.visual_summary = extract_visual_summary(json.dumps({"visual_summary": tiles}), ResponseMode.JSON_OBJECT)
+    owner.chat_state.pc_messages[answer.id]["visual_summary"] = frame.summary_note()
     bridge.settings_changed(False)
     result = bridge.response(wire(message_id=answer.id))
     assert result["status"] == "empty" and result["text"] == ""
-    assert result["visual_summary"] == "합성 타일은 삼각형이다."
+    decoded = decode_message(json.dumps(wire("thought_response", **result)))
+    assert decoded.fields["visual_summary"] == f"후면 카메라 · {frame.captured_at}\n{tiles}"
     for invalid in [wire(message_id=user.id), wire(message_id=answer.id, conversation_revision=1)]:
         assert not bridge.response(invalid).get("visual_summary")
 

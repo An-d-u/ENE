@@ -16,10 +16,19 @@ class PrivateFileError(OSError):
         super().__init__(code)
 
 
-def _no_link(path, *, directory):
+def _no_link(path, *, directory, ancestor=False):
     info = path.lstat()
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+    if stat.S_ISLNK(info.st_mode):
         raise PrivateFileError("tls_storage_unsafe")
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        tag = getattr(info, "st_reparse_tag", 0) or 0
+        if ancestor and not tag and os.name == "nt":
+            from .windows_private_files import reparse_tag
+
+            tag = reparse_tag(path)
+        # 0~2와 비트 16~27은 예약 값이다. 비트 29는 심볼릭 링크·접합점 등 이름 대체를 뜻한다.
+        if not ancestor or tag <= 2 or tag & 0x2FFF0000:
+            raise PrivateFileError("tls_storage_unsafe")
     expected = stat.S_ISDIR if directory else stat.S_ISREG
     if not expected(info.st_mode) or (not directory and info.st_nlink != 1):
         raise PrivateFileError("tls_storage_unsafe")
@@ -46,7 +55,7 @@ class PrivateDirectory:
         self.path = Path(path).absolute()
         try:
             for parent in reversed(self.path.parents):
-                _no_link(parent, directory=True)
+                _no_link(parent, directory=True, ancestor=True)
             if not self.path.exists():
                 if os.name == "nt":
                     from .windows_private_files import create_directory
@@ -130,20 +139,15 @@ class PrivateDirectory:
 
     def _new_file(self, name, payload):
         path = self._target(name)
-        descriptor = os.open(
-            path,
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
-        try:
-            if os.name == "nt":
-                from .windows_private_files import protect_new_file
+        if os.name == "nt":
+            from .windows_private_files import create_file
 
-                protect_new_file(path)
+            descriptor = create_file(path)
+        else:
+            descriptor = os.open(
+                path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
+            )
+        try:
             _verify_permissions(path, directory=False)
             with os.fdopen(descriptor, "wb") as stream:
                 descriptor = None

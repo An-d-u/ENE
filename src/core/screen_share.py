@@ -7,6 +7,7 @@ from ctypes import wintypes as wt
 from dataclasses import dataclass, field
 import os
 import sys
+from threading import Lock
 
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QGuiApplication, QImage, QWindow
@@ -136,15 +137,25 @@ class _Windows:
 class _SessionEvents(QWidget):
     """GUI가 바쁘거나 절전 중에 폴링이 멈춰도 이전 세션을 무효화한다."""
 
-    def __init__(self, api, invalidate):
+    def __init__(self, api, invalidate, session_change):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
-        self.api, self.invalidate = api, invalidate
+        self.api, self.invalidate, self.session_change = api, invalidate, session_change
         self._hooks = []
         self.hwnd = int(self.winId())
         if not api.register(self.hwnd, 0):
             self.deleteLater()
             raise RuntimeError("Windows 세션 상태를 감시할 수 없습니다.")
+        # UAC 전환은 세션 잠금 메시지가 아니다. 짧은 데스크톱 전환도 이전 프레임을 폐기한다.
+        @api.event_proc
+        def desktop_switched(*_):
+            if self.session_change:
+                self.session_change("desktop", None)
+
+        self._desktop_switched = desktop_switched
+        hook = api.hook(0x0020, 0x0020, None, desktop_switched, 0, 0, 0)
+        if hook:
+            self._hooks.append(hook)
 
     def watch(self, target, minimized):
         # 선택한 소유 스레드에서 발생한 창 파괴와 최소화 시작만 GUI 스레드로 받는다.
@@ -165,15 +176,17 @@ class _SessionEvents(QWidget):
 
     def nativeEvent(self, kind, message):
         msg = wt.MSG.from_address(int(message))
-        # 잠금·연결 해제·로그오프와 절전/재개 알림을 받는다.
-        if ((msg.message == 0x02B1 and msg.wParam in (2, 4, 6, 7))
-                or (msg.message == 0x0218 and msg.wParam in (4, 7, 18))):
-            if self.invalidate:
+        if self.invalidate:
+            if msg.message == 0x02B1 and msg.wParam in (2, 4, 6):
                 self.invalidate()
+            elif msg.message == 0x02B1 and msg.wParam in (7, 8):
+                self.session_change("lock", msg.wParam == 7)
+            elif msg.message == 0x0218 and msg.wParam in (4, 7, 18):
+                self.session_change("sleep", msg.wParam == 4)
         return False, 0
 
     def close(self):
-        self.invalidate = None
+        self.invalidate = self.session_change = None
         for hook in self._hooks:
             self.api.unhook(hook)
         self.api.unregister(self.hwnd)
@@ -237,7 +250,7 @@ def _pick(parent, targets):
 def _window_image(frame):
     from PyQt6.QtMultimedia import QVideoFrameFormat
 
-    # 고정한 Qt 6.11 Windows 런타임은 WinRT 창 표면을 RGBX로, GDI를 BGRX로 전달한다.
+    # Windows Qt의 WinRT 창 표면은 RGBX이고 GDI 캡처는 BGRX다.
     if not frame.isValid() or frame.pixelFormat() != QVideoFrameFormat.PixelFormat.Format_RGBX8888:
         return None
     if frame.width() * frame.height() > 64_000_000:
@@ -282,12 +295,16 @@ class _WindowStream:
 
 class ScreenShare(QObject):
     changed = pyqtSignal()
+    _pause_pending = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._api = _Windows()
         self._target = self._stream = self._events = None
-        self._minimized = self.question = self.observe = False
+        self._paused = self.question = self.observe = False
+        self._session_blocks = set()
+        self._epoch_lock = Lock()
+        self._pause_pending.connect(self._finish_pause, Qt.ConnectionType.QueuedConnection)
         self._observation_allowed = True
         self.generation = self.question_epoch = self.observe_epoch = 0
         self.error = ""
@@ -308,7 +325,7 @@ class ScreenShare(QObject):
     def choose(self, parent_widget):
         self.stop()
         epoch = self.generation
-        self._events = _SessionEvents(self._api, self.stop)
+        self._events = _SessionEvents(self._api, self.stop, self._session_changed)
         try:
             targets = self._api.targets()
             target = _pick(parent_widget, targets)
@@ -318,7 +335,7 @@ class ScreenShare(QObject):
                     if not all(m.screen in screens for m in target.monitors):
                         return False
                 else:
-                    self._events.watch(target, self._pause_minimized)
+                    self._events.watch(target, self._pause_capture)
                 self._target = target
                 self._timer.start()
                 self.changed.emit()
@@ -333,24 +350,54 @@ class ScreenShare(QObject):
         if stream:
             stream.close()
 
-    def _pause_minimized(self):
-        if self._target and not self._minimized:
-            self._minimized = True
+    def _mark_paused(self, generation):
+        # 전송 스레드가 먼저 잠금을 봐도 GUI가 복구되기 전에 이전 세대를 즉시 폐기한다.
+        with self._epoch_lock:
+            if self._target is None or self._paused or generation != self.generation:
+                return False
+            self._paused = True
             self.generation += 1
+            return True
+
+    def _finish_pause(self):
+        if self._paused:
             self._close_stream()
             self.changed.emit()
+
+    def _pause_capture(self):
+        if self._mark_paused(self.generation) or (self._paused and self._stream):
+            self._finish_pause()
+
+    def _session_changed(self, reason, blocked):
+        if self._target is None:
+            self.generation += 1  # 대상 선택 창이 열린 사이의 전환도 무효화한다.
+            return
+        if blocked:
+            self._session_blocks.add(reason)
+        elif blocked is False:
+            self._session_blocks.discard(reason)
+        self._pause_capture()
+        if blocked is False:
+            self.validate()
 
     def _start_stream(self):
         epoch = self.generation
 
         def failed(*_):
             if epoch == self.generation:
+                if self._api.status(self._target) in {"locked", "minimized"}:
+                    self._pause_capture()
+                    return
                 self.stop()
                 self.error = "capture_unavailable"
                 self.changed.emit()
 
         try:
-            self._stream = _WindowStream(self._target, failed)
+            stream = _WindowStream(self._target, failed)
+            if epoch == self.generation:
+                self._stream = stream
+            else:
+                stream.close()
         except (ImportError, OSError, RuntimeError):
             failed()
 
@@ -376,16 +423,28 @@ class ScreenShare(QObject):
 
     def validate(self) -> bool:
         """GUI에서 만료된 캡처를 폐기하고 복원된 창에는 새 스트림을 연다."""
-        if self._target is None:
+        if self._target is None or self._session_blocks:
             return False
+        epoch = self.generation
         state = self._api.status(self._target)
-        if state == "minimized":
-            self._pause_minimized()
+        if state in {"locked", "minimized"}:
+            self._pause_capture()
             return False
         if state != "ready":
             self.stop()
             return False
-        self._minimized = False
+        if isinstance(self._target, MonitorSelection):
+            screens = QGuiApplication.screens()
+            if any(m.current_scale(screens) is None for m in self._target.monitors):
+                self.stop()
+                return False
+        if self._paused:
+            self._close_stream()
+            with self._epoch_lock:
+                if self.generation != epoch:
+                    return False
+                self._paused = False
+            self.changed.emit()
         if not self.question and not (self.observe and self._observation_allowed):
             if self._stream:
                 self.generation += 1
@@ -398,20 +457,28 @@ class ScreenShare(QObject):
         return bool(self._stream)
 
     def can_send(self, generation: int) -> bool:
-        """전송 스레드에서 Qt 객체를 건드리지 않고 대상과 세대를 다시 확인한다."""
+        """전송 직전의 중단은 즉시 반영하고 Qt 스트림 정리는 GUI에 맡긴다."""
         target = self._target
-        if (target is None or generation != self.generation or self._minimized
+        if (target is None or generation != self.generation or self._paused
                 or not (self.question or self.observe)):
             return False
-        return (self._api.status(target) == "ready" and target is self._target
-                and generation == self.generation and not self._minimized)
+        state = self._api.status(target)
+        if state in {"locked", "minimized"} and self._mark_paused(generation):
+            self._pause_pending.emit()
+        return (state == "ready" and target is self._target and generation == self.generation
+                and not self._paused and not self._session_blocks)
 
     def snapshot(self) -> QImage | None:
         if not self.validate():
             return None
         generation = self.generation
         target = self._target
-        image = target.image() if isinstance(target, MonitorSelection) else self._stream.image()
+        if isinstance(target, MonitorSelection):
+            image = target.image(authorized=lambda: self.can_send(generation))
+        else:
+            if not self.can_send(generation):
+                return None
+            image = self._stream.image()
         if image is None or image.isNull() or not self.can_send(generation):
             return None
         if max(image.width(), image.height()) > 1280:
@@ -420,11 +487,14 @@ class ScreenShare(QObject):
         return image.copy()
 
     def stop(self):
-        self.generation += 1
+        with self._epoch_lock:
+            self.generation += 1
+            self._target = None
+            self._paused = False
         self.question_epoch += int(self.question)
         self.observe_epoch += int(self.observe)
-        self._target = None
-        self.question = self.observe = self._minimized = False
+        self.question = self.observe = False
+        self._session_blocks.clear()
         self.error = ""
         self._timer.stop()
         self._close_stream()

@@ -3,7 +3,7 @@ import json
 from types import SimpleNamespace
 
 from src.ai.response_protocol import ProviderResponse, ResponseMode, ResponseStatus
-from src.ai.visual_summary import extract_visual_summary, summary_schema
+from src.ai.visual_summary import extract_visual_summary, summary_instruction, summary_schema
 from src.core.screen_frame import ScreenFrame
 from src.core.bridge_mixins.visual_context import VisualContextBridgeMixin
 
@@ -21,8 +21,11 @@ def test_structured_summary_does_not_enter_reply_or_modify_original_schema():
 
 
 def test_legacy_summary_is_bounded_and_unfinished_block_is_removed():
-    text, summary = extract_visual_summary("답변[visual_summary]" + "가" * 400 + "[/visual_summary]", ResponseMode.LEGACY_TAGS)
-    assert text == "답변" and len(summary) == 200
+    for body, expected in (("가" * 510, "가" * 500), ("도형 " * 166 + "새도형", ("도형 " * 166).rstrip())):
+        text, summary = extract_visual_summary(f"답변[visual_summary]{body}[/visual_summary]", ResponseMode.LEGACY_TAGS)
+        assert (text, summary) == ("답변", expected)
+    for structured in (True, False):
+        assert "500자" in summary_instruction(structured=structured)
     assert extract_visual_summary("답변[visual_summary]미완성", ResponseMode.LEGACY_TAGS) == ("답변", "")
     assert extract_visual_summary('{"reply":"응답","visual_summary":{}}', ResponseMode.JSON_OBJECT)[1] == ""
 
@@ -49,16 +52,17 @@ def test_followups_use_only_the_prior_window_including_text_only_turns():
             bridge.chat_state.public_user_ids[key] = key
         return SimpleNamespace(key=key, source="pc")
     first = add("user", "q1")
-    add("assistant", "a1", "합성 장면 A")
+    first_summary = "초록 고리 " * 80 + "마지막 칸은 비었다."
+    add("assistant", "a1", first_summary)
     second = add("user", "q2")
     add("assistant", "a2")
     add("assistant", "automatic")
     third = add("user", "q3")
-    assert "합성 장면 A" in bridge._with_visual_context("질문", second)
-    assert "합성 장면 A" in bridge._with_visual_context("질문", third)
+    assert first_summary in bridge._with_visual_context("질문", second)
+    assert first_summary in bridge._with_visual_context("질문", third)
     fourth = add("user", "q4")
     assert bridge._with_visual_context("질문", fourth) == "질문"
     assert bridge._with_visual_context("질문", first) == "질문"
     bridge.settings["visual_context_turns"] = 0
     assert bridge._with_visual_context("질문", second) == "질문"
-    assert messages["a1"]["visual_summary"] == "합성 장면 A"
+    assert messages["a1"]["visual_summary"] == first_summary

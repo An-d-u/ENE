@@ -15,6 +15,7 @@ def capture(monkeypatch):
         state = "ready"
         starts = 0
         stops = 0
+        reads = 0
 
         def status(self, target):
             return self.state
@@ -23,8 +24,16 @@ def capture(monkeypatch):
             return [first, second]
 
     class Events:
-        def __init__(self, api, invalidate):
-            self.invalidate = invalidate
+        nativeEvent = mod._SessionEvents.nativeEvent
+
+        def __init__(self, api, invalidate, session_change=None):
+            self.invalidate, self.session_change = invalidate, session_change
+
+        def notify(self, message, param):
+            import ctypes
+            from ctypes import wintypes
+            native = wintypes.MSG(message=message, wParam=param)
+            self.nativeEvent(None, ctypes.addressof(native))
 
         def close(self):
             pass
@@ -40,6 +49,7 @@ def capture(monkeypatch):
             api.starts += 1
 
         def image(self):
+            api.reads += 1
             image = QImage(3200, 1600, QImage.Format.Format_RGB32)
             image.fill(QColor("green"))
             return image
@@ -99,9 +109,10 @@ def test_worker_guard_and_snapshot_reject_stale_window_immediately(capture, stat
         assert not pool.submit(share.can_send, gen).result()
     assert share.snapshot() is None
     assert share.generation != gen and api.stops == 1
-    if state == "minimized":
+    assert api.reads == 0
+    if state != "closed":
         api.state = "ready"
-        assert share.validate() and api.starts == 2
+        assert share.snapshot() is not None and api.starts == 2 and not share.can_send(gen)
     else:
         assert not share.title and not share.observe and not share.question
 
@@ -143,19 +154,88 @@ def test_brief_minimize_between_polls_expires_the_previous_frame(capture):
     assert not share.can_send(epoch)
 
 
-def test_native_lock_and_suspend_notifications_invalidate_without_polling():
-    import ctypes
-    from ctypes import wintypes
+@pytest.mark.parametrize("wake,state", [(7, "ready"), (18, "ready"), (18, "closed")])
+def test_overlapping_session_lock_and_sleep_block_capture_until_target_rechecked(capture, wake, state):
     from types import SimpleNamespace
-    from unittest.mock import Mock
-    from src.core.screen_share import _SessionEvents
+    from src.core.bridge_mixins.screen import ScreenBridgeMixin
+    share, api, _ = capture
+    share.choose(None)
+    share.set_modes(True, True)
+    epoch, notify = share.generation, share._events.notify
+    frame = ScreenBridgeMixin._screen_frame_for(SimpleNamespace(_screen_share=share), "question", share.snapshot())
+    assert frame.read() and api.reads == 1
+    notify(0x02B1, 7)
+    for message, code in ((0x0218, 4), (0x02B1, 8)):
+        notify(message, code)
+        assert share.generation > epoch and not share.can_send(share.generation)
+        assert share.snapshot() is None and frame.read() is None and api.reads == api.stops == 1
+    api.state = state
+    notify(0x0218, wake)
+    assert (share.snapshot() is not None) == (state == "ready")
+    assert share.question == share.observe == bool(share.title) == (state == "ready")
+    assert not share.can_send(epoch) and frame.read() is None
 
-    events = SimpleNamespace(invalidate=Mock())
-    for message, param in ((0x02B1, 7), (0x0218, 4)):
-        native = wintypes.MSG()
-        native.message, native.wParam = message, param
-        assert _SessionEvents.nativeEvent(events, None, ctypes.addressof(native)) == (False, 0)
-    assert events.invalidate.call_count == 2
+
+@pytest.mark.parametrize("code", [2, 4, 6])
+def test_disconnect_or_logoff_while_paused_ends_sharing(capture, code):
+    share, api, _ = capture
+    share.choose(None)
+    share.set_modes(True, False)
+    notify = share._events.notify
+    notify(0x02B1, 7)
+    notify(0x02B1, code)
+    assert not share.title and share.snapshot() is None and api.reads == 0
+
+
+def test_worker_detected_secure_desktop_expires_frame_even_if_it_returns_between_polls(capture):
+    share, api, _ = capture
+    share.choose(None)
+    share.set_modes(True, False)
+    epoch = share.generation
+    api.state = "locked"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert not pool.submit(share.can_send, epoch).result()
+    api.state = "ready"
+    assert share.generation > epoch and not share.can_send(epoch)
+    assert share.snapshot() is not None and share.generation > epoch and api.stops == 1
+
+
+@pytest.mark.parametrize("desktop_event_first", [True, False])
+def test_secure_desktop_capture_error_retains_selection_until_ready(capture, desktop_event_first):
+    share, api, target = capture
+    share.choose(None)
+    share.set_modes(True, False)
+    old, epoch = share._stream, share.generation
+    api.state = "locked"
+    if desktop_event_first:
+        share._events.session_change("desktop", None)
+    old.failed()
+    assert share.title == target.title and not share.can_send(epoch)
+    assert share.snapshot() is None and api.reads == 0 and api.stops == 1
+    api.state = "ready"
+    assert share.snapshot() is not None and share.error == "" and api.starts == 2
+
+
+def test_lock_during_monitor_capture_skips_remaining_screens(capture, monitors, monkeypatch):
+    from src.core import screen_share as mod
+    share, _, _ = capture
+    monkeypatch.setattr(mod, "_pick", lambda *_: mod.MonitorSelection(monitors))
+    assert share.choose(None)
+    share.set_modes(True, False)
+    first = monitors[0].screen
+    grab = first.grabWindow
+
+    def lock_after_grab(window):
+        result = grab(window)
+        share._events.notify(0x02B1, 7)
+        return result
+
+    monkeypatch.setattr(first, "grabWindow", lock_after_grab)
+    assert share.snapshot() is None and share.snapshot() is None
+    assert [m.screen.calls for m in monitors] == [1, 0, 0]
+    monkeypatch.setattr(mod.QGuiApplication, "screens", lambda: [m.screen for m in monitors[1:]])
+    share._events.notify(0x02B1, 8)
+    assert not share.title and not share.question
 
 
 def test_duplicate_titles_in_native_picker_select_the_second_identity():
@@ -175,29 +255,115 @@ def test_duplicate_titles_in_native_picker_select_the_second_identity():
 
 
 @pytest.fixture
-def monitors():
+def monitor_layout(monkeypatch):
     from PyQt6.QtCore import QRect
-    from PyQt6.QtGui import QPixmap
-    from src.core.screen_monitors import Monitor
+    from PyQt6.QtGui import QGuiApplication, QPixmap
+    from src.core.screen_monitors import WindowsMonitors
 
     class Screen:
-        def __init__(self, color, x):
-            self.color = color
+        def __init__(self, name, logical, ratio, physical, color):
+            self.label, self.rect, self.ratio, self.color = name, QRect(*logical), ratio, color
+            self.frame_size = physical[2:]
             self.calls = 0
-            self.x = x
+
+        def name(self):
+            return self.label
 
         def geometry(self):
-            return QRect(self.x, 0, 800, 600)
+            return QRect(self.rect)
+
+        def devicePixelRatio(self):
+            return self.ratio
 
         def grabWindow(self, window):
             assert window == 0
             self.calls += 1
-            pixels = QPixmap(800, 600)
+            pixels = QPixmap(*self.frame_size)
+            pixels.setDevicePixelRatio(self.ratio)
             pixels.fill(QColor(self.color))
             return pixels
 
-    return tuple(Monitor(i, f"DISPLAY{i}", QRect(x, 0, 800, 600), Screen(color, x), f"모니터 {i}")
-                 for i, x, color in [(1, -800, "red"), (2, 0, "green"), (3, 800, "blue")])
+    def layout(*rows):
+        screens = [Screen(*row) for row in rows]
+        monkeypatch.setattr(QGuiApplication, "screens", lambda: screens)
+        native = {i: (rf"\\.\DISPLAY{i}", QRect(*row[3])) for i, row in enumerate(rows, 1)}
+        api = WindowsMonitors.__new__(WindowsMonitors)
+        api._handles = lambda: reversed(native)
+        api.info = native.get
+        return api, screens
+    return layout
+
+
+@pytest.fixture
+def monitors(monitor_layout):
+    api, _ = monitor_layout(*[(f"DISPLAY{i}", (x, 0, 800, 600), 1, (x, 0, 800, 600), color)
+                              for i, x, color in [(1, -800, "red"), (2, 0, "green"), (3, 800, "blue")]])
+    return tuple(api.options())
+
+
+@pytest.mark.parametrize(("name", "origin", "frame_size"), [
+    (r"\\.\display3", 1920, (1201, 899)), ("합성 패널", 960, (800, 600))])
+def test_mixed_dpi_resolves_physical_displays_and_composes_checked_frames(monitor_layout, name, origin, frame_size):
+    from src.core.screen_monitors import MonitorSelection
+
+    api, screens = monitor_layout(
+        ("합성 패널 (2)", (-799, -160, 800, 600), 1.5, (-1200, -240, 1199, 900), "red"),
+        ("합성 패널 (1)", (0, 0, 960, 540), 2, (0, 0, 1920, 1080), "green"),
+        (name, (origin, 0, 960, 720), 1.25, (1920, 0, 1200, 900), "blue"))
+    screens[0].frame_size = frame_size
+    available = api.options()
+    assert [m.handle for m in available] == [1, 2, 3]
+    image = MonitorSelection((available[0], available[2])).image()
+    assert image is not None and image.width() == 1280
+    assert [image.pixelColor(x, image.height() // 2) for x in (0, 640, 1279)] == [
+        QColor("red"), QColor("black"), QColor("blue")]
+    assert [s.calls for s in screens] == [1, 0, 1]
+
+
+def test_monitor_names_or_positions_must_identify_one_device(monitor_layout):
+    api, _ = monitor_layout(
+        ("DISPLAY9", (0, 0, 80, 60), 1, (0, 0, 80, 60), "red"),
+        ("합성 패널", (350, 0, 40, 30), 2, (500, 0, 80, 60), "green"),
+        ("합성 패널", (400, 0, 40, 30), 2, (600, 0, 80, 60), "blue"))
+    assert api.options() == []
+
+
+def test_explicit_device_disambiguates_another_display_with_the_same_size(monitor_layout):
+    api, _ = monitor_layout(
+        ("DISPLAY1", (800, 0, 400, 300), 1.5, (1200, 0, 600, 450), "red"),
+        ("합성 패널", (1200, 0, 600, 450), 1, (1800, 0, 600, 450), "blue"),
+        ("합성 기본 패널", (0, 0, 800, 600), 1.5, (0, 0, 1200, 900), "green"))
+    assert [m.handle for m in api.options()] == [1, 2, 3]
+
+
+def test_replaced_screen_or_wrong_frame_size_returns_no_image(monitors, monkeypatch):
+    from copy import copy
+    from PyQt6.QtGui import QGuiApplication
+    from src.core.screen_monitors import MonitorSelection
+
+    selection = MonitorSelection(monitors[:1])
+    screen = monitors[0].screen
+    screen.frame_size = (810, 600)
+    assert selection.image() is None
+    screen.frame_size = (800, 600)
+    monkeypatch.setattr(QGuiApplication, "screens", lambda: [copy(screen)])
+    assert selection.image() is None and screen.calls == 1
+
+
+def test_oversized_monitor_and_capture_buffer_are_rejected_before_conversion(monitor_layout):
+    from unittest.mock import Mock
+    from PyQt6.QtCore import QSize
+    from src.core.screen_monitors import MonitorSelection
+
+    api, screens = monitor_layout(("DISPLAY1", (0, 0, 8001, 8000), 1, (0, 0, 8001, 8000), "red"),
+                                  ("DISPLAY2", (8001, 0, 8000, 8000), 1, (8001, 0, 8000, 8000), "green"))
+    available = api.options()
+    assert [m.handle for m in available] == [2]
+    large = Mock()
+    large.size.return_value, large.isNull.return_value = QSize(8001, 8000), False
+    screens[1].grabWindow = lambda _: large
+    assert MonitorSelection(tuple(available)).image() is None
+    large.toImage.assert_not_called()
 
 
 @pytest.mark.parametrize("rows", [(0,), (1,), (0, 1), (0, 2)])
@@ -264,7 +430,7 @@ def test_failed_monitor_capture_discards_whole_image(monitors, monkeypatch):
 def test_stale_qt_screen_origin_is_rejected_before_capture(monitors):
     from src.core.screen_monitors import MonitorSelection
 
-    monitors[0].screen.x = monitors[1].rect.x()
+    monitors[0].screen.rect.moveLeft(monitors[1].rect.x())
     assert MonitorSelection(monitors[:1]).image() is None
     assert not monitors[0].screen.calls
 
