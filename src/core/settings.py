@@ -195,6 +195,7 @@ class Settings:
         "ollama_image_input_enabled": False,
         "gemini_api_key": "",
         "summarize_threshold": 10,
+        "summary_recent_context_turns": 6,
         "enable_tts": True,
         "tts_streaming_enabled": False,
         "tts_streaming_emit_message_on_first_chunk": True,

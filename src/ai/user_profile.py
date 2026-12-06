@@ -257,12 +257,13 @@ class UserProfile:
         return text
 
     def _is_temporary_fact(self, content: str) -> bool:
-        content_lower = content.lower()
-        temporary_markers = [
-            "오늘", "지금", "방금", "최근", "요즘", "이번 주", "오늘은",
-            "today", "now", "recently", "just", "this week",
-        ]
-        return any(marker in content_lower for marker in temporary_markers)
+        # '최근접' 같은 합성어는 남기고 '최근에는'처럼 조사가 붙은 시점은 거른다.
+        return re.search(
+            r"\b(?:today|now|recently|just|this\s+week)\b"
+            r"|(?<!\w)(?:오늘|지금|방금|최근|요즘|이번\s*주(?:말|중)?)"
+            r"(?:부터|까지|만큼|처럼|쯤|껏|에|엔|으로|로)?(?:은|는|이|가|을|를|의|도|만|야)?(?!\w)",
+            content, re.IGNORECASE,
+        ) is not None
 
     def _infer_category(self, content: str) -> Optional[str]:
         text = content.lower()

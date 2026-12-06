@@ -28,8 +28,11 @@ def contains_entity(text, name):
     normalized = normalize_subject(name)
     if not normalized:
         return False
-    suffix = r"(?=$|\W|[은는이가을를의도에과와はがをのにと])"
-    return re.search(r"(?<![\w])" + re.escape(normalized) + suffix, normalize_subject(text)) is not None
+    prefix = r"(?<!\w)"
+    if re.search(r"[ぁ-ヿ一-鿿]", normalized):
+        prefix = r"(?:(?<!\w)|(?<=[はがをにとでへ]))"
+    suffix = r"(?=$|\W|[은는이가을를의도에과와はがをのにとでへも]|から|まで)"
+    return re.search(prefix + re.escape(normalized) + suffix, normalize_subject(text)) is not None
 
 
 def collect_known_entities(memories, topics=()):
@@ -59,48 +62,80 @@ _RECALL = (
     re.compile(r"(?:what (?:colou?r|shape|size|material|state) (?:was|is) (?:it|that)|where (?:was|is) (?:it|that)|how many (?:were|was) (?:there|they)|when was (?:it|that))[?.!]*"),
     re.compile(r"(?:それ|あれ)(?:は|の)?(?:何色|どんな形|どこ|いつ|いくつ)(?:だった|でした|です|だ|にあった|の|っけ|か)*[?.!？]*"),
 )
-_UNSAFE = re.compile(r"['\"“”‘’「」『』]|아니|않|말고|만약|가정|라면|다면|인용|다른 이야기|주제를 바|not\b|if\b|instead\b|someone said|ではない|もし|という")
-_TOPIC_SWITCH = re.compile(r"다른\s*(?:이야기|얘기|주제)|주제.{0,5}바|switch\s+topics?|change\s+(?:the\s+)?subject|話[題を].{0,5}変|別の話")
+_UNSAFE = re.compile(r"""^["'“‘「『].*["'”’」』][.!?。]*$|인용|라는\s*(?:말|문구|예시)|아니|않|말고|"""
+                     r"(?<!\w)(?:안|못)\s+[가-힣]|만약|가령|가정하|(?:이|더)라면|다면|"
+                     r"\b(?:not|never|if|instead|unless|suppose|someone said|it says|quoted)\b|n['’]t\b|"
+                     r"ではない|じゃない|なかった|ていない|ません|もし|仮に|という(?:話|例|記述)")
+_TOPIC_SWITCH = re.compile(r"다른\s*(?:이야기|얘기|주제)|주제.{0,5}바|new topic|switch\s+topics?|change\s+(?:the\s+)?subject|話[題を].{0,5}変|別の話")
+_COMPARISON = re.compile(r"비교(?:하|해|했|한|할|한다)|둘\s*중|중\s*(?:어느|어떤)|"
+                         r"\b(?:compar(?:e|ed|ing)|versus|which (?:one|of))\b|比べ|比較(?:し|する)|どちら")
+_ACK = re.compile(r"(?:네|응|그래|알겠어|좋아|ok(?:ay)?|yes|got it|right|はい|うん|なるほど)[\s.!?。]*")
+
+# 저장된 이름이 없는 경우에도 사용자가 직접 대상을 말한 흔적은 대화 안에 남는다.
+_LOCAL_SUBJECT = re.compile(
+    r"\b(?:a|an|the|my|our|about)\s+(?P<en_object>[a-z][\w-]*)|"
+    r"\b(?P<en_subject>[a-z][\w-]*)\s+(?:is|are|was|were|has|have|looks?)\b|"
+    r"\b(?:i|we)\s+(?!(?:am|are|was|were|can|have to|will|should)\b)[a-z]+\s+(?P<en_bare>[a-z][\w-]*)|"
+    r"(?P<ko>[가-힣]{1,32}?)[은는이가을를](?!\w)|"
+    r"(?P<ko_topic>[가-힣]{1,32})\s+(?:얘기|이야기)|"
+    r"(?P<ja>[ぁ-ヿ一-鿿]{1,32}?)(?:[はがを]|について)"
+)
+_NON_SUBJECT = set("it that this there here i he she who you we they to so very fine not me them about "
+                   "나 저 내 제 우리 그 이 그것 그거 이거 저거 무엇 무슨 뭐 오늘 지금 아까 계속 다시 "
+                   "私 僕 これ それ あれ ここ そこ 今日".split())
 
 
 def is_narrow_recall_query(query):
     return any(pattern.fullmatch(normalize_subject(query)) for pattern in _RECALL)
 
 
-def resolve_followup_recall(query, recent_messages, known_entities):
+def assess_narrow_recall(query, recent_messages, known_entities):
+    """생략 질문의 저장 기억 연결과 확인 질문 필요 여부를 각각 판정한다."""
     normalized = normalize_subject(query)
-    if not is_narrow_recall_query(query):
-        return None
     aliases = {}
     entities = {entity.entity_id: entity for entity in known_entities}
     for entity in entities.values():
         for name in (entity.name, *entity.aliases):
             aliases.setdefault(normalize_subject(name), set()).add(entity.entity_id)
-    if any(contains_entity(query, name) for name in aliases):
-        return None
+    # 'It'처럼 생략 질문 자체에도 나오는 별칭은 사용자가 명시한 대상의 증거가 아니다.
+    aliases = {name: ids for name, ids in aliases.items() if not contains_entity(query, name)}
     mentioned = set()
-    user_evidence = {}
+    user_evidence = None
+    local_subject = False
     for message in recent_messages or []:
-        if not isinstance(message, dict):
+        if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
             continue
-        text = str(message.get("text") or "")
-        if _TOPIC_SWITCH.search(normalize_subject(text)):
-            return None
+        text = normalize_subject(message.get("text"))
+        if not text or text == normalized:
+            continue
         matches = {identity for name, identities in aliases.items() if contains_entity(text, name) for identity in identities}
-        if matches and _UNSAFE.search(normalize_subject(text)):
-            return None
+        user = message["role"] == "user"
+        if _TOPIC_SWITCH.search(text) or ((user or matches) and (_UNSAFE.search(text) or _COMPARISON.search(text))):
+            mentioned.clear()
+            user_evidence = None
+            local_subject = False
+            continue
         mentioned.update(matches)
-        if message.get("role") == "user" and message.get("turn_id"):
-            if not matches and normalize_subject(text) != normalized:
-                # 새 사용자 발화에 대상이 없으면 이전 대상의 연속성을 단정하지 않는다.
-                user_evidence.clear()
-            for identity in matches:
-                user_evidence[identity] = str(message["turn_id"])
-    if len(mentioned) != 1:
-        return None
-    identity = next(iter(mentioned))
-    if identity not in user_evidence:
-        return None
-    entity = entities[identity]
-    return FollowupRecall(identity, entity.name, entity.aliases, query,
-                          f"{entity.name} {query}", user_evidence[identity])
+        if not user:
+            continue
+        if matches:
+            user_evidence = message.get("turn_id")
+            local_subject = False
+        elif not _ACK.fullmatch(text):
+            # 새 대상을 과거 기억에 연결하지 않고 현재 대화에서 이어 간다.
+            mentioned.clear()
+            user_evidence = None
+            local_subject = any(match.group(match.lastgroup) not in _NON_SUBJECT for match in _LOCAL_SUBJECT.finditer(text))
+    if local_subject and not mentioned:
+        return None, False
+    if len(mentioned) == 1 and user_evidence:
+        entity = entities[next(iter(mentioned))]
+        return FollowupRecall(entity.entity_id, entity.name, entity.aliases, query,
+                              f"{entity.name} {query}", str(user_evidence)), False
+    return None, True
+
+
+def resolve_followup_recall(query, recent_messages, known_entities):
+    if is_narrow_recall_query(query):
+        return assess_narrow_recall(query, recent_messages, known_entities)[0]
+    return None

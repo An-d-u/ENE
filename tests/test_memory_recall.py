@@ -11,6 +11,8 @@ def message(text, role="user", turn_id="turn-1"):
     ("그건 어떤 모양이었지?", "등대 모형 이야기를 이어가자.", "등대 모형"),
     ("What color was it?", "I am assembling Lantern Kit.", "Lantern Kit"),
     ("それは何色だった？", "紙の塔について話そう。", "紙の塔"),
+    ("それは何色だった？", "今日は紙の塔で作業中。", "紙の塔"),
+    ("それは何色だった？", "「紙の塔」という道具を作った。", "紙の塔"),
     ("그건 무슨 색이었더라?", "등대 모형을 보고 있어.", "등대 모형"),
 ])
 def test_unambiguous_user_entity_can_expand_narrow_recall(query, text, name):
@@ -46,24 +48,45 @@ def test_alias_collision_is_not_resolved_by_recency():
 
 
 @pytest.mark.parametrize("raw_limit", [0, 3])
-@pytest.mark.parametrize("recent", [
-    [message("유리 풍차를 살펴볼까요?", "assistant")],
-    [message("유리 풍차를 보자."), message("다른 이야기로 넘어가자. 종이 터널을 보자.")],
+@pytest.mark.parametrize("prior,expected", [
+    ([], "ask"),
+    ([message("유리 풍차를 살펴볼까요?", "assistant")], "ask"),
+    ([message("유리 풍차를 보자."), message("다른 이야기로 넘어가자. 종이 터널을 보자.")], "ask"),
+    ([message("유리 풍차와 종이배를 비교해.")], "ask"),
+    ([message("가령 작은 연을 접는다면?")], "ask"),
+    ([message("작은 연을 안 만들었어.")], "ask"),
+    ([message("It is not a blue umbrella.")], "ask"),
+    ([message("It looks fine.")], "ask"),
+    ([message("유리 풍차와 작은 연 중 어느 것이 더 나을까?")], "ask"),
+    ([message("응, 알겠어."), message("작은 연을 보자.", "assistant")], "ask"),
+    ([message("유리 풍차를 보자.")], "memory"),
+    ([message("유리 풍차를 보자."), message("파란 우산을 펼쳤어.")], "conversation"),
+    ([message("아까 종이학 얘기하고 있었어.")], "conversation"),
+    ([message("I'm folding a paper crane."), message("Shall we continue?", "assistant")], "conversation"),
+    ([message("Paper lanterns are fascinating.")], "conversation"),
+    ([message("Let's talk about origami.")], "conversation"),
+    ([message("다른 주제로 넘어가자."), message("파란 우산을 펼쳤어.")], "conversation"),
+    ([message("小さな凧を作った。")], "conversation"),
 ])
-def test_unresolved_reference_reaches_response_even_with_existing_memory(tmp_path, raw_limit, recent):
+def test_clarification_depends_on_recent_user_subject(tmp_path, raw_limit, prior, expected):
     import asyncio
     from types import SimpleNamespace
     from src.ai.memory import MemoryManager
-    from src.ai.memory_types import MemoryEntry
+    from src.ai.memory_types import MemoryEntry, MemoryContextTrace
     from src.ai.memory_context_builder import build_memory_context
 
     manager = MemoryManager(tmp_path / "memory.json")
-    manager.memories = [MemoryEntry("glass", "유리 풍차는 상자에 있다.", [], "2025-01-01", entity_names=["유리 풍차"])]
+    manager.memories = [MemoryEntry(str(i), name, [], "2025-01-01", entity_names=[name])
+                        for i, name in enumerate(("유리 풍차", "종이배"))]
     client = SimpleNamespace(memory_manager=manager, settings=SimpleNamespace(config={"max_raw_chunks_in_context": raw_limit}))
-    result = asyncio.run(build_memory_context(client, "그건 어디에 있었지?", recent_memory_messages=recent))
-    assert "MEMORY_REFERENCE_UNRESOLVED" in result
-    resolved = asyncio.run(build_memory_context(client, "그건 어디에 있었지?", recent_memory_messages=[message("유리 풍차를 보자.")]))
-    assert "MEMORY_REFERENCE_UNRESOLVED" not in resolved
+    trace = MemoryContextTrace()
+    result = asyncio.run(build_memory_context(client, "그건 어디에 있었지?", recent_memory_messages=prior, trace=trace))
+    assert ("MEMORY_REFERENCE_UNRESOLVED" in result) == (expected == "ask")
+    assert bool(trace.calls.get("supplemental_search")) == (expected == "memory" and raw_limit > 0)
+    if not prior:
+        client.settings.config["memory_search_recent_turns"] = 0
+        result = asyncio.run(build_memory_context(client, "그건 어디에 있었지?", recent_memory_messages=[]))
+        assert "MEMORY_REFERENCE_UNRESOLVED" not in result
 
 
 @pytest.mark.parametrize("next_text", ["Switch topics. I am holding a blue umbrella.", "이제 다른 얘기를 하자.", "파란 우산을 펼쳤어."])

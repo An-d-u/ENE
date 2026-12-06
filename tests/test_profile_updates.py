@@ -1,5 +1,7 @@
 import json
 
+from src.ai.memory_types import MemoryMessage
+from src.ai.profile_updates import has_user_evidence
 from src.ai.user_profile import ProfileFact, UserProfile
 
 
@@ -68,6 +70,37 @@ def test_unselected_or_assistant_only_evidence_does_not_update(tmp_path):
     _apply(profile, update, selected=False)
     _apply(profile, update, role="assistant")
     assert profile.facts[0].content == old
+
+
+def test_user_evidence_accepts_short_quotes_and_presentation_differences():
+    for quote, spoken in [
+        ("완료", "조립 완료!"), ("銀紙", "銀紙です。"), ("접이식상자", "접이식 상자"),
+        ("MINT lid", "Use mint,\n  LID."), ("paper-folding", "paper folding"),
+        ("box's lid", "The box’s lid is blue."), ("C++", "예시는 C++로 작성한다."), ("c#", "Ｃ＃です。"),
+    ]:
+        message = MemoryMessage("user", spoken, "", "sample", 0)
+        assert has_user_evidence(quote, [message]), (quote, spoken)
+
+
+def test_user_evidence_rejects_acknowledgments_and_single_characters():
+    for quote in ("응!", "응~", "네네", "ＯＫ", "O.K.", "Okay.", "はい", "猫。", "猫🐾", "...", "++"):
+        assert not has_user_evidence(quote, [{"role": "user", "text": quote}]), quote
+
+
+def test_user_evidence_preserves_word_symbol_and_turn_boundaries():
+    for quote, spoken in [
+        ("mold", "remolded"), ("use C", "use C++"), ("C++", "C#"), ("C#", "C++"),
+        ("pin", "pin-2"), ("pin", "kit・pin"), ("A&B", "A B"), ("use C++", "use C++17"),
+        ("v1.2", "v12"), ("v12", "v1．2"), ("v1.2", "v1.20"), ("use C", "use C＃"), ("C++", "C + +"),
+    ]:
+        assert not has_user_evidence(quote, [{"role": "user", "text": spoken}]), (quote, spoken)
+    messages = [
+        {"role": "user", "text": "접이식"}, {"role": "assistant", "text": "접이식 등대"},
+        {"role": "user", "text": "등대"},
+    ]
+    assert not has_user_evidence("접이식등대", messages)
+    assert not has_user_evidence("봉투", messages)
+    assert not has_user_evidence("None", [{"role": "user", "text": None}])
 
 
 def test_deleted_target_is_not_recreated_by_delayed_summary(tmp_path):

@@ -11,6 +11,7 @@ from copy import deepcopy
 from src.ai.profile_review import (
     ProfileProposal, StaleProfileReview, fact_fingerprint, make_proposals, review_proposal,
 )
+from ..settings import Settings
 
 from PyQt6.QtCore import QThread, pyqtSignal, pyqtSlot
 
@@ -282,9 +283,18 @@ class MemorySummaryBridgeMixin:
         if current[:len(messages)] != list(messages):
             return
         recent = list(getattr(self, "_summarized_recent_context", []) or []) + list(messages)
-        recent = recent[-6:]
-        while recent and recent[0][0] != "user":
-            recent.pop(0)
+        settings = getattr(self, "settings", None)
+        config = getattr(settings, "config", settings) or {}
+        turns = config.get("summary_recent_context_turns")
+        if type(turns) is not int or turns < 1:
+            turns = Settings.DEFAULT_CONFIG["summary_recent_context_turns"]
+        start = max(0, len(recent) - turns * 2)
+        # 경계가 답변에 걸리면 그 질문까지 함께 남긴다.
+        while start > 0 and recent[start][0] != "user":
+            start -= 1
+        while start < len(recent) and recent[start][0] != "user":
+            start += 1
+        recent = recent[start:]
         self._summarized_recent_context = recent
         MemorySummaryBridgeMixin._drop_reviewed_messages_from_buffer(self, messages)
         client = getattr(self, "llm_client", None)
@@ -863,6 +873,8 @@ class MemorySummaryBridgeMixin:
 
     def _emit_summary_review(self):
         """현재 대기 중인 수동 요약 검토 payload를 UI로 보낸다."""
+        from src.ai.profile_updates import iter_user_evidence
+
         pending = getattr(self, "_pending_summary_review", None)
         if not isinstance(pending, dict):
             return
@@ -881,9 +893,7 @@ class MemorySummaryBridgeMixin:
         selections = pending.get("selection_state", {})
         for proposal in pending.get("profile_proposals", []):
             selection = selections.get(proposal.proposal_id, {})
-            snippet = str(proposal.update.get("evidence") or "")
-            evidence = [str(item.get("text") or "") for item in pending.get("original_messages", [])
-                        if isinstance(item, dict) and item.get("role") == "user" and snippet and snippet in str(item.get("text") or "")]
+            evidence = list(iter_user_evidence(proposal.update.get("evidence"), pending.get("original_messages")))
             payload["profile_proposals"].append({
                 "proposal_id": proposal.proposal_id, "update": proposal.update,
                 "fact_index": next((index for index, value in enumerate(payload["user_facts"])

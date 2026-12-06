@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+import pytest
+
 from src.ai.knowledge_map import KnowledgeMapManager
 from src.ai.knowledge_map_types import TopicMemoryHint, TopicMemoryTopic
 
@@ -475,6 +477,29 @@ def test_search_direct_does_not_return_candidate_for_clue_text_only(tmp_path):
     results = manager.search_direct("neutral marker phrase", top_k=2)
 
     assert results == []
+
+
+@pytest.mark.parametrize(("keyword", "first", "second", "query"), [
+    ("구름뜰", "종탑 앞 파란 표지", "회랑 안 노란 표지", "구름뜰 회랑 표지"),
+    ("Fog Court", "blue roof tile", "yellow arch tile", "FOG COURT ARCH tile"),
+    ("霞庭", "カーブの端は円形。", "ループの端は六角形。", "霞庭のループはどれ？"),
+    ("霞庭", "カーブの端は円形。", "ループの端は六角形。", "霞庭の六角形を選ぶ。"),
+    ("霞庭", "門はひらり。", "門はふわり。", "霞庭「ふわり」"),
+    ("霞庭", "門は円形でした。", "道にループがある。", "霞庭のループでした？"),
+    ("霞庭", "外側の印「木の葉」", "内側の印「折り紙」", "霞庭「折り紙」"),
+    ("霞庭", "外側の印「折り紙」", "内側の印「木の葉」", "霞庭「木の葉」"),
+])
+def test_search_direct_ranks_clues_by_multilingual_words(tmp_path, keyword, first, second, query):
+    manager = KnowledgeMapManager(tmp_path / "knowledge_map.json")
+    manager.merge_hints_direct([
+        _hint(keyword=keyword, subject="outer", text=first),
+        _hint(keyword=keyword, subject="inner", text=second),
+    ])
+
+    result, = manager.search_direct(query)
+
+    assert result.clue.text == second
+    assert result.matched_terms == [keyword]
 
 
 def test_async_merge_hints_stores_embedding_source_metadata_on_active_clue(tmp_path):

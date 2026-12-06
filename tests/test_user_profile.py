@@ -105,6 +105,20 @@ def test_add_fact_skips_temporary_uncertain_and_unknown_items(tmp_path):
     assert profile.facts == []
 
 
+def test_add_fact_distinguishes_time_expressions_from_parts_of_words(tmp_path):
+    profile = UserProfile(tmp_path / "profile.json")
+    durable = ["I prefer adjustable snow globes.", "최근접 이웃으로 색을 분류하는 방식을 선호한다."]
+    temporary = [
+        "I prefer the paper stand NOW.", "I just tried the folding model.",
+        "I prefer the paper stand this week.", "요즘엔 종이 받침을 선호한다.",
+        "이번 주말까지만 종이 받침을 선호한다.",
+    ]
+    for content in durable + temporary:
+        profile.add_fact(content, category="preference", persist=False)
+
+    assert [fact.content for fact in profile.facts] == durable
+
+
 def test_legacy_similar_fact_does_not_overwrite_without_explicit_update(tmp_path):
     profile = UserProfile(tmp_path / "profile.json")
 
