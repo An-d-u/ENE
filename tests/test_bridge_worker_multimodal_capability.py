@@ -255,3 +255,16 @@ def test_ai_worker_cancelled_provider_error_does_not_emit_error():
     worker.run()
 
     assert errors == []
+
+
+def test_image_turn_reports_a_text_only_followup_http_error():
+    class Client:
+        supports_image_input = True
+        async def send_message_with_images(self, *args, **kwargs):
+            raise ChatRequestHTTPError("429", "합성 격자 요청 한도")
+
+    errors = []
+    worker = AIWorker(Client(), "가상 격자", images=[{"dataUrl": "data:image/png;base64,QUJD"}])
+    worker.error_occurred.connect(errors.append)
+    worker.run()
+    assert errors == ["chat_request_error:HTTP 429 — 합성 격자 요청 한도"]

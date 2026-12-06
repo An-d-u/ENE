@@ -76,6 +76,8 @@ def test_user_evidence_accepts_short_quotes_and_presentation_differences():
     for quote, spoken in [
         ("완료", "조립 완료!"), ("銀紙", "銀紙です。"), ("접이식상자", "접이식 상자"),
         ("MINT lid", "Use mint,\n  LID."), ("paper-folding", "paper folding"),
+        ("O-", "가상 표본 O-를 선택했다."), ("lantern", "The lantern’s base is round."),
+        ("UX", "가상 분류 UX·UI"), ("UI", "가상 분류 UX·UI"), ("240", "길이:240"), ("FoX", "FoXㅋㅋ"),
         ("box's lid", "The box’s lid is blue."), ("C++", "예시는 C++로 작성한다."), ("c#", "Ｃ＃です。"),
     ]:
         message = MemoryMessage("user", spoken, "", "sample", 0)
@@ -89,6 +91,7 @@ def test_user_evidence_rejects_acknowledgments_and_single_characters():
 
 def test_user_evidence_preserves_word_symbol_and_turn_boundaries():
     for quote, spoken in [
+        ("AB-", "표본 AB형"), ("O-", "O+"), ("can", "can't"), ("tile", "tile'set"),
         ("mold", "remolded"), ("use C", "use C++"), ("C++", "C#"), ("C#", "C++"),
         ("pin", "pin-2"), ("pin", "kit・pin"), ("A&B", "A B"), ("use C++", "use C++17"),
         ("v1.2", "v12"), ("v12", "v1．2"), ("v1.2", "v1.20"), ("use C", "use C＃"), ("C++", "C + +"),

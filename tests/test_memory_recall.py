@@ -41,6 +41,34 @@ def test_unclear_or_switched_context_does_not_expand(query, messages):
     assert resolve_followup_recall(query, messages, entities) is None
 
 
+def test_local_subject_requires_a_concrete_noun_in_user_speech():
+    from src.ai.memory_recall import assess_narrow_recall
+    for spoken, ask in [
+        ("こんにちは！", True), ("뭐 하는 중일까?", True), ("이것은 대체 뭘까?", True),
+        ("여기에서는 뭐 해?", True), ("어제는 어땠어?", True), ("방금 봤어.", True), ("같이 만들었어.", True),
+        ("접이식 모형 만들었어.", False), ("작은 우산 같이 만들었어.", False),
+        ("상자에 담았어.", False), ("공방에서 작업했어.", False),
+    ]:
+        assert assess_narrow_recall("어디였지?", [message(spoken)], []) == (None, ask), spoken
+    assert assess_narrow_recall("어디였지?", [message("공방에서 작업했어.", "assistant")], []) == (None, True)
+
+
+def test_japanese_courtesy_preserves_context_but_negative_or_hypothetical_does_not():
+    from src.ai.memory_recall import KnownEntity, assess_narrow_recall
+    known = [KnownEntity("kit", "砂の門")]
+    for turns, valid in [
+        (["すみませんが、砂の門を作りました。"], True), (["砂の門を見た。", "すみません。"], True),
+        (["砂の門はおもしろい。"], True), (["すみませんが、砂の門を作りません。"], False),
+        (["もし砂の門を作ったら？"], False), (["砂の門をもし試す予定だとしたら？"], False),
+        (["砂の門を作ったらどう？"], False), (["砂の門を作れば？"], False),
+        (["砂の門はあたらしい。"], True), (["砂の門にともしびがある。"], True),
+        (["「砂の門を見た」という話です。"], False),
+        (["砂の門と塔を比べた。"], False),
+    ]:
+        plan, ask = assess_narrow_recall("それは何色だった？", [message(text) for text in turns], known)
+        assert (bool(plan), ask) == (valid, not valid), turns
+
+
 def test_alias_collision_is_not_resolved_by_recency():
     from src.ai.memory_recall import KnownEntity, resolve_followup_recall
     entities = [KnownEntity("a", "첫 모형", ("작은 탑",)), KnownEntity("b", "둘째 모형", ("작은 탑",))]

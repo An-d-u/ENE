@@ -405,6 +405,10 @@ class NoteService:
         for token in args[1:]:
             if token.lower().startswith(("path=", "file=", "target=")):
                 return token.split("=", 1)[1].strip().strip('"').strip("'")
+        if args and args[0].lower() == "create":
+            name = self._extract_named_value(args, "name").strip()
+            if name:
+                return name
         for token in args[1:]:
             if "=" not in token and ("/" in token or "\\" in token or token.lower().endswith(".md")):
                 return token.strip().strip('"').strip("'")
@@ -474,6 +478,8 @@ class NoteService:
             key_low = key.lower()
             if key_low in {"path", "file"} and ("path" in named_map or "file" in named_map):
                 return
+            if key_low == "path" and head == "create" and "name" in named_map:
+                return
             if key_low in named_map or not positional:
                 return
             value = positional.pop(0)
@@ -532,9 +538,12 @@ class NoteService:
                 rel = self._find_primary_path(cmd.args)
                 if not rel:
                     raise ValueError(f"{head} 명령에 경로가 없습니다.")
-                norm = rel.replace("\\", "/")
-                if norm.startswith("/") or PureWindowsPath(norm).drive or ".." in norm:
-                    raise ValueError(f"허용되지 않은 경로: {rel}")
+                # create의 이름과 경로를 함께 준 경우에도 둘 다 보관소 내부여야 한다.
+                targets = (rel, self._extract_named_value(cmd.args, "name")) if head == "create" else (rel,)
+                for target in targets:
+                    norm = target.replace("\\", "/")
+                    if norm.startswith("/") or PureWindowsPath(norm).drive or ".." in norm:
+                        raise ValueError(f"허용되지 않은 경로: {target}")
 
             if head in {"write", "update", "append", "prepend", "daily:append", "daily:prepend"}:
                 if not self._extract_content_value(cmd.args).strip():

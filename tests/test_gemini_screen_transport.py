@@ -14,6 +14,7 @@ from PIL import Image
 import pytest
 
 from src.ai.llm_client import GeminiClient
+from src.ai.response_protocol import ImageRequestHTTPError
 from src.core.debug_logging import configure_debug_logging
 from src.core.screen_frame import SCREEN_UNAVAILABLE_HINT, ScreenFrame
 from tests.structured_response_fixtures import valid_envelope_json
@@ -233,3 +234,26 @@ def test_observation_is_stateless_while_user_request_runs(sdk):
     frame.close()
     assert client.observe_screen_once("가상 관찰", frame) == ""
     assert len(requests) == 2
+
+
+def test_manual_image_exposes_http_reason_without_reflected_image_or_credentials(sdk, tmp_path):
+    fragments = []
+    def reject(body):
+        data = body["contents"][-1]["parts"][0]["inlineData"]["data"]
+        fragments.append(data[12:36])
+        message = f"합성 격자 크기를 확인하세요. {fragments[-1]} Bearer sample:user-secret"
+        return httpx.Response(422, json={"error": {"code": 422, "message": message}})
+
+    client, calls = sdk(reject)
+    image = {"dataUrl": "data:image/jpeg;base64," + base64.b64encode(jpeg()).decode()}
+    configure_debug_logging({"debug_mode": True}, root=tmp_path)
+    try:
+        with pytest.raises(ImageRequestHTTPError) as error:
+            asyncio.run(client.send_message_with_images("가상의 격자를 읽어 줘.", [image]))
+    finally:
+        configure_debug_logging({"debug_mode": False}, root=tmp_path)
+    public = error.value.public_message()
+    logged = next(tmp_path.rglob("*.jsonl")).read_text("utf-8")
+    assert len(calls) == 1 and public.startswith("image_request_error:HTTP 422")
+    assert all("합성 격자 크기" in text and fragments[0] not in text and "user-secret" not in text
+               for text in (public, logged))

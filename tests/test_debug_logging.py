@@ -1,6 +1,7 @@
 """합성 입력만으로 디버그 로그의 저장·격리 경계를 검증한다."""
 
 import asyncio
+from base64 import b64encode
 import json
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ import pytest
 import requests
 
 from src.core import debug_logging
+from src.core.diagnostic_share import diagnostic_records
 from src.ai.http_llm_common import _post_with_safe_errors, _raise_for_status_with_detail
 from tests.test_life_record_settings_ui import prompt_paths
 
@@ -57,17 +59,38 @@ def test_credentials_and_binary_are_omitted_but_prompt_is_preserved(debug_log):
     debug_logging.configure_debug_logging(
         {"debug_mode": True, "llm_api_keys": {"demo": "synthetic-credential"}}, root=debug_log.parent,
     )
+    basic = b64encode(b"fixture:sample").decode()
+    jwt = ".".join(("eyJmaXh0dXJl", "c2FtcGxl", "c2ln"))
+    secrets = (basic, "demo-id:demo-pass", "AIza" + "q" * 35, "gsk_" + "q" * 20, jwt, "demo%2Bgrid")
+    unknown = "fixture-" + "unconfigured"
+    reflected = (f"X-API-Key: {unknown} Basic {basic} Bearer {secrets[1]} {' '.join(secrets[2:5])} ?key={secrets[5]}&mode=brief "
+                 "%3Fkey%3Dtile%252Bgrid%26mode%3Dcompact")
     payload = {"messages": [{"content": "가상 전문\n두 번째 줄"}], "inline_data": b"binary",
                "api_key": "synthetic-credential", "image_url": "data:image/png;base64,ZmFrZQ=="}
     with pytest.raises(ValueError):
         with debug_logging.debug_request("llm", "demo", "demo-model", payload):
-            raise ValueError("합성 실패 synthetic-credential")
+            raise ValueError(f"합성 실패 synthetic-credential {reflected}")
     start, end = records(debug_log)
     assert start["request"]["messages"] == payload["messages"]
     combined = json.dumps([start, end], ensure_ascii=False)
     assert "synthetic-credential" not in combined
     assert "ZmFrZQ" not in combined
-    assert "합성 실패" in end["error_message"]
+    assert "합성 실패" in end["error_message"] and "&mode=brief" in end["error_message"]
+    assert "%26mode%3Dcompact" in end["error_message"]
+    assert all(value not in end["error_message"] and value not in end["traceback"]
+               for value in (*secrets, unknown, "demo-pass", "tile%252Bgrid"))
+
+
+def test_local_dummy_keys_preserve_model_and_provider_in_shared_diagnostics(debug_log):
+    keys = {name: name for name in ("ollama", "none", "1")}
+    debug_logging.configure_debug_logging({"debug_mode": True, "llm_api_keys": keys}, root=debug_log.parent)
+    model = "ollama/llama3.1"
+    with debug_logging.debug_request("llm", "ollama", model, {"api_key": "none"}):
+        pass
+    start, end = records(debug_log)
+    assert start["request"]["api_key"] != "none" and end["model"] == model
+    row, = filter(None, diagnostic_records(next(debug_log.glob("*.jsonl"))))
+    assert (row["provider"], row["model"]) == ("ollama", model)
 
 
 def test_full_prompt_timing_and_concurrent_records(debug_log):
@@ -121,10 +144,15 @@ def test_log_failure_with_closed_console_does_not_break_generation(tmp_path, mon
 def test_http_logs_actual_payload_and_original_error(debug_log):
     response = requests.Response()
     response.status_code = 400
-    response._content = '{"error":{"message":"합성 원본 오류"}}'.encode("utf-8")
+    response.encoding = "utf-8"
+    response._content = '{"error":{"message":"합성 원본 오류 ?key=tile%2Bsample&mode=brief (tile%2Bsample)"}}'.encode("utf-8")
+    known = "gsk_" + "t" * 20 + ".private-suffix"
+    response._content = response._content.replace(b"tile%2Bsample)", f"tile%2Bsample) {known}".encode())
+    debug_logging.configure_debug_logging({"debug_mode": True, "llm_api_keys": {"custom_api": known}}, root=debug_log.parent)
+    response.request = SimpleNamespace(headers=None, url="https://example.invalid/?key=tile%2Bsample")
     payload = {"model": "demo-model", "messages": [{"role": "system", "content": "가상 지침"}]}
     returned = _post_with_safe_errors("openai", "https://example.invalid", lambda *a, **k: response,
-                                     json=payload, headers={"Authorization": "Bearer synthetic-key"})
+                                     json=payload, headers=None)
     with pytest.raises(requests.HTTPError, match="category=http_error"):
         _raise_for_status_with_detail(returned, "openai")
     start, end = records(debug_log)
@@ -132,7 +160,8 @@ def test_http_logs_actual_payload_and_original_error(debug_log):
     assert start["model"] == "demo-model"
     assert end["status"] == "error"
     assert "합성 원본 오류" in end["error_body"]
-    assert "synthetic-key" not in json.dumps([start, end])
+    assert "&mode=brief" in end["error_body"]
+    assert not any(value in end["error_body"] for value in ("tile%2Bsample", "private-suffix"))
 
 
 @pytest.mark.parametrize("as_json", [True, False])

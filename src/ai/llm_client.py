@@ -7,6 +7,7 @@ import copy
 from dataclasses import dataclass, replace
 from datetime import datetime
 import hashlib
+import json
 import re
 from typing import Tuple, List, Dict, Mapping
 from uuid import UUID
@@ -49,6 +50,7 @@ from .mood_policy import build_mood_policy_retry_appendix
 from .response_pipeline import ResponseAttempt, execute_final_response
 from .response_protocol import (
     ChatRequestHTTPError,
+    ImageRequestHTTPError,
     InvalidFinalResponseError,
     LIFE_RECORD_SCHEMA_ID,
     LIFE_RECORD_SCHEMA_VERSION,
@@ -531,23 +533,36 @@ class GeminiClient:
                 return self.chat.send_message(contents, **kwargs)
             except genai.errors.APIError as failure:
                 code = failure.code
-                if (response_mode is None or type(contents) is not str
+                if (response_mode is None or type(contents) not in (str, list)
                         or type(code) is not int or not 400 <= code < 600):
                     raise
                 unsupported = (response_mode is not ResponseMode.LEGACY_TAGS
                                and self._is_explicit_structured_output_unsupported(failure))
                 detail = ""
-                binary_values = _sdk_history_binary_values(history_snapshot)
-                if type(failure.message) is str and binary_values is not None:
+                parts = [part for part in contents if not isinstance(part, str)] if isinstance(contents, list) else []
+                history = (*history_snapshot, {"parts": parts}) if parts else history_snapshot
+                if type(failure.message) is str:
                     try:
                         sent = getattr(failure.response, "request", None)
                     except RuntimeError:
                         sent = None
-                    redact = http_error_text_redactor(
-                        str(getattr(sent, "url", "")), {"x-goog-api-key": self._chat_api_key}, binary_values, sent,
-                    )
-                    detail = redact(failure.message)
-                public_error = ChatRequestHTTPError(str(code), detail)
+                    binary_values = _sdk_history_binary_values(history)
+                    if parts and binary_values is None and sent is not None:
+                        # PIL 입력은 SDK가 변환한다. 재인코딩하지 않고 실패한 요청의 실제 바이트를 대조한다.
+                        try:
+                            turns = json.loads(sent.content)["contents"]
+                        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
+                            turns = None
+                        if isinstance(turns, list) and turns:
+                            binary_values = _sdk_history_binary_values(turns) or None
+                    if binary_values is not None:
+                        redact = http_error_text_redactor(
+                            str(getattr(sent, "url", "")), {"x-goog-api-key": getattr(self, "_chat_api_key", "")},
+                            binary_values, sent,
+                        )
+                        detail = redact(failure.message)
+                error_type = ImageRequestHTTPError if parts else ChatRequestHTTPError
+                public_error = error_type(str(code), detail)
                 record_debug_error(status_code=code, error_body=detail or None)
                 error = (StructuredOutputUnsupported(response_mode, provider="gemini")
                          if unsupported else public_error)
@@ -1734,7 +1749,7 @@ class GeminiClient:
             # Gemini에 멀티모달 요청
             # contents에 이미지와 텍스트를 함께 전달
             contents = pil_images + [enhanced_message]
-            
+
             if all(
                 hasattr(self, attribute)
                 for attribute in ("client", "model_name", "generation_params")
@@ -1758,7 +1773,9 @@ class GeminiClient:
                 )
                 return result
             self._refresh_chat_session_for_runtime_prompt_if_needed()
-            response = GeminiClient._send_chat_message(self, contents)
+            response = GeminiClient._send_chat_message(
+                self, contents, response_mode=ResponseMode.LEGACY_TAGS,
+            )
             self._log_turn_token_usage(response, label="멀티모달")
             
             response_text = self._extract_response_text_or_empty(response, label="멀티모달")
@@ -1771,6 +1788,8 @@ class GeminiClient:
             return result
 
             
+        except ChatRequestHTTPError:
+            raise
         except Exception as failure:
             print(
                 "[LLM] category=multimodal_error "
