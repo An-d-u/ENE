@@ -8,7 +8,7 @@
 
 | 값 | 의미 |
 |---|---|
-| `auto` | 기본값. 제공자·형식·공식 endpoint에 맞는 가장 강한 지원 모드를 선택하고, 명시적인 미지원이 확인될 때만 해당 조합을 기존 태그 방식으로 낮춘다. 사전 probe 요청은 보내지 않는다. |
+| `auto` | 기본값. 선택한 요청 형식으로 첫 요청을 보내고, 서버가 구조화 출력을 명시적으로 거절하면 해당 조합을 기존 태그 방식으로 낮춘다. |
 | `legacy` | 긴급 호환 모드. 네이티브 구조화를 모두 끄고 기존 태그 계약과 파서를 사용한다. 구조화 파라미터와 특정 모델의 호환 문제가 의심될 때 임시로 사용한다. |
 
 `legacy`는 기존 모델을 계속 사용할 수 있게 하는 안전장치이지 장기 기본값이 아니다. 문제를 재현할 수 있으면 먼저 `auto`의 진단 결과를 확인하고, 서비스 복구가 급할 때만 `legacy`로 전환한다.
@@ -24,10 +24,9 @@
 | OpenRouter Chat Completions | `json_schema` | `provider.require_parameters=true`로 실제 라우팅 제공자의 파라미터 지원을 요구한다. 지원 route가 없다는 명시적 응답만 태그로 하향한다. |
 | DeepSeek 안정 API | `json_object` | JSON object 생성을 요청하고 키와 타입은 ENE가 검증한다. |
 | 사용자가 명시한 DeepSeek beta endpoint | `strict_tool` | runtime은 strict tool을 지원한다. endpoint를 beta로 자동 변경하지 않는다. |
-| 로컬 Ollama의 정확한 `/api/chat` | `json_schema` | schema object를 `format`으로 보내고 `message.content`를 다시 검증한다. loopback endpoint만 자동 인식한다. |
-| Ollama Cloud | `legacy_tags` | V1에서는 네이티브 capability를 자동 가정하지 않는다. |
-| 임의 Custom API | `legacy_tags` | `openai_chat`, `openai_responses`, `anthropic`, `mistral`, `google_cloud`, `cohere`, `ollama` wire format 모두 기본 태그 방식이다. |
-| 공식 endpoint로 정확히 식별된 Custom API | 해당 named provider의 모드 | scheme, host, port, path가 공식 profile과 정확히 맞을 때만 네이티브 어댑터를 재사용한다. |
+| 로컬·원격 Ollama | `json_schema` | 첫 요청의 `format`에 스키마를 넣고 `message.content`를 검증한다. |
+| 자체 서버·프록시 등 Custom API | `json_schema` | 선택한 OpenAI Chat·Responses, Anthropic, Mistral, Google Cloud, Cohere, Ollama 형식으로 요청한다. |
+| 공식 주소로 식별된 Custom API | 해당 공급자의 모드 | OpenRouter 라우팅 옵션, DeepSeek의 JSON object·strict tool 등 공급자 고유 옵션을 적용한다. |
 
 OpenAI-compatible 형식이라는 이유만으로 OpenRouter, DeepSeek, 임의 Custom API를 같은 capability로 취급하지 않는다. capability는 제공자, wire format, endpoint의 원문 없는 fingerprint, 모델, schema version 조합별로 분리한다.
 
@@ -103,7 +102,7 @@ OpenAI-compatible 형식이라는 이유만으로 OpenRouter, DeepSeek, 임의 C
 
 1. `structured_response_mode`가 `auto`인지 설정에서 확인한다. 긴급 `legacy`가 남아 있으면 네이티브 구조화가 사용되지 않는다.
 2. final reply 로그의 response mode, schema version, `repair_performed`, 문자 수와 항목 수를 확인한다. provider·model·endpoint 원문이나 실제 대화 내용은 이 로그에서 확인할 수 없다.
-3. `auto`인데 최종 mode가 `legacy_tags`라면 임의 Custom API·Ollama Cloud의 기본 정책인지, 공식 profile인지, 이전의 명시적 미지원 판정이 process-local cache에 남은 것인지 설정과 endpoint를 별도로 확인한다. 현재 로그만으로 세 원인을 구분할 수 없다.
+3. Custom API나 원격 Ollama에서 `auto`의 최종 모드가 `legacy_tags`라면 선택한 요청 형식과 서버의 첫 HTTP 응답을 확인한다. 명시적 미지원은 해당 주소·형식·모델·요청 종류의 캐시에 기록된다.
 4. 명시적 400·404·422 구조화 파라미터 미지원과 429·timeout·5xx·refusal·malformed output은 서로 다른 정책으로 처리된다. 안전한 status, category, 예외 클래스가 남은 경로에서는 이를 참고하되, 세부 미지원 코드나 시도별 횟수가 로그에 있다고 가정하지 않는다.
 5. 생각 기능 설정이 활성화되어 있는지 확인한 뒤 `repair_performed`와 thought 문자 수를 확인한다. 복구가 수행됐는데 문자 수가 0이면 원래 reply를 보존한 안전 실패일 수 있으며, 누락 필드 이름은 현재 로그에 직접 표시되지 않는다.
 6. 일정·약속·목표가 중복되면 최종 항목 수와 실제 관리자 저장 결과를 확인한다. primary, regeneration, repair별 호출 횟수는 현재 로그에서 확인할 수 없고, 중간 시도의 내용은 로그나 관리자 입력으로 사용하면 안 된다.
@@ -116,7 +115,6 @@ OpenAI-compatible 형식이라는 이유만으로 OpenRouter, DeepSeek, 임의 C
 V2에서는 다음 항목을 별도 설계와 검증 후 검토한다.
 
 - 설정 UI에서 `auto`와 `legacy`를 직접 선택하고 현재 실제 mode를 확인하는 기능
-- Ollama Cloud 모델별 네이티브 structured output capability 판별
 - DeepSeek beta profile을 직접 선택하고 endpoint와 모델 조합을 검증하는 UI
 
 DeepSeek beta의 runtime strict-tool 처리 자체는 V1에 포함되어 있다. V2 후보는 사용자가 이 profile을 명시적이고 안전하게 선택·검증하는 UI다.

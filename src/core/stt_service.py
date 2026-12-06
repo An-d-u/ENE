@@ -227,7 +227,7 @@ class SttSettings:
             ("model_size", "small"), ("device", "auto"), ("compute_type", "int8"), ("language", "ko"))))
 
 
-def recording_limits(values):
+def recording_limits(values, *, max_seconds=300):
     def bounded(key, default, low, high):
         try:
             number = float(values.get(key, default))
@@ -236,7 +236,7 @@ def recording_limits(values):
         except (TypeError, ValueError, OverflowError):
             number = default
         return round(min(high, max(low, number)) * 1000)
-    maximum = bounded("stt_max_record_sec", 30, 1, 30)
+    maximum = bounded("stt_max_record_sec", 30, 1, max_seconds)
     return min(maximum, bounded("stt_min_record_sec", .25, .1, 3)), maximum
 
 

@@ -2,6 +2,7 @@
 Gemini LLM 클라이언트 (google-genai SDK 사용)
 """
 
+from base64 import b64encode
 import copy
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -13,7 +14,7 @@ from uuid import UUID
 from google import genai
 from .native_model_policy import native_sampling_params
 
-from ..core.debug_logging import debug_request
+from ..core.debug_logging import debug_request, http_error_text_redactor, record_debug_error
 from ..core.screen_frame import SCREEN_UNAVAILABLE_HINT, ScreenFrame
 from .visual_summary import extract_visual_summary, summary_instruction, summary_schema
 
@@ -47,6 +48,7 @@ from .response_envelope import (
 from .mood_policy import build_mood_policy_retry_appendix
 from .response_pipeline import ResponseAttempt, execute_final_response
 from .response_protocol import (
+    ChatRequestHTTPError,
     InvalidFinalResponseError,
     LIFE_RECORD_SCHEMA_ID,
     LIFE_RECORD_SCHEMA_VERSION,
@@ -228,6 +230,41 @@ def _safe_builtin_count(value) -> int | None:
     return None
 
 
+def _sdk_history_binary_values(history) -> set[str] | None:
+    """이력의 이미지와 추론 서명을 모은다. 바이너리를 식별할 수 없으면 None을 반환한다."""
+    encoded = set()
+    for item in history:
+        parts = item.get("parts") if isinstance(item, dict) else getattr(item, "parts", None)
+        if not isinstance(parts, (list, tuple)):
+            return None
+        for part in parts:
+            if isinstance(part, dict):
+                fields = part.keys()
+                blob = part.get("inline_data", part.get("inlineData"))
+                signature = part.get("thought_signature", part.get("thoughtSignature"))
+            else:
+                fields = getattr(part, "model_fields_set", None)
+                blob = getattr(part, "inline_data", None)
+                signature = getattr(part, "thought_signature", None)
+            if not fields or fields - {
+                "text", "thought", "inline_data", "inlineData", "media_resolution", "mediaResolution",
+                "thought_signature", "thoughtSignature",
+            }:
+                return None
+            values = [signature] if signature is not None else []
+            if blob is not None:
+                values.append(blob.get("data") if isinstance(blob, dict) else getattr(blob, "data", None))
+            for data in values:
+                if type(data) is bytes:
+                    data = b64encode(data).decode("ascii")
+                if type(data) is not str or not data:
+                    return None
+                # SDK의 URL-safe Base64와 서버가 표준 Base64로 바꾼 값 모두 가린다.
+                encoded.add(data.replace("-", "+").replace("_", "/"))
+                encoded.add(data.replace("+", "-").replace("/", "_"))
+    return encoded
+
+
 def clear_gemini_response_capability_cache() -> None:
     """테스트와 런타임 재설정을 위해 Gemini capability 캐시를 비운다."""
     _GEMINI_RESPONSE_CAPABILITY_REGISTRY.clear()
@@ -264,6 +301,7 @@ class GeminiClient:
             api_key=api_key,
             http_options={"api_version": "v1beta", "client_args": {"follow_redirects": False}},
         )
+        self._chat_api_key = api_key
         self.model_name = model_name
         self.generation_params = self._normalize_generation_params(generation_params)
         self.memory_manager = memory_manager
@@ -480,7 +518,7 @@ class GeminiClient:
         with debug_request("llm", "gemini", kwargs.get("model"), kwargs):
             return await self.client.aio.models.generate_content(**kwargs)
 
-    def _send_chat_message(self, contents, **kwargs):
+    def _send_chat_message(self, contents, *, response_mode=None, history_snapshot=(), **kwargs):
         """시스템 지침과 SDK가 실제로 재전송하는 대화 기록을 함께 저장한다."""
         def payload():
             return {
@@ -489,7 +527,32 @@ class GeminiClient:
                 "contents": contents,
             }
         with debug_request("llm", "gemini", getattr(self, "model_name", None), payload):
-            return self.chat.send_message(contents, **kwargs)
+            try:
+                return self.chat.send_message(contents, **kwargs)
+            except genai.errors.APIError as failure:
+                code = failure.code
+                if (response_mode is None or type(contents) is not str
+                        or type(code) is not int or not 400 <= code < 600):
+                    raise
+                unsupported = (response_mode is not ResponseMode.LEGACY_TAGS
+                               and self._is_explicit_structured_output_unsupported(failure))
+                detail = ""
+                binary_values = _sdk_history_binary_values(history_snapshot)
+                if type(failure.message) is str and binary_values is not None:
+                    try:
+                        sent = getattr(failure.response, "request", None)
+                    except RuntimeError:
+                        sent = None
+                    redact = http_error_text_redactor(
+                        str(getattr(sent, "url", "")), {"x-goog-api-key": self._chat_api_key}, binary_values, sent,
+                    )
+                    detail = redact(failure.message)
+                public_error = ChatRequestHTTPError(str(code), detail)
+                record_debug_error(status_code=code, error_body=detail or None)
+                error = (StructuredOutputUnsupported(response_mode, provider="gemini")
+                         if unsupported else public_error)
+        # SDK 예외 문자열에는 원본 응답 전체가 있다. 로그와 새 예외의 체인에서 제외한다.
+        raise error
 
     def _normalize_generation_params(self, params: dict | None) -> dict:
         defaults = {
@@ -1266,12 +1329,10 @@ class GeminiClient:
                         self.client, model=self.model_name, history=history_snapshot,
                         config=request_config or self._debug_chat_config, allow_text_fallback=True,
                     )
-                elif request_config is None:
-                    response = GeminiClient._send_chat_message(self, contents)
                 else:
-                    response = GeminiClient._send_chat_message(self,
-                        contents,
-                        config=request_config,
+                    response = GeminiClient._send_chat_message(
+                        self, contents, response_mode=attempt.mode, history_snapshot=history_snapshot,
+                        **({"config": request_config} if request_config is not None else {}),
                     )
             except Exception as failure:
                 self._record_response_turn_usage(None)

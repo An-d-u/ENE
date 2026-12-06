@@ -31,6 +31,7 @@ from ..core.debug_logging import (
 )
 
 from ..conversation_format import prepend_message_time
+from .llm_provider import CUSTOM_RESPONSE_WIRE_FORMATS
 from .memory_context_builder import build_memory_context as build_common_memory_context
 from .openai_model_policy import normalize_reasoning_effort
 from .persona_names import resolve_prompt_persona_names
@@ -51,6 +52,7 @@ from .response_envelope import (
 from .mood_policy import build_mood_policy_retry_appendix
 from .response_pipeline import ResponseAttempt, execute_final_response
 from .response_protocol import (
+    ChatRequestHTTPError,
     ImageRequestHTTPError,
     InvalidFinalResponseError,
     LIFE_RECORD_SCHEMA_ID,
@@ -633,19 +635,16 @@ def default_response_mode(
     provider = _normalize_profile_value(profile.provider)
     wire_format = _normalize_profile_value(profile.wire_format)
     endpoint = str(profile.endpoint or "")
-    if not endpoint:
-        return _NAMED_PROVIDER_DEFAULT_MODES.get(
-            (provider, wire_format),
-            ResponseMode.LEGACY_TAGS,
-        )
-
     official = _official_profile_for_endpoint(wire_format, endpoint)
-    if official is None:
-        return ResponseMode.LEGACY_TAGS
-    official_provider, response_mode = official
-    if provider not in {"custom_api", official_provider}:
-        return ResponseMode.LEGACY_TAGS
-    return response_mode
+    if official is not None and provider in {"custom_api", official[0]}:
+        return official[1]
+    if provider == "custom_api" and wire_format in CUSTOM_RESPONSE_WIRE_FORMATS.values():
+        return ResponseMode.JSON_SCHEMA
+    if provider == "ollama" and wire_format == "ollama":
+        return ResponseMode.JSON_SCHEMA
+    if not endpoint:
+        return _NAMED_PROVIDER_DEFAULT_MODES.get((provider, wire_format), ResponseMode.LEGACY_TAGS)
+    return ResponseMode.LEGACY_TAGS
 
 
 def resolve_response_mode(
@@ -1304,32 +1303,34 @@ def _attachment_parts(value):
         yield from _attachment_parts(nested)
 
 
-class _ImageResponseHTTPError(requests.HTTPError):
-    """구조화 출력 재시도 판정에 필요한 HTTP 응답과 공개 가능한 첨부 오류를 묶는다."""
+class _ChatResponseHTTPError(requests.HTTPError):
+    """구조화 미지원 판별용 응답과 PC에 전달할 정제된 오류를 함께 보관한다."""
 
-    def __init__(self, response, safe_detail):
-        super().__init__("image_request_error", response=response)
-        self.public_error = ImageRequestHTTPError(_safe_error_status(response), safe_detail)
+    def __init__(self, response, public_error):
+        super().__init__("chat_request_error", response=response)
+        self.public_error = public_error
 
 
-def _handle_http_error_response(response, url, headers, payload, manual_image_request):
+def _handle_http_error_response(response, url, headers, payload, request_descriptor):
     messages = payload.get("messages", payload.get("input", payload.get("contents", ())))
     images = tuple(image for image, _ in _attachment_parts(messages) if image)
-    redact = http_error_text_redactor(url, headers, images, getattr(response, "request", None)) if images else None
+    redact = http_error_text_redactor(url, headers, images, getattr(response, "request", None))
     if debug_logging_enabled():
         try:
             body = response.text
             record_debug_error(
                 status_code=response.status_code,
-                error_body=redact_http_error_body(body, redact) if redact else body,
+                error_body=redact_http_error_body(body, redact),
             )
         except Exception:
             # 진단 본문을 읽지 못해도 실제 HTTP 오류 상태는 기록한다.
             record_debug_error(status_code=response.status_code)
-    if manual_image_request and redact:
-        detail = _extract_error_detail(response, allow_raw_body=False)
-        return _ImageResponseHTTPError(response, redact(detail))
-    return None
+    if request_descriptor is None:
+        return None
+    has_manual_image = bool(request_descriptor.context.attachments_metadata and images)
+    error_type = ImageRequestHTTPError if has_manual_image else ChatRequestHTTPError
+    detail = _extract_error_detail(response, allow_raw_body=False)
+    return _ChatResponseHTTPError(response, error_type(_safe_error_status(response), redact(detail)))
 
 
 def _post_with_safe_errors(
@@ -1348,15 +1349,14 @@ def _post_with_safe_errors(
             request_descriptor.prepare_screen_payload(payload)
             return post_request(url, **kwargs)
         model = debug_model or (payload.get("model") if isinstance(payload, dict) else None)
-        image_error = None
+        chat_error = None
         with debug_request("llm", provider_name, model, payload):
             response = post_request(url, **kwargs)
-            manual_image_request = request_descriptor is not None and bool(request_descriptor.context.attachments_metadata)
-            if manual_image_request or debug_logging_enabled():
+            if request_descriptor is not None or debug_logging_enabled():
                 status = getattr(response, "status_code", None)
                 if isinstance(status, int) and 400 <= status < 600:
-                    image_error = _handle_http_error_response(
-                        response, url, kwargs.get("headers", {}), payload, manual_image_request,
+                    chat_error = _handle_http_error_response(
+                        response, url, kwargs.get("headers", {}), payload, request_descriptor,
                     )
     except requests.RequestException as failure:
         if isinstance(failure, requests.Timeout):
@@ -1366,8 +1366,8 @@ def _post_with_safe_errors(
         else:
             error_type = requests.RequestException
     else:
-        if image_error is not None:
-            raise image_error
+        if chat_error is not None:
+            raise chat_error
         return response
 
     provider = _safe_error_provider(provider_name)
@@ -1731,7 +1731,7 @@ class _CommonMixin:
                         attempt.mode,
                         provider=profile.provider,
                     ) from failure
-                if not isinstance(failure, _ImageResponseHTTPError):
+                if not isinstance(failure, _ChatResponseHTTPError):
                     raise
                 public_error = failure.public_error
             if public_error is not None:
@@ -1803,6 +1803,7 @@ class _CommonMixin:
         prompt: str,
     ) -> HTTPStructuredOneShotRequestDescriptor:
         """현재 설정과 fresh schema로 capability별 생활 기록 요청을 고정한다."""
+        settings = self._runtime_prompt_settings_source()
         profile = ProviderProfile(
             provider=str(getattr(self, "provider_name", "") or ""),
             wire_format=str(getattr(self, "wire_format", "") or ""),
@@ -1812,9 +1813,7 @@ class _CommonMixin:
         request = StructuredOneShotRequest(
             kind=LLMRequestKind.LIFE_RECORD,
             prompt=prompt,
-            system_instruction=build_life_record_system_instruction(
-                self._runtime_prompt_settings_source()
-            ),
+            system_instruction=build_life_record_system_instruction(settings),
             schema=get_life_record_output_schema(),
             schema_id=LIFE_RECORD_SCHEMA_ID,
             schema_version=LIFE_RECORD_SCHEMA_VERSION,
@@ -1828,7 +1827,7 @@ class _CommonMixin:
         )
         resolved_mode = _HTTP_RESPONSE_CAPABILITY_REGISTRY.resolve(
             profile,
-            "auto",
+            str(_settings_to_dict(settings).get("structured_response_mode", "auto") or "auto"),
             schema_version=request.schema_version,
             capability_key=capability_key,
         )

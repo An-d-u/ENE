@@ -311,7 +311,7 @@ class CompanionPCBridgeMixin:
     def reroll_companion_message(self, raw):
         return self._retry_companion_message(raw, "reroll")
 
-    def _display_companion_error(self, text, *, request_ref, image_status=None, public_text=None):
+    def _display_companion_error(self, text, *, request_ref, http_error_code=None, public_text=None):
         """오류 안내를 재시도 대상에 연결하되 성공 답변이나 내부 기억으로 기록하지 않는다."""
         if not self._companion_request_is_current(request_ref):
             return False
@@ -322,10 +322,10 @@ class CompanionPCBridgeMixin:
         if retry is not None:
             # 재생성 실패는 요청 상태 알림으로 안내하고 완료 처리에서 원본을 복원한다.
             # 별도 오류 말풍선을 만들면 다음 성공 시에도 화면에 남게 된다.
-            if image_status is not None:
+            if http_error_code is not None:
                 self.summary_notice.emit(text, "error")
                 if request_ref.source == "mobile":
-                    self._companion_finish_request(request_ref, succeeded=False, code=f"image_http_{image_status}")
+                    self._companion_finish_request(request_ref, succeeded=False, code=http_error_code)
             return True
         if request_ref.key in state.failed_assistant_ids:
             return True

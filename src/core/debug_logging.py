@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from base64 import b64decode
 from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import datetime
@@ -13,7 +14,7 @@ import sys
 import threading
 import time
 import traceback
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 from uuid import uuid4
 
 from .app_paths import get_bundle_root
@@ -31,10 +32,16 @@ _CREDENTIAL_NAME = (
     r"password|(?:access[-_]?|refresh[-_]?)?token|(?:set[-_]?)?cookie)"
 )
 _CREDENTIAL_FIELD = re.compile(_CREDENTIAL_NAME, re.IGNORECASE)
+_CREDENTIAL_REDACTION = "[인증 정보 삭제]"
 _CREDENTIAL_ASSIGNMENT = re.compile(
     rf"""((?<![\w-]){_CREDENTIAL_NAME}["']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?"""
     r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)""",
     re.IGNORECASE,
+)
+_CREDENTIAL_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?:sk[-_]|hf_|gsk_|xai-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{16,}"
+    r"|AIza[A-Za-z0-9_-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}"
+    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"
 )
 
 
@@ -54,6 +61,20 @@ def _warn() -> None:
             pass
 
 
+def _url_credentials(address) -> list[str]:
+    if not isinstance(address, str):
+        return []
+    try:
+        parts = urlsplit(address)
+    except ValueError:
+        return []
+    values = [value for name, value in parse_qsl(parts.query)
+              if value and (name.lower() == "key" or _CREDENTIAL_FIELD.fullmatch(name))]
+    if parts.password:
+        values.append(unquote(parts.password))
+    return values
+
+
 def configure_debug_logging(settings, *, root: Path | None = None) -> None:
     """저장한 설정을 적용한다. 비활성화하면 진행 중 요청의 후속 기록도 멈춘다."""
     global _enabled, _log_dir, _generation, _secrets, _warned
@@ -65,6 +86,14 @@ def configure_debug_logging(settings, *, root: Path | None = None) -> None:
         value = settings.get(key, {})
         values = value.values() if isinstance(value, dict) else (value,)
         secrets.extend(item.strip() for item in values if isinstance(item, str) and item.strip())
+    secrets.extend(_url_credentials(settings.get("custom_api_url", "")))
+    secrets.extend(_url_credentials(settings.get("tts_api_url", "")))
+    for group in ("tts_provider_configs", "embedding_provider_configs"):
+        configs = settings.get(group, {})
+        if isinstance(configs, dict):
+            for config in configs.values():
+                if isinstance(config, dict):
+                    secrets.extend(_url_credentials(config.get("api_url")))
     with _lock:
         if _enabled != enabled or _log_dir != directory:
             _generation += 1
@@ -93,6 +122,19 @@ def _mask_credentials(text, credentials, replacement):
     return re.sub(r"\bsk-[A-Za-z0-9_-]{16,}", replacement, text)
 
 
+def contains_log_credentials(text: str) -> bool:
+    """기존 로그를 공유할 때도 설정된 키와 인증 표기를 다시 검사한다."""
+    # Basic으로 시작하는 모델 별칭은 실제 사용자명:비밀번호 인코딩일 때만 제외한다.
+    for token in re.findall(r"\bBasic\s+([A-Za-z0-9+/]+={0,2})", text, re.IGNORECASE):
+        try:
+            if b":" in b64decode(token, validate=True):
+                return True
+        except ValueError:
+            pass
+    return (_CREDENTIAL_REDACTION in text or _CREDENTIAL_ASSIGNMENT.search(text) is not None
+            or _CREDENTIAL_TOKEN.search(text) is not None or _mask_credentials(text, _secrets, "") != text)
+
+
 def http_error_text_redactor(url, headers, images, sent_request):
     """실제 요청에 실린 인증 값과 이미지에 맞춰 응답 문자열을 가린다."""
     credentials = set(_secrets)
@@ -105,15 +147,15 @@ def http_error_text_redactor(url, headers, images, sent_request):
                     if token and scheme.lower() in {"bearer", "basic"}:
                         credentials.add(token.strip())
     for address in (url, getattr(sent_request, "url", "")):
-        for name, value in parse_qsl(urlsplit(address).query):
-            if value and (name.lower() == "key" or _CREDENTIAL_FIELD.fullmatch(name)):
-                credentials.add(value)
+        credentials.update(_url_credentials(address))
     ordered = sorted(credentials, key=len, reverse=True)
 
     def redact(text):
         text = _CREDENTIAL_ASSIGNMENT.sub(r"\1[…]", text)
         text = _mask_credentials(text, ordered, "[…]")
         text = re.sub(r"data:image/[\w.+-]+;base64,[A-Za-z0-9+/=_-]+", "[…]", text, flags=re.IGNORECASE)
+        if not images:
+            return text
         for image in images:
             text = text.replace(image, "[…]")
 
@@ -121,6 +163,9 @@ def http_error_text_redactor(url, headers, images, sent_request):
             token = match.group()
             return "[…]" if any(token in image for image in images) else token
 
+        # URL-safe 조각을 먼저 찾고, 구분용 하이픈 뒤의 표준 Base64도 가린다.
+        if "-" in text or "_" in text:
+            text = re.sub(r"[A-Za-z0-9+/_-]{8,}={0,2}", mask_fragment, text)
         return re.sub(r"[A-Za-z0-9+/]{8,}={0,2}", mask_fragment, text)
 
     return redact
@@ -132,7 +177,8 @@ def redact_http_error_body(body, redact_text):
         data = json.loads(body)
     except ValueError:
         return redact_text(body)
-    return json.dumps(_clean(data, redact_text), ensure_ascii=False)
+    cleaned = _clean(data, redact_text)
+    return body if cleaned == data else json.dumps(cleaned, ensure_ascii=False)
 
 
 def _clean(value, redact_text=None):
@@ -142,7 +188,7 @@ def _clean(value, redact_text=None):
             return redact_text(value)
         if value.startswith("data:") and ";base64," in value:
             return "[바이너리 첨부 생략]"
-        return _mask_credentials(value, _secrets, "[인증 정보 삭제]")
+        return _mask_credentials(value, _secrets, _CREDENTIAL_REDACTION)
     if isinstance(value, bytes):
         return {"binary_omitted": True, "byte_count": len(value)}
     if isinstance(value, Enum):
@@ -153,8 +199,8 @@ def _clean(value, redact_text=None):
             key = str(key)
             name = redact_text(key) if redact_text else key
             if _CREDENTIAL_FIELD.fullmatch(key) and (redact_text is None or isinstance(item, str)):
-                result[name] = "[인증 정보 삭제]"
-            elif redact_text is None and (name in {"inline_data", "inlineData"}
+                result[name] = _CREDENTIAL_REDACTION
+            elif redact_text is None and (name in {"inline_data", "inlineData", "thought_signature", "thoughtSignature"}
                                           or (name == "data" and value.get("type") == "base64")):
                 result[name] = "[바이너리 첨부 생략]"
             elif redact_text is None and name == "images":

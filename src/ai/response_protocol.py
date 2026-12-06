@@ -6,9 +6,12 @@ from enum import Enum
 import re
 from types import MappingProxyType
 
+import requests
+
 
 RESPONSE_ENVELOPE_SCHEMA_VERSION = "1"
 RESPONSE_ENVELOPE_SCHEMA_ID = "response_envelope"
+CHAT_REQUEST_ERROR_PREFIX = "chat_request_error:"
 IMAGE_REQUEST_ERROR_PREFIX = "image_request_error:"
 LIFE_RECORD_SCHEMA_ID = "life_record_output"
 LIFE_RECORD_SCHEMA_VERSION = "1"
@@ -190,16 +193,18 @@ class StructuredOutputUnsupported(RuntimeError):
         self.provider = provider
 
 
-class ImageRequestHTTPError(RuntimeError):
-    """수동 이미지 첨부 요청의 HTTP 상태와 민감한 값을 가린 서버 메시지를 전달한다."""
+class ChatRequestHTTPError(requests.HTTPError):
+    """대화 요청의 HTTP 상태와 민감한 값을 가린 서버 메시지를 PC에 전달한다."""
+
+    _prefix = CHAT_REQUEST_ERROR_PREFIX
 
     def __init__(self, status: str, detail: str):
-        super().__init__("image_request_error")
-        self.status = status
-        self._detail = detail
+        super().__init__(self._prefix.removesuffix(":"))
+        self.status = status if type(status) is str and re.fullmatch(r"[1-5][0-9]{2}", status) else "unknown"
+        self._detail = detail.strip() if type(detail) is str else ""
 
     def public_message(self) -> str:
-        summary = f"{IMAGE_REQUEST_ERROR_PREFIX}HTTP {self.status}"
+        summary = f"{self._prefix}HTTP {self.status}"
         detail = self._detail
         if (
             not detail or detail.startswith(("{", "[{"))
@@ -208,6 +213,12 @@ class ImageRequestHTTPError(RuntimeError):
             return summary
         detail = " ".join(detail.split())
         return f"{summary} — {detail[:240]}"
+
+
+class ImageRequestHTTPError(ChatRequestHTTPError):
+    """기존 수동 이미지 첨부 오류 신호와 상태 코드를 유지한다."""
+
+    _prefix = IMAGE_REQUEST_ERROR_PREFIX
 
 
 class ProviderRefusalError(RuntimeError):

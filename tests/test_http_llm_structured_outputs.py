@@ -1019,31 +1019,12 @@ def test_deepseek_json_object_instruction_copies_system_message(monkeypatch):
     ) == 1
 
 
-def test_unknown_openai_compatible_endpoint_keeps_legacy_wire(monkeypatch):
-    captured = _install_http_sequence(
-        monkeypatch,
-        [
-            DummyHTTPResponse(
-                _openai_chat_body(
-                    legacy_final_reply("Synthetic unknown-endpoint reply.")
-                )
-            )
-        ],
+def test_unlisted_openai_compatible_endpoint_tries_native_schema(monkeypatch):
+    payload = _capture_compatible_payload(
+        monkeypatch, provider_name="custom_api", endpoint="http://localhost:8765/v1/chat/completions",
     )
-    client = _compatible_client(
-        provider_name="custom_api",
-        endpoint="https://synthetic.invalid/v1/chat/completions",
-    )
-
-    assert client.send_message("Synthetic legacy request.")[0] == (
-        "Synthetic unknown-endpoint reply."
-    )
-    payload = captured[0]["json"]
-    assert "response_format" not in payload
-    assert "tools" not in payload
-    assert "tool_choice" not in payload
-    assert "provider" not in payload
-    assert _JSON_OBJECT_SYSTEM_INSTRUCTION not in _system_content(payload)
+    assert payload["response_format"]["json_schema"]["schema"]["properties"]["reply"]["type"] == "string"
+    assert "provider" not in payload and "tools" not in payload
 
 
 @pytest.mark.parametrize(
@@ -1565,9 +1546,11 @@ def test_openrouter_transient_failures_keep_native_capability(
     )
 
 
-def test_openrouter_explicit_unsupported_downgrades_and_isolates_model_key(
-    monkeypatch,
-):
+@pytest.mark.parametrize(("provider", "endpoint"), [
+    ("openrouter", "https://openrouter.ai/api/v1/chat/completions"),
+    ("custom_api", "https://gateway.example.invalid/v1/chat/completions"),
+])
+def test_explicit_unsupported_downgrades_and_isolates_model_key(monkeypatch, provider, endpoint):
     captured = _install_http_sequence(
         monkeypatch,
         [
@@ -1593,8 +1576,7 @@ def test_openrouter_explicit_unsupported_downgrades_and_isolates_model_key(
         ],
     )
     client = _compatible_client(
-        provider_name="openrouter",
-        endpoint="https://openrouter.ai/api/v1/chat/completions",
+        provider_name=provider, endpoint=endpoint,
         model_name="synthetic-model-a",
     )
 
@@ -1613,10 +1595,10 @@ def test_openrouter_explicit_unsupported_downgrades_and_isolates_model_key(
     assert "response_format" not in captured[1]["json"]
     assert "response_format" not in captured[2]["json"]
     assert "response_format" in captured[3]["json"]
-    assert "provider" in captured[0]["json"]
+    assert ("provider" in captured[0]["json"]) == (provider == "openrouter")
     assert "provider" not in captured[1]["json"]
     assert "provider" not in captured[2]["json"]
-    assert "provider" in captured[3]["json"]
+    assert ("provider" in captured[3]["json"]) == (provider == "openrouter")
 
 
 @pytest.mark.parametrize(
@@ -1699,33 +1681,10 @@ def test_custom_uppercase_deepseek_beta_host_keeps_strict_tool(monkeypatch):
         "https://api.deepseek.com/beta/chat/completions?mode=synthetic",
     ],
 )
-def test_custom_openai_compatible_near_miss_endpoint_stays_legacy(
-    monkeypatch,
-    endpoint,
-):
-    captured = _install_http_sequence(
-        monkeypatch,
-        [
-            DummyHTTPResponse(
-                _openai_chat_body(
-                    legacy_final_reply("Synthetic near-miss legacy reply.")
-                )
-            )
-        ],
-    )
-    client = _compatible_client(
-        provider_name="custom_api",
-        endpoint=endpoint,
-    )
-
-    assert client.send_message("Synthetic near-miss request.")[0] == (
-        "Synthetic near-miss legacy reply."
-    )
-    payload = captured[0]["json"]
-    assert "response_format" not in payload
-    assert "provider" not in payload
-    assert "tools" not in payload
-    assert "tool_choice" not in payload
+def test_custom_proxy_uses_schema_without_vendor_specific_options(monkeypatch, endpoint):
+    payload = _capture_compatible_payload(monkeypatch, provider_name="custom_api", endpoint=endpoint)
+    assert payload["response_format"]["type"] == "json_schema"
+    assert "provider" not in payload and "tool_choice" not in payload
 
 
 @pytest.mark.parametrize(
@@ -2437,13 +2396,13 @@ def test_ollama_unknown_done_reason_during_repair_is_not_merged(monkeypatch):
     assert len(captured) == 2
 
 
-def test_ollama_cloud_uses_legacy_without_schema_format(monkeypatch):
+def test_remote_ollama_sends_schema_on_first_request(monkeypatch):
     captured = _install_adapter_sequence(
         monkeypatch,
         "src.ai.http_llm_ollama.requests.post",
         [
             DummyHTTPResponse(
-                _ollama_body(legacy_final_reply("Synthetic Ollama Cloud legacy reply."))
+                _ollama_body(valid_envelope_json(reply="Synthetic remote Ollama reply."))
             )
         ],
     )
@@ -2452,10 +2411,11 @@ def test_ollama_cloud_uses_legacy_without_schema_format(monkeypatch):
     )
 
     assert client.send_message("Synthetic Ollama Cloud request.")[0] == (
-        "Synthetic Ollama Cloud legacy reply."
+        "Synthetic remote Ollama reply."
     )
-    assert "format" not in captured[0]["json"]
-    assert client.get_last_response_delivery_metadata().response_mode == "legacy_tags"
+    assert len(captured) == 1
+    assert "reply" in captured[0]["json"]["format"]["properties"]
+    assert client.get_last_response_delivery_metadata().response_mode == "json_schema"
 
 
 def test_ollama_missing_done_metadata_keeps_compatibility(monkeypatch):

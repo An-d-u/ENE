@@ -51,6 +51,18 @@ def test_shorter_pc_limit_and_invalid_settings_are_bounded():
     from src.core.stt_service import recording_limits
 
     assert recording_limits({"stt_max_record_sec": 2, "stt_min_record_sec": .5}) == (500, 2000)
-    assert recording_limits({"stt_max_record_sec": 500}) == (250, 30000)
+    assert recording_limits({"stt_max_record_sec": 500}) == (250, 300_000)
     assert recording_limits({"stt_min_record_sec": 3, "stt_max_record_sec": 1}) == (1000, 1000)
     assert recording_limits({"stt_min_record_sec": 10**400, "stt_max_record_sec": float("nan")}) == (250, 30000)
+
+
+def test_pc_recording_maximum_round_trips_through_settings(tmp_path):
+    from src.core.settings import Settings
+    from src.core.stt_service import recording_limits
+
+    paths = {"config_path": str(tmp_path / "settings.json"), "secret_path": str(tmp_path / "secret.json")}
+    settings = Settings(**paths)
+    assert settings.get("stt_max_record_sec") == 30
+    settings.set("stt_max_record_sec", 300)
+    settings.save()
+    assert recording_limits(Settings(**paths).config) == (250, 300_000)

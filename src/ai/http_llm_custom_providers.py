@@ -129,20 +129,33 @@ class GoogleCloudClient(_ScreenClientMixin):
             role = "model" if h.get("role") == "assistant" else "user"
             contents.append({"role": role, "parts": self._to_google_parts_from_history(h.get("content", ""))})
         contents.append({"role": "user", "parts": self._to_parts(context.user_content, images_data)})
+        generation_config = {
+            "temperature": generation_params["temperature"],
+            "topP": generation_params["top_p"],
+        }
+        if generation_params["max_tokens"] > 0:
+            generation_config["maxOutputTokens"] = generation_params["max_tokens"]
+        # 레거시 요청을 받는 기존 프록시는 이전 필드명을 그대로 사용한다.
+        config_key = "generation_config"
+        if (
+            request_descriptor is not None
+            and request_descriptor.attempt.mode is ResponseMode.JSON_SCHEMA
+            and context.request_kind is LLMRequestKind.FINAL_REPLY
+            and request_descriptor.schema is not None
+        ):
+            config_key = "generationConfig"
+            generation_config["responseFormat"] = {
+                "text": {"mimeType": "application/json", "schema": request_descriptor.schema}
+            }
         payload = {
             "contents": contents,
-            "generation_config": {
-                "temperature": generation_params["temperature"],
-                "topP": generation_params["top_p"],
-            },
+            config_key: generation_config,
             "systemInstruction": {
                 "parts": [{
                     "text": context.system_prompt
                 }]
             },
         }
-        if generation_params["max_tokens"] > 0:
-            payload["generation_config"]["maxOutputTokens"] = generation_params["max_tokens"]
         timeout = request_descriptor.timeout_seconds if request_descriptor is not None else 60
         response = _post_with_safe_errors(
             self.provider_name, self._endpoint(), requests.post,
@@ -504,9 +517,21 @@ class CohereClient(_CommonMixin):
         }
         if generation_params["max_tokens"] > 0:
             payload["max_tokens"] = generation_params["max_tokens"]
-
+        if (
+            request_descriptor is not None
+            and request_descriptor.attempt.mode is ResponseMode.JSON_SCHEMA
+            and context.request_kind is LLMRequestKind.FINAL_REPLY
+            and request_descriptor.schema is not None
+        ):
+            payload["response_format"] = {
+                "type": "json_object", "schema": request_descriptor.schema,
+            }
         timeout = request_descriptor.timeout_seconds if request_descriptor is not None else 60
-        response = _post_with_safe_errors(self.provider_name, self.endpoint, requests.post, headers=self._headers(), json=payload, timeout=timeout)
+        response = _post_with_safe_errors(
+            self.provider_name, self.endpoint, requests.post,
+            request_descriptor=request_descriptor,
+            headers=self._headers(), json=payload, timeout=timeout,
+        )
         _raise_for_status_with_detail(response, self.provider_name)
         data = response.json()
         text = data.get("text")

@@ -220,12 +220,12 @@ class _AsyncGeminiModels:
         return self.response
 
 
-def _life_response_for_wire(wire_format):
+def _response_body_for_wire(wire_format, text):
     if wire_format in {"openai_chat", "mistral"}:
         return {
             "choices": [
                 {
-                    "message": {"content": _LIFE_RESULT},
+                    "message": {"content": text},
                     "finish_reason": "stop",
                 }
             ]
@@ -233,27 +233,27 @@ def _life_response_for_wire(wire_format):
     if wire_format == "openai_responses":
         return {
             "status": "completed",
-            "output_text": _LIFE_RESULT,
+            "output_text": text,
         }
     if wire_format == "anthropic":
         return {
-            "content": [{"type": "text", "text": _LIFE_RESULT}],
+            "content": [{"type": "text", "text": text}],
             "stop_reason": "end_turn",
         }
     if wire_format == "google_cloud":
         return {
             "candidates": [
                 {
-                    "content": {"parts": [{"text": _LIFE_RESULT}]},
+                    "content": {"parts": [{"text": text}]},
                     "finishReason": "STOP",
                 }
             ]
         }
     if wire_format == "cohere":
-        return {"text": _LIFE_RESULT, "finish_reason": "COMPLETE"}
+        return {"text": text, "finish_reason": "COMPLETE"}
     if wire_format == "ollama":
         return {
-            "message": {"content": _LIFE_RESULT},
+            "message": {"content": text},
             "done": True,
             "done_reason": "stop",
         }
@@ -369,7 +369,7 @@ def test_every_runtime_client_executes_life_record_on_selected_wire_without_hist
                 "timeout": timeout,
             }
         )
-        return DummyHTTPResponse(_life_response_for_wire(expected_wire))
+        return DummyHTTPResponse(_response_body_for_wire(expected_wire, _LIFE_RESULT))
 
     monkeypatch.setattr(requests, "post", fake_post)
     client = create_llm_client(
@@ -471,6 +471,140 @@ def test_native_http_clients_expose_async_life_record_generation(factory):
         get_type_hints(client.generate_life_record_once).get("return")
         is OneShotGenerationResult
     )
+
+
+@pytest.fixture(params=("mistral", "google_cloud", "cohere"))
+def custom_schema_chat(request):
+    from tests.http_structured_fixtures import structured_settings
+
+    return create_llm_client(
+        LLMProviderConfig(
+            provider="custom_api", api_key="synthetic-key", model_name="synthetic-model",
+        ),
+        settings=structured_settings(
+            custom_api_format=request.param, custom_api_url="https://gateway.example.invalid/v1/chat",
+        ),
+    )
+
+
+def _capture_chat_formats(monkeypatch, wire, *outcomes):
+    formats = []
+    responses = iter(outcomes)
+
+    def fake_post(_url, *, json, **_kwargs):
+        if wire == "google_cloud":
+            if "generation_config" in json:
+                assert "generationConfig" not in json
+                assert "responseFormat" not in json["generation_config"]
+                formats.append(None)
+            else:
+                formats.append(json["generationConfig"]["responseFormat"])
+        else:
+            formats.append(json.get("response_format"))
+        outcome = next(responses)
+        if isinstance(outcome, DummyHTTPResponse):
+            return outcome
+        return DummyHTTPResponse(_response_body_for_wire(wire, outcome))
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    return formats
+
+
+def test_custom_chat_sends_native_final_and_repair_schema(monkeypatch, custom_schema_chat):
+    from src.ai.response_envelope import (
+        RESPONSE_ENVELOPE_SCHEMA_NAME,
+        RESPONSE_REPAIR_SCHEMA_NAME,
+        get_response_envelope_v1_schema,
+        get_response_repair_schema,
+    )
+    from tests.http_structured_fixtures import native_final_reply
+
+    client = custom_schema_chat
+    client.settings["enable_ene_thoughts"] = True
+    formats = _capture_chat_formats(
+        monkeypatch, client.wire_format,
+        native_final_reply("합성 도형은 둘입니다."),
+        '{"thought":"도형 수를 확인했다."}',
+    )
+
+    reply = client.send_message("가상의 도형을 세어 줘.")
+
+    assert (reply[0], reply[6]) == ("합성 도형은 둘입니다.", "도형 수를 확인했다.")
+    expected = [
+        (RESPONSE_ENVELOPE_SCHEMA_NAME, get_response_envelope_v1_schema()),
+        (RESPONSE_REPAIR_SCHEMA_NAME, get_response_repair_schema(("thought",))),
+    ]
+    if client.wire_format == "mistral":
+        assert formats == [
+            {
+                "type": "json_schema",
+                "json_schema": {"name": name, "strict": True, "schema": schema},
+            }
+            for name, schema in expected
+        ]
+    elif client.wire_format == "google_cloud":
+        assert formats == [
+            {"text": {"mimeType": "application/json", "schema": schema}}
+            for _, schema in expected
+        ]
+    else:
+        assert formats == [{"type": "json_object", "schema": schema} for _, schema in expected]
+
+
+def test_custom_chat_forced_legacy_omits_schema(monkeypatch, custom_schema_chat):
+    from tests.http_structured_fixtures import legacy_final_reply
+
+    client = custom_schema_chat
+    client.settings["structured_response_mode"] = "legacy"
+    formats = _capture_chat_formats(
+        monkeypatch, client.wire_format, legacy_final_reply("원형입니다."),
+    )
+
+    assert client.send_message("가상 도형의 모양을 알려 줘.")[0] == "원형입니다."
+    assert formats == [None]
+
+
+def test_mistral_on_openrouter_sends_only_mistral_schema_options(monkeypatch):
+    from tests.http_structured_fixtures import native_final_reply, structured_settings
+
+    client = create_llm_client(
+        LLMProviderConfig(provider="custom_api", api_key="synthetic-key", model_name="synthetic-model"),
+        settings=structured_settings(
+            custom_api_format="mistral", custom_api_url="https://openrouter.ai/api/v1/chat/completions",
+        ),
+    )
+    calls = []
+
+    def fake_post(_url, *, json, **_kwargs):
+        calls.append(json)
+        return DummyHTTPResponse(_response_body_for_wire("mistral", native_final_reply("도형 표식입니다.")))
+
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    assert client.send_message("가상 표식을 읽어 줘.")[0] == "도형 표식입니다."
+    payload, = calls
+    assert payload["response_format"]["type"] == "json_schema"
+    assert "provider" not in payload
+
+
+def test_custom_chat_explicit_unsupported_retries_and_caches_legacy(monkeypatch, custom_schema_chat):
+    from tests.http_structured_fixtures import legacy_final_reply
+
+    client = custom_schema_chat
+    unsupported_message = (
+        """Unknown name "responseFormat" at 'generationConfig': Cannot find field."""
+        if client.wire_format == "google_cloud" else "Unknown parameter: response_format"
+    )
+    unsupported = DummyHTTPResponse({"error": {"message": unsupported_message}}, status_code=400)
+    formats = _capture_chat_formats(
+        monkeypatch, client.wire_format, unsupported,
+        legacy_final_reply("사각형입니다."), legacy_final_reply("삼각형입니다."),
+    )
+
+    assert client.send_message("첫 번째 가상 도형은 어떤 모양이야?")[0] == "사각형입니다."
+    assert client.send_message("두 번째 가상 도형은 어떤 모양이야?")[0] == "삼각형입니다."
+    assert formats[0] is not None
+    assert formats[1:] == [None, None]
 
 
 @pytest.mark.parametrize(
@@ -909,8 +1043,9 @@ def test_debug_context_parity_logs_only_salted_fingerprints_and_metadata(monkeyp
     ],
     ids=["openai_compatible", "google_cloud", "cohere", "anthropic", "ollama"],
 )
-def test_provider_send_message_keeps_visible_assistant_output_in_history(monkeypatch, factory, request_method):
+def test_provider_send_message_keeps_visible_legacy_output_in_history(monkeypatch, factory, request_method):
     client = factory()
+    client.settings = {"structured_response_mode": "legacy"}
     monkeypatch.setattr(client, request_method, lambda *args, **kwargs: RAW_OUTPUT)
 
     text, emotion, tts_text, events, analysis, promises, thought, _goal_update, _proactive, _gesture, _mood = client.send_message("테스트")
@@ -1209,7 +1344,7 @@ def _build_task10_mistral_client():
         api_key="synthetic-key",
         model_name="synthetic-model",
         endpoint="https://example.com/v1/chat/completions",
-        provider_name="mistral",
+        provider_name="custom_api",
         settings=structured_settings(),
     )
 
@@ -1259,15 +1394,15 @@ def _build_task10_ollama_client():
 
 
 @pytest.mark.parametrize(
-    ("factory", "request_method", "native"),
+    ("factory", "request_method"),
     [
-        (_build_task10_openai_chat_client, "_request_openai", True),
-        (_build_task10_openai_responses_client, "_request_responses", True),
-        (_build_task10_mistral_client, "_request_openai", False),
-        (_build_task10_google_client, "_request_google", False),
-        (_build_task10_cohere_client, "_request_cohere", False),
-        (_build_task10_anthropic_client, "_request_anthropic", True),
-        (_build_task10_ollama_client, "_request_ollama", True),
+        (_build_task10_openai_chat_client, "_request_openai"),
+        (_build_task10_openai_responses_client, "_request_responses"),
+        (_build_task10_mistral_client, "_request_openai"),
+        (_build_task10_google_client, "_request_google"),
+        (_build_task10_cohere_client, "_request_cohere"),
+        (_build_task10_anthropic_client, "_request_anthropic"),
+        (_build_task10_ollama_client, "_request_ollama"),
     ],
     ids=(
         "openai-chat",
@@ -1283,26 +1418,19 @@ def test_provider_send_message_stores_visible_reply_only_in_history(
     monkeypatch,
     factory,
     request_method,
-    native,
 ):
     from tests.http_structured_fixtures import (
         install_client_request_sequence,
-        legacy_final_reply,
         native_final_reply,
     )
 
     visible_reply = "검증된 합성 표시 답변"
-    carrier = (
-        native_final_reply(visible_reply)
-        if native
-        else legacy_final_reply(visible_reply)
-    )
     client = factory()
     records = install_client_request_sequence(
         monkeypatch,
         client,
         request_method,
-        [carrier],
+        [native_final_reply(visible_reply)],
     )
 
     payload = client.send_message("중립 합성 입력")
@@ -1313,9 +1441,7 @@ def test_provider_send_message_stores_visible_reply_only_in_history(
         {"role": "user", "content": "중립 합성 입력"},
         {"role": "assistant", "content": visible_reply},
     ]
-    assert records[0].context.response_mode is (
-        ResponseMode.JSON_SCHEMA if native else ResponseMode.LEGACY_TAGS
-    )
+    assert records[0].context.response_mode is ResponseMode.JSON_SCHEMA
     metadata = client.get_last_response_delivery_metadata()
     assert metadata.response_mode == records[0].context.response_mode.value
     assert metadata.schema_version == "1"
@@ -1476,7 +1602,7 @@ def test_repair_is_historyless_and_uses_frozen_turn_context(monkeypatch):
 def test_memory_path_commits_original_user_message_only(monkeypatch):
     from tests.http_structured_fixtures import (
         install_client_request_sequence,
-        legacy_final_reply,
+        native_final_reply,
     )
 
     client = _build_task10_mistral_client()
@@ -1493,7 +1619,7 @@ def test_memory_path_commits_original_user_message_only(monkeypatch):
         monkeypatch,
         client,
         "_request_openai",
-        [legacy_final_reply("Visible memory reply.")],
+        [native_final_reply("Visible memory reply.")],
     )
 
     payload = asyncio.run(

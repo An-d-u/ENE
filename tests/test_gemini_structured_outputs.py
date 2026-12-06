@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from base64 import b64encode, urlsafe_b64encode
 from collections.abc import Mapping
 from copy import deepcopy
 from types import SimpleNamespace
@@ -7,10 +8,13 @@ from types import SimpleNamespace
 import pytest
 import subprocess
 import sys
+from google import genai
+import httpx
 
 from src.ai.llm_client import _mood_policy_callbacks as _gemini_mood_policy_callbacks
 from src.ai.response_envelope import RESPONSE_ENVELOPE_V1_SCHEMA
 from src.ai.response_protocol import (
+    ChatRequestHTTPError,
     LLMRequestKind,
     ProviderRefusalError,
     RESPONSE_ENVELOPE_SCHEMA_VERSION,
@@ -525,9 +529,8 @@ class _SyntheticGeminiError(RuntimeError):
 def test_gemini_explicit_native_parameter_unsupported_downgrades_and_caches(
     gemini_harness,
 ):
-    unsupported = _SyntheticGeminiError(
-        400,
-        "Unknown parameter: response_json_schema is unsupported",
+    unsupported = genai.errors.ClientError(
+        400, {"error": {"message": "Unknown parameter: response_json_schema is unsupported"}},
     )
     client = gemini_harness.client(
         [unsupported, "하향된 합성 답변 [normal]"],
@@ -542,6 +545,103 @@ def test_gemini_explicit_native_parameter_unsupported_downgrades_and_caches(
     cached = gemini_harness.client(["캐시된 합성 답변 [normal]"])
     assert "response_json_schema" not in gemini_harness.created_configs[0]
     assert cached.send_message("합성 캐시 입력")[0] == "캐시된 합성 답변"
+
+
+@pytest.mark.parametrize(("code", "reason"), [
+    (401, "시험 키를 확인하세요."), (404, "시험 모델이 없습니다."),
+    (429, "시험 할당량이 소진됐습니다."), (503, "시험 서버가 준비 중입니다."),
+])
+def test_gemini_text_http_error_preserves_reason_and_scrubs_raw_sdk_data(
+    gemini_harness, tmp_path, capsys, code, reason,
+):
+    from src.core.debug_logging import configure_debug_logging
+
+    key = "synthetic-key"
+    token = "demo-grid-token"
+    sent_key = "demo-transport-value"
+    private_detail = "fixture-detail-hidden-from-output"
+    tail = "가상 진단의 마지막 문장입니다."
+    message = f"{reason} {key} {sent_key} token={token} " + "합성 안내. " * 55 + tail
+    sent_request = httpx.Request("POST", "https://example.invalid/v1/text",
+                                 headers={"x-goog-api-key": sent_key})
+    sdk_error = genai.errors.APIError(
+        code, {"error": {"message": message, "details": [private_detail]}},
+        response=httpx.Response(code, request=sent_request),
+    )
+    initial = [{"role": "model", "parts": [{"text": "합성 격자입니다."}]}]
+    client = gemini_harness.client([sdk_error], history=initial)
+    configure_debug_logging({"debug_mode": True}, root=tmp_path)
+    try:
+        with pytest.raises(ChatRequestHTTPError) as caught:
+            client.send_message("합성 격자의 칸 수는?")
+    finally:
+        configure_debug_logging({"debug_mode": False}, root=tmp_path)
+
+    public = caught.value.public_message()
+    assert public.startswith(f"chat_request_error:HTTP {code}") and reason in public
+    log, = tmp_path.rglob("*.jsonl")
+    logged = log.read_text(encoding="utf-8")
+    assert reason in logged and tail in logged and tail not in public
+    output = public + logged + capsys.readouterr().out
+    assert all(secret not in output for secret in (key, token, sent_key, private_detail))
+    assert caught.value.__context__ is None
+    assert client.get_conversation_history() == initial
+    assert client.get_last_response_delivery_metadata().response_mode == ""
+    assert len(gemini_harness.sdk.send_message_configs) == 1
+
+
+@pytest.mark.parametrize("sdk_history", [False, True], ids=["dict", "sdk"])
+@pytest.mark.parametrize("binary_field", ["image", "signature"])
+def test_gemini_text_http_error_masks_only_reflected_history_bytes(
+    gemini_harness, tmp_path, sdk_history, binary_field,
+):
+    from src.core.debug_logging import configure_debug_logging
+
+    raw = b"\xfa\xfb\xfc\xfd\xfe\xff" * 8
+    encoded = b64encode(raw).decode("ascii")
+    standard_fragment = encoded[4:20]
+    urlsafe_fragment = urlsafe_b64encode(raw).decode("ascii")[4:20]
+    if binary_field == "image":
+        sdk_part = genai.types.Part.from_bytes(data=raw, mime_type="image/png")
+        dict_part = {"inlineData": {"mimeType": "image/png", "data": encoded}}
+        role = "user"
+    else:
+        sdk_part = genai.types.Part(text="합성 도형입니다.", thought_signature=raw)
+        dict_part = {"text": "합성 도형입니다.", "thoughtSignature": encoded}
+        role = "model"
+    item = (genai.types.Content(role=role, parts=[sdk_part]) if sdk_history else
+            {"role": role, "parts": [dict_part]})
+    reason = "이전 도형의 크기가 너무 큽니다."
+    failure = genai.errors.ClientError(400, {"error": {
+        "message": f"{reason} {standard_fragment} {urlsafe_fragment}",
+    }})
+    client = gemini_harness.client([failure], history=[item])
+    configure_debug_logging({"debug_mode": True}, root=tmp_path)
+    try:
+        with pytest.raises(ChatRequestHTTPError) as caught:
+            client.send_message("다음 가상 도형을 알려 줘.")
+    finally:
+        configure_debug_logging({"debug_mode": False}, root=tmp_path)
+
+    public = caught.value.public_message()
+    assert public.startswith("chat_request_error:HTTP 400") and reason in public
+    assert client.get_conversation_history() == [item]
+    log, = tmp_path.rglob("*.jsonl")
+    logged = log.read_text(encoding="utf-8")
+    assert reason in logged
+    assert all(fragment not in public + logged for fragment in (standard_fragment, urlsafe_fragment))
+
+
+@pytest.mark.parametrize("code", [True, "429", 399, 600])
+def test_gemini_sdk_error_without_integer_http_failure_is_unchanged(gemini_harness, code):
+    original = genai.errors.APIError(code, {"error": {"message": "시험 상태를 확인하세요."}})
+    client = gemini_harness.client([original])
+
+    with pytest.raises(genai.errors.APIError) as caught:
+        client.send_message("가상 표의 칸을 확인해 줘.")
+
+    assert caught.value is original
+    assert client.get_conversation_history() == []
 
 
 @pytest.mark.parametrize(

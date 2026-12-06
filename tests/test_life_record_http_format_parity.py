@@ -327,12 +327,12 @@ def test_native_http_serializers_remove_schema_carrier_for_strict_fallback(
     assert content_snapshot(captured[0]) == content_snapshot(captured[1])
 
 
-def test_life_record_descriptor_resolves_verified_and_unknown_profiles_by_life_key(
+def test_life_record_schema_is_chosen_by_wire_format_and_its_own_cache_key(
     monkeypatch,
 ):
     _patch_system_instruction(monkeypatch)
     native = _client()
-    strict = _client(endpoint="https://ollama.example.invalid/api/chat")
+    remote = _client(endpoint="https://ollama.example.invalid/api/chat")
     non_schema_native = OpenAICompatibleClient(
         api_key="synthetic-key",
         model_name="synthetic-model",
@@ -341,7 +341,7 @@ def test_life_record_descriptor_resolves_verified_and_unknown_profiles_by_life_k
     )
 
     native_descriptor = native._build_life_record_request_descriptor(PROMPT)
-    strict_descriptor = strict._build_life_record_request_descriptor(PROMPT)
+    remote_descriptor = remote._build_life_record_request_descriptor(PROMPT)
     non_schema_descriptor = (
         non_schema_native._build_life_record_request_descriptor(PROMPT)
     )
@@ -353,7 +353,7 @@ def test_life_record_descriptor_resolves_verified_and_unknown_profiles_by_life_k
 
     assert native_descriptor.response_mode is ResponseMode.JSON_SCHEMA
     assert native_after_final_downgrade.response_mode is ResponseMode.JSON_SCHEMA
-    assert strict_descriptor.response_mode is ResponseMode.LEGACY_TAGS
+    assert remote_descriptor.response_mode is ResponseMode.JSON_SCHEMA
     assert non_schema_descriptor.response_mode is ResponseMode.LEGACY_TAGS
     assert native_descriptor.capability_key.request_kind is LLMRequestKind.LIFE_RECORD
     assert native_descriptor.capability_key.schema_id == LIFE_RECORD_SCHEMA_ID
@@ -440,18 +440,18 @@ def test_remaining_http_clients_expose_async_life_record_generation(factory):
             lambda: _mistral_client(
                 "https://gateway.example.invalid/v1/chat/completions"
             ),
-            ResponseMode.LEGACY_TAGS,
+            ResponseMode.JSON_SCHEMA,
         ),
         (
             lambda: _google_client(
                 "https://gateway.example.invalid/v1beta/models/"
                 "{model}:generateContent"
             ),
-            ResponseMode.LEGACY_TAGS,
+            ResponseMode.JSON_SCHEMA,
         ),
         (
             lambda: _cohere_client("https://gateway.example.invalid/v1/chat"),
-            ResponseMode.LEGACY_TAGS,
+            ResponseMode.JSON_SCHEMA,
         ),
     ],
     ids=(
@@ -464,7 +464,7 @@ def test_remaining_http_clients_expose_async_life_record_generation(factory):
         "cohere-unverified",
     ),
 )
-def test_remaining_life_record_profiles_require_verified_official_endpoint(
+def test_life_record_uses_selected_wire_format_at_custom_endpoints(
     monkeypatch,
     factory,
     expected_mode,
@@ -479,7 +479,7 @@ def test_remaining_life_record_profiles_require_verified_official_endpoint(
     assert descriptor.capability_key.schema_version == LIFE_RECORD_SCHEMA_VERSION
 
 
-def test_custom_anthropic_requires_exact_official_endpoint_for_native(monkeypatch):
+def test_custom_anthropic_uses_native_format_at_both_endpoints(monkeypatch):
     _patch_system_instruction(monkeypatch)
     official = _anthropic_client()
     official.provider_name = "custom_api"
@@ -493,7 +493,7 @@ def test_custom_anthropic_requires_exact_official_endpoint_for_native(monkeypatc
     )
     assert (
         arbitrary._build_life_record_request_descriptor(PROMPT).response_mode
-        is ResponseMode.LEGACY_TAGS
+        is ResponseMode.JSON_SCHEMA
     )
 
 
@@ -523,7 +523,7 @@ def test_custom_anthropic_requires_exact_official_endpoint_for_native(monkeypatc
     ],
     ids=("openai-chat", "openai-responses"),
 )
-def test_custom_openai_wire_name_does_not_elevate_arbitrary_endpoint(
+def test_custom_openai_uses_native_format_at_both_endpoints(
     monkeypatch,
     factory,
     official_endpoint,
@@ -539,7 +539,7 @@ def test_custom_openai_wire_name_does_not_elevate_arbitrary_endpoint(
     )._build_life_record_request_descriptor(PROMPT).response_mode
 
     assert official_mode is ResponseMode.JSON_SCHEMA
-    assert arbitrary_mode is ResponseMode.LEGACY_TAGS
+    assert arbitrary_mode is ResponseMode.JSON_SCHEMA
 
 
 def test_mistral_official_life_record_uses_native_schema_without_history(
@@ -826,7 +826,7 @@ def test_cohere_official_life_record_uses_native_schema_without_history(
     ],
     ids=("mistral", "google-cloud", "cohere"),
 )
-def test_unverified_remaining_provider_uses_one_strict_historyless_request(
+def test_custom_gateway_uses_one_structured_historyless_request(
     monkeypatch,
     factory,
     post_target,
@@ -839,7 +839,7 @@ def test_unverified_remaining_provider_uses_one_strict_historyless_request(
     result = asyncio.run(factory().generate_life_record_once(PROMPT))
 
     assert len(captured) == 1
-    assert schema_path(captured[0]["json"]) is False
+    assert schema_path(captured[0]["json"])
     assert _payload_contains_value(captured[0]["json"], SYSTEM_INSTRUCTION)
     assert _payload_contains_value(captured[0]["json"], PROMPT)
     assert result.text == RAW_LIFE_RECORD
@@ -1036,7 +1036,7 @@ def test_ollama_verified_life_record_uses_fresh_schema_and_preserves_response(
     ) == (7, 3, 10)
 
 
-def test_ollama_unknown_endpoint_starts_with_one_strict_text_request(monkeypatch):
+def test_remote_ollama_starts_with_one_structured_request(monkeypatch):
     _patch_system_instruction(monkeypatch)
     captured = _install_sequence(
         monkeypatch,
@@ -1047,7 +1047,7 @@ def test_ollama_unknown_endpoint_starts_with_one_strict_text_request(monkeypatch
     result = asyncio.run(client.generate_life_record_once(PROMPT))
 
     assert len(captured) == 1
-    assert "format" not in captured[0]["json"]
+    assert captured[0]["json"]["format"]["type"] == "object"
     assert captured[0]["json"]["messages"] == [
         {"role": "system", "content": SYSTEM_INSTRUCTION},
         {"role": "user", "content": PROMPT},
@@ -1056,6 +1056,18 @@ def test_ollama_unknown_endpoint_starts_with_one_strict_text_request(monkeypatch
     assert result.token_usage.input_tokens == 4
     assert result.token_usage.output_tokens == 2
     assert result.token_usage.total_tokens is None
+
+
+def test_remote_ollama_respects_explicit_legacy_for_life_records(monkeypatch):
+    _patch_system_instruction(monkeypatch)
+    captured = _install_sequence(monkeypatch, [DummyHTTPResponse(_ollama_body())])
+    client = _client(endpoint="https://ollama.example.invalid/api/chat")
+    client.settings = {"structured_response_mode": "legacy"}
+
+    result = asyncio.run(client.generate_life_record_once(PROMPT))
+
+    request, = captured
+    assert result.text == RAW_LIFE_RECORD and "format" not in request["json"]
 
 
 def test_ollama_explicit_format_unsupported_falls_back_once_and_caches_life_only(

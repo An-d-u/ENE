@@ -91,21 +91,30 @@ def test_attachment_preview_and_send_recover_after_invalid_preview_and_unavailab
     assert {key: sent[key] for key in attachment} == attachment
 
 
+_TEST_CREDENTIAL = "synthetic-tile-credential"
+
+
+@pytest.fixture
+def custom_api_bridge(offline_chat_bridge, monkeypatch):
+    bridge = offline_chat_bridge
+    monkeypatch.setattr(get_i18n(), "language", "ko")
+    bridge.llm_client = create_llm_client(
+        LLMProviderConfig(provider="custom_api", model_name="synthetic-canvas", api_key=_TEST_CREDENTIAL),
+        settings=structured_settings(custom_api_format="openai_compatible", custom_api_url="https://example.invalid/v1"),
+    )
+    monkeypatch.setattr(chat_flow, "AIWorker", AIWorker)
+    return bridge
+
+
 @pytest.mark.parametrize(("status", "notice", "extensions"), [
     (422, "이미지 첨부", "py json csv log"), (401, "인증", "js ts tsx jsx"),
     (403, "권한", "yaml yml toml xml"), (429, "한도", "sql html css sh"),
     (503, "서버 오류", "bat ini c cpp"), (404, "API 요청", "h rs go java"),
 ])
 def test_custom_api_receives_mixed_attachments_and_reports_http_cause(
-    offline_chat_bridge, qt_application, monkeypatch, status, notice, extensions,
+    custom_api_bridge, qt_application, monkeypatch, status, notice, extensions,
 ):
-    bridge = offline_chat_bridge
-    monkeypatch.setattr(get_i18n(), "language", "ko")
-    bridge.llm_client = create_llm_client(
-        LLMProviderConfig(provider="custom_api", model_name="synthetic-canvas", api_key="synthetic"),
-        settings=structured_settings(custom_api_format="openai_compatible", custom_api_url="https://example.invalid/v1"),
-    )
-    monkeypatch.setattr(chat_flow, "AIWorker", AIWorker)
+    bridge = custom_api_bridge
     received = []
     reason = "합성 캔버스에서 보낸 진단 문장입니다."
 
@@ -135,6 +144,37 @@ def test_custom_api_receives_mixed_attachments_and_reports_http_cause(
     shared = bridge.chat_state.public_transcript.capture().messages[-1]
     assert shared.id == assistant["id"] and f"HTTP {status}" in shared.text and notice in shared.text
     assert reason not in shared.text
+
+
+@pytest.mark.parametrize(("status", "language", "notice"), [
+    (400, "ko", "대화 요청"), (413, "ko", "대화 요청"), (415, "en", "chat request"), (422, "ja", "チャット"),
+    (401, "ko", "인증"), (403, "ko", "권한"), (404, "ko", "모델"), (429, "ko", "한도"),
+    (503, "ko", "서버 오류"), (418, "ko", "API 요청에 실패"),
+])
+def test_text_http_error_shows_cause_and_keeps_provider_detail_on_pc(
+    custom_api_bridge, qt_application, monkeypatch, status, language, notice,
+):
+    bridge = custom_api_bridge
+    monkeypatch.setattr(get_i18n(), "language", language)
+    detail = "합성 도형 진단입니다."
+    raw_field = "합성 비공개 로그 필드"
+    response = DummyHTTPResponse(
+        {"error": {"message": f"{detail} {_TEST_CREDENTIAL}", "input": raw_field}}, status_code=status,
+    )
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: response)
+
+    assert bridge.send_to_ai("합성 격자에 칸을 추가합니다.").state == "accepted"
+    assert bridge.worker.wait(5000)
+    qt_application.sendPostedEvents(None, QEvent.Type.MetaCall)
+
+    pc = json.loads(bridge.get_companion_chat_state())["messages"][-1]
+    shared = bridge.chat_state.public_transcript.capture().messages[-1]
+    assert pc["id"] == shared.id and shared.role == "assistant"
+    assert f"HTTP {status}" in shared.text and notice in shared.text and "이미지" not in shared.text
+    if status == 404:
+        assert "경로" in shared.text
+    assert pc["text"].startswith(shared.text) and detail in pc["text"]
+    assert detail not in shared.text and _TEST_CREDENTIAL not in pc["text"] and raw_field not in pc["text"]
 
 
 def test_manual_summary_slot_is_exposed_to_qwebchannel(bridge):

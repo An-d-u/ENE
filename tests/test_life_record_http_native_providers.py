@@ -901,7 +901,7 @@ def test_arbitrary_custom_openai_chat_keeps_default_model_policy(monkeypatch):
     assert payload["max_tokens"] == 1234
     assert "max_completion_tokens" not in payload
     assert "reasoning_effort" not in payload
-    assert "response_format" not in payload
+    assert payload["response_format"]["type"] == "json_schema"
 
 
 def test_arbitrary_custom_openai_responses_keeps_default_model_policy(
@@ -933,7 +933,7 @@ def test_arbitrary_custom_openai_responses_keeps_default_model_policy(
     assert payload["top_p"] == 0.4
     assert payload["max_output_tokens"] == 1234
     assert "reasoning" not in payload
-    assert "text" not in payload
+    assert payload["text"]["format"]["type"] == "json_schema"
 
 
 @pytest.mark.parametrize(

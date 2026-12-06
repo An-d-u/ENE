@@ -1,7 +1,9 @@
 {
+  "chat.text_request_rejected": "サーバーがチャットのリクエストを受け付けませんでした。{reason}",
   "chat.image_request_rejected": "サーバーが画像を含むリクエストを受け付けませんでした。{reason}",
   "chat.api_authentication_failed": "APIの認証に失敗しました。{reason}",
   "chat.api_access_denied": "このAPIリクエストを実行する権限がありません。{reason}",
+  "chat.api_not_found": "指定したモデルまたはAPIのリクエスト先が見つかりません。{reason}",
   "chat.api_limit_reached": "APIのリクエスト数または利用量の上限に達しました。{reason}",
   "chat.api_server_error": "APIサーバーでエラーが発生しました。{reason}",
   "chat.api_request_failed": "APIリクエストに失敗しました。{reason}",

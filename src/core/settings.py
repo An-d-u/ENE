@@ -103,6 +103,7 @@ class Settings:
         "stt_device": "auto",
         "stt_compute_type": "int8",
         "stt_min_record_sec": 0.25,
+        "stt_max_record_sec": 30,
         "model_scale": 1.0,
         "model_x_percent": 50,  # 0-100%
         "model_y_percent": 50,  # 0-100%
