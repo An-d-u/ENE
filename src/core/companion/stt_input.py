@@ -5,11 +5,13 @@ from importlib.util import find_spec
 import time
 
 from ..stt_service import SttSettings, SttBusy, recording_limits, shared_stt_service
+from .input_protocol import PCM_BYTES_PER_MS, PCM_MAX_MS
 from .input_uploads import InputError
 
 
 def capture_stt_settings(owner):
-    minimum, maximum = recording_limits(getattr(owner, "settings", {}))
+    values = getattr(owner, "settings", {})
+    minimum, maximum = recording_limits(values, max_seconds=PCM_MAX_MS / 1000)
     reason = "ready"
     if find_spec("faster_whisper") is None:
         reason = "stt_unavailable"
@@ -17,7 +19,7 @@ def capture_stt_settings(owner):
         reason = "stt_busy"
     elif owner.life_record_state.phase != "idle" or (owner.worker and owner.worker.isRunning()):
         reason = "busy"
-    return SttSettings.from_mapping(getattr(owner, "settings", {})), minimum, maximum, reason
+    return SttSettings.from_mapping(values), minimum, maximum, reason
 
 
 @dataclass(frozen=True)
@@ -76,7 +78,7 @@ class SttInput:
                 or time.monotonic() >= item.expires or self.task is not None):
             raise InputError("stt_not_ready")
         length = fields["byte_length"]
-        if not item.minimum * 32 <= length <= item.maximum * 32:
+        if not item.minimum * PCM_BYTES_PER_MS <= length <= item.maximum * PCM_BYTES_PER_MS:
             self.recording = None
             raise InputError("recording_duration")
         # 시작 이후 PC가 다른 작업에 진입한 경우에도 모델 실행을 허용하지 않는다.

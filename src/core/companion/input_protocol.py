@@ -10,7 +10,9 @@ STT_TYPES = frozenset({"stt_limits_request", "stt_limits", "stt_begin", "stt_rea
                       "stt_transcribe", "stt_result", "stt_cancel"})
 CAMERA_TYPES = frozenset({"camera_share", "camera_state", "camera_question", "camera_observation"})
 UPLOAD_FEATURES = {"image": "chat_images_v1", "pcm": "stt_input_v1", "camera": "camera_v1"}
-UPLOAD_LIMITS = {"image": 4 * 1024 * 1024, "pcm": 960000, "camera": 1024 * 1024}
+PCM_MAX_MS = 30_000
+PCM_BYTES_PER_MS = 32  # 16kHz 모노 PCM16
+UPLOAD_LIMITS = {"image": 4 * 1024 * 1024, "pcm": PCM_MAX_MS * PCM_BYTES_PER_MS, "camera": 1024 * 1024}
 INPUT_TYPES = UPLOAD_TYPES | IMAGE_TYPES | STT_TYPES | CAMERA_TYPES
 INPUT_FROM_PHONE = frozenset({"input_reserve", "input_cancel", "chat_images_send", "chat_images_request",
                              "chat_images_limits_request", "stt_limits_request", "stt_begin", "stt_transcribe", "stt_cancel",
@@ -104,14 +106,14 @@ def normalize_input(kind, body):
             if len({item["id"] for item in result["images"]}) != len(images):
                 raise ProtocolError()
     elif kind in {"stt_limits", "stt_ready"}:
-        minimum = result["min_ms"] = integer_value(get("min_ms"), 0, 30000)
-        result["max_ms"] = integer_value(get("max_ms"), max(1, minimum), 30000)
+        minimum = result["min_ms"] = integer_value(get("min_ms"), 0, PCM_MAX_MS)
+        result["max_ms"] = integer_value(get("max_ms"), max(1, minimum), PCM_MAX_MS)
         if kind == "stt_limits":
             for name, value in (("sample_rate", 16000), ("channels", 1), ("sample_width", 2)):
                 result[name] = integer_value(get(name), value, value)
     elif kind == "stt_transcribe":
         result.update(upload_id=uuid_value(get("upload_id")), sha256=_digest(get("sha256")),
-                      byte_length=integer_value(get("byte_length"), 2, 960000))
+                      byte_length=integer_value(get("byte_length"), 2, UPLOAD_LIMITS["pcm"]))
         if result["byte_length"] % 2:
             raise ProtocolError()
     elif kind == "stt_result":

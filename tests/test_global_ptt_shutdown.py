@@ -11,6 +11,7 @@ from PyQt6.QtCore import QCoreApplication, QTimer
 
 from src.core import global_ptt as global_ptt_module
 from src.core.global_ptt import GlobalPTTController, _STTWorker
+from src.core.stt_service import SharedSttService
 
 
 @pytest.fixture(scope="module")
@@ -76,9 +77,10 @@ def input_devices(qapp, monkeypatch):
     monkeypatch.setitem(sys.modules, "pynput", pynput)
     monkeypatch.setitem(sys.modules, "pynput.keyboard", keyboard)
     monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(RawInputStream=mic))
-    monkeypatch.setitem(sys.modules, "faster_whisper", ModuleType("faster_whisper"))
-    service = Mock()
-    service.transcribe_pcm16.return_value = "합성 음성"
+    model = Mock()
+    model.transcribe.return_value = ([SimpleNamespace(text="합성 음성")], None)
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=Mock(return_value=model)))
+    service = Mock(wraps=SharedSttService())
     monkeypatch.setattr(global_ptt_module, "shared_stt_service", lambda: service)
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(global_ptt_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
@@ -87,7 +89,7 @@ def input_devices(qapp, monkeypatch):
     controller = GlobalPTTController()
     yield SimpleNamespace(
         controller=controller, listeners=listeners, service=service,
-        mic=mic, clock=clock, deadline=deadline,
+        mic=mic, model=model, clock=clock, deadline=deadline,
     )
     controller.shutdown()
 
@@ -144,7 +146,7 @@ def test_settings_rebind_the_hotkey_once_and_cancel_an_active_recording(input_de
 
 @pytest.mark.parametrize(
     ("minimum", "maximum", "min_sec", "max_sec"),
-    [("입력 오류", None, 0.25, 30), (-2, 0, 0.1, 1), (9, 90, 3, 30)],
+    [("입력 오류", None, 0.25, 30), (-2, 0, 0.1, 1), (9, 90, 3, 90), (0.25, 500, 0.25, 300)],
 )
 def test_settings_bound_recording_length_and_transcribe_audio_at_timeout(
     input_devices, qapp, minimum, maximum, min_sec, max_sec
@@ -159,28 +161,30 @@ def test_settings_bound_recording_length_and_transcribe_audio_at_timeout(
     controller.apply_settings({"stt_min_record_sec": min_sec, "stt_max_record_sec": max_sec})
     listener, = devices.listeners
     trigger = SimpleNamespace(name="alt_l")
-    pcm = b"\x01\x00" * 1000
 
     def record_for(seconds):
         listener.on_press(trigger)
         assert devices.deadline.isActive()
         assert devices.deadline.interval() == max_sec * 1000
+        pcm = b"\x01\x00" * round(16_000 * seconds)
         devices.mic.call_args.kwargs["callback"](pcm, len(pcm) // 2, None, None)
         devices.clock.now += seconds
+        return len(pcm) // 2
 
     record_for(min_sec - 0.01)
     listener.on_release(trigger)
     assert discarded == started
     devices.service.transcribe_pcm16.assert_not_called()
 
-    record_for(min_sec + 0.01)
+    released_frames = record_for(max(min_sec + 0.01, max_sec / 2))
     listener.on_release(trigger)
     _process_events_until(qapp, lambda: len(transcripts) == 1)
-    record_for(max_sec)
+    timed_frames = record_for(max_sec)
     devices.deadline.timeout.emit()
     _process_events_until(qapp, lambda: len(transcripts) == 2)
     assert transcripts == [("합성 음성", token) for token in started[1:]]
-    assert [call.args for call in devices.service.transcribe_pcm16.call_args_list] == [(pcm,), (pcm,)]
+    model_frames = [call.kwargs["audio"].size for call in devices.model.transcribe.call_args_list]
+    assert model_frames == [released_frames, timed_frames]
     assert not devices.deadline.isActive()
 
 

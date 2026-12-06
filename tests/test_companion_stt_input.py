@@ -4,37 +4,62 @@ from hashlib import sha256
 import threading
 from types import SimpleNamespace
 
+import pytest
+
+from src.core.companion import stt_input
 from src.core.companion.extension_protocol import ExtensionContext
-from src.core.companion.input_uploads import UploadStore
+from src.core.companion.input_uploads import InputError, UploadStore
 from src.core.companion.protocol import decode_message, encode_message
 from src.core.companion.stt_input import SttInput
 from src.core.stt_service import SharedSttService, SttSettings
 from tests.companion_helpers import sample_id
 
 
-def run_case(operation):
+def run_case(operation, *, snapshot=None):
     async def run():
         context = ExtensionContext(1, sample_id(1), sample_id(2), sample_id(3))
         emitted = []
         settings = [SttSettings(language="ko")]
         async def call(name, _):
             assert name == "stt_settings"
-            return settings[0], 100, 1000, "ready"
+            return snapshot() if snapshot else (settings[0], 100, 1000, "ready")
         session = SimpleNamespace(extension_context=context, context=object(), synced=True,
             uploads=UploadStore(context), adapter=SimpleNamespace(call=call),
             queue=lambda value, **_: emitted.append(decode_message(encode_message(value)).to_dict()))
         def message(kind, **fields):
+            fields.setdefault("query_id" if kind == "stt_limits_request" else "command_id", sample_id(5))
             return decode_message(encode_message(dict(type=kind, protocol_version=1,
                 registration_generation=1, server_epoch=context.server_epoch, connection_generation=context.connection_generation,
-                conversation_id=context.conversation_id, command_id=sample_id(5), **fields)))
-        def upload():
-            body = b"\0\0" * 1600
+                conversation_id=context.conversation_id, **fields)))
+        def upload(duration_ms=100):
+            body = b"\0\0" * (16 * duration_ms)
             digest = sha256(body).hexdigest()
             key = session.uploads.reserve(context, sample_id(6), "pcm", len(body), digest)
             session.uploads.begin(context, key, len(body)); session.uploads.append(context, key, body); session.uploads.finish(context, key)
             return dict(upload_id=key, sha256=digest, byte_length=len(body))
         await operation(session, emitted, settings, message, upload)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(("pc_max_sec", "min_ms", "max_ms"), [(300, 3000, 30_000), (2, 2000, 2000)])
+def test_mobile_stt_respects_both_pc_and_transport_limits(monkeypatch, pc_max_sec, min_ms, max_ms):
+    owner = SimpleNamespace(settings={"stt_min_record_sec": 60, "stt_max_record_sec": pc_max_sec},
+                            life_record_state=SimpleNamespace(phase="idle"), worker=None)
+    monkeypatch.setattr(stt_input, "find_spec", lambda _: object())
+
+    async def operation(session, emitted, _settings, message, upload):
+        service = SimpleNamespace(busy=False, transcribe_pcm16=lambda *_: "합성 결과")
+        boundary = SttInput(session, service)
+        await boundary.receive(message("stt_limits_request"))
+        await boundary.receive(message("stt_begin"))
+        assert [(item["min_ms"], item["max_ms"]) for item in emitted] == [(min_ms, max_ms)] * 2
+        with pytest.raises(InputError, match="invalid_request"):
+            upload(30_001)
+        await boundary.receive(message("stt_transcribe", **upload(max_ms)))
+        await boundary.task
+        assert emitted[-1]["status"] == "complete"
+
+    run_case(operation, snapshot=lambda: stt_input.capture_stt_settings(owner))
 
 
 def test_begin_captures_settings_and_result_never_creates_chat():
