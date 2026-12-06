@@ -31,6 +31,7 @@ from ..core.debug_logging import (
 )
 
 from ..conversation_format import prepend_message_time
+from .http_web_search import declare_search_tool, has_search_call, prepend_search_context, search_continuation
 from .llm_provider import CUSTOM_RESPONSE_WIRE_FORMATS
 from .memory_context_builder import build_memory_context as build_common_memory_context
 from .openai_model_policy import normalize_reasoning_effort
@@ -96,7 +97,11 @@ from .runtime_prompt_settings import (
 )
 from .summary_prompt import build_summary_prompt, build_summary_prompt_from_text
 from .tool_calling import (
-    build_web_search_context_from_settings,
+    WEB_SEARCH_DECISION_SYSTEM_PROMPT,
+    WebSearchTurn,
+    _is_manual_search_command,
+    is_web_search_combination_unsupported,
+    prepare_web_search,
     compose_contextual_message,
     create_web_search_decision_provider,
 )
@@ -904,6 +909,13 @@ def _parse_summary_memory_meta_lines(meta_lines: list[str]) -> dict:
     """요약 응답의 MEMORY_META 줄을 정규화된 딕셔너리로 변환한다."""
     return parse_summary_memory_meta(meta_lines)
 
+@dataclass(frozen=True, repr=False)
+class _HTTPWebSearch:
+    turn: WebSearchTurn | None
+    usage: TurnTokenUsageAccumulator
+    screen_context: str = ""
+
+
 @dataclass(frozen=True)
 class HTTPFinalRequestDescriptor:
     """한 번의 최종 응답 시도에 고정된 HTTP 요청 정보."""
@@ -913,7 +925,13 @@ class HTTPFinalRequestDescriptor:
     schema_name: str = ""
     schema: dict | None = None
     timeout_seconds: float = 60.0
-    prepare_screen_payload: Callable[[dict], None] | None = field(default=None, repr=False)
+    prepare_screen_payload: Callable[[dict, dict | None], None] | None = field(default=None, repr=False)
+    screen_available: Callable[[], bool] | None = field(default=None, repr=False)
+    web_search: WebSearchTurn | None = field(default=None, repr=False)
+    screen_search_context: str = field(default="", repr=False)
+    offer_web_search: bool = False
+    mark_search_unsupported: Callable[[], None] | None = field(default=None, repr=False)
+    search_usage: TurnTokenUsageAccumulator | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -1035,62 +1053,33 @@ def _normalize_capability_failure_usage(
         data = response.json()
     except Exception:
         data = None
-    if not isinstance(data, dict):
-        data = {}
+    return _http_response_usage(data, descriptor.profile.wire_format)
 
-    wire_format = _normalize_profile_value(descriptor.profile.wire_format)
-    if wire_format == "ollama":
-        total_key = (
-            "total_tokens"
-            if "total_tokens" in data
-            else "total"
-        )
-        return normalize_one_shot_usage(
-            data,
-            input_key="prompt_eval_count",
-            output_key="eval_count",
-            total_key=total_key,
-        )
-    if wire_format in {"openai_chat", "openai_responses", "mistral"}:
-        return normalize_one_shot_usage(
-            data.get("usage"),
-            input_key=(
-                "input_tokens"
-                if wire_format == "openai_responses"
-                else "prompt_tokens"
-            ),
-            output_key=(
-                "output_tokens"
-                if wire_format == "openai_responses"
-                else "completion_tokens"
-            ),
-        )
-    if wire_format == "anthropic":
-        return normalize_one_shot_usage(
-            data.get("usage"),
-            input_key="input_tokens",
-            output_key="output_tokens",
-        )
-    if wire_format == "google_cloud":
-        return normalize_one_shot_usage(
-            data.get("usageMetadata"),
-            input_key="promptTokenCount",
-            output_key="candidatesTokenCount",
-            total_key="totalTokenCount",
-        )
-    if wire_format == "cohere":
+
+def _http_response_usage(data, wire: str, *, derive_total: bool = False) -> dict[str, int | None]:
+    data = data if isinstance(data, dict) else {}
+    source = data.get("usage")
+    input_key, output_key, total_key = "input_tokens", "output_tokens", "total_tokens"
+    if wire in {"openai_chat", "mistral"}:
+        input_key, output_key = "prompt_tokens", "completion_tokens"
+    elif wire == "ollama":
+        source = data
+        input_key, output_key = "prompt_eval_count", "eval_count"
+        total_key = "total_tokens" if "total_tokens" in data else "total"
+    elif wire == "google_cloud":
+        source = data.get("usageMetadata")
+        input_key, output_key, total_key = "promptTokenCount", "candidatesTokenCount", "totalTokenCount"
+    elif wire == "cohere":
         meta = data.get("meta")
-        billed_units = meta.get("billed_units") if isinstance(meta, dict) else None
-        return normalize_one_shot_usage(
-            billed_units,
-            input_key="input_tokens",
-            output_key="output_tokens",
-        )
-    return normalize_one_shot_usage(
-        None,
-        input_key="input_tokens",
-        output_key="output_tokens",
-    )
+        source = meta.get("billed_units") if isinstance(meta, dict) else None
+    elif wire not in {"openai_responses", "anthropic"}:
+        source = None
+    usage = normalize_one_shot_usage(source, input_key=input_key, output_key=output_key, total_key=total_key)
+    if (derive_total and wire != "google_cloud" and isinstance(source, dict) and total_key not in source
+            and usage["input_tokens"] is not None and usage["output_tokens"] is not None):
+        total = usage["input_tokens"] + usage["output_tokens"]
+        usage["total_tokens"] = total if is_valid_token_count(total) else None
+    return usage
 
 
 def _safe_life_record_transport_failure(
@@ -1346,12 +1335,14 @@ def _handle_http_error_response(response, url, headers, payload, request_descrip
     return _ChatResponseHTTPError(response, error_type(_safe_error_status(response), redact(detail)))
 
 
-def _post_with_safe_errors(
+def _post_once_with_safe_errors(
     provider_name: str,
     url: str,
     post_request: Callable[..., object],
     debug_model: str | None = None,
     request_descriptor: HTTPFinalRequestDescriptor | None = None,
+    *,
+    unsearched_payload: dict | None = None,
     **kwargs,
 ):
     try:
@@ -1359,7 +1350,7 @@ def _post_with_safe_errors(
         if request_descriptor is not None and request_descriptor.prepare_screen_payload is not None:
             # 리디렉션 재전송과 서버가 화면을 반사한 오류 본문의 디버그 저장을 막는다.
             kwargs["allow_redirects"] = False
-            request_descriptor.prepare_screen_payload(payload)
+            request_descriptor.prepare_screen_payload(payload, unsearched_payload)
             return post_request(url, **kwargs)
         model = debug_model or (payload.get("model") if isinstance(payload, dict) else None)
         chat_error = None
@@ -1387,6 +1378,88 @@ def _post_with_safe_errors(
     raise error_type(
         f"provider={provider} status=unknown category=network_error"
     ) from None
+
+
+def _post_with_safe_errors(
+    provider_name: str, url: str, post_request: Callable[..., object],
+    debug_model: str | None = None, request_descriptor: HTTPFinalRequestDescriptor | None = None, **kwargs,
+):
+    descriptor = request_descriptor
+    if descriptor is None or descriptor.web_search is None:
+        response = _post_once_with_safe_errors(provider_name, url, post_request, debug_model, descriptor, **kwargs)
+        if descriptor is not None and descriptor.search_usage is not None and getattr(response, "status_code", 200) < 400:
+            descriptor.search_usage.record(_http_response_usage(response.json(), descriptor.context.provider_format, derive_total=True))
+        return response
+
+    turn = descriptor.web_search
+    wire = descriptor.context.provider_format
+    original = kwargs.pop("json")
+    can_send = descriptor.screen_available
+
+    def send(payload, *, after_search=False):
+        return _post_once_with_safe_errors(
+            provider_name, url, post_request, debug_model, descriptor, json=payload,
+            unsearched_payload=original if after_search else None, **kwargs,
+        )
+
+    def record_usage(response):
+        if getattr(response, "status_code", 200) >= 400:
+            return None
+        data = response.json()
+        if descriptor.search_usage is not None:
+            descriptor.search_usage.record(_http_response_usage(data, wire, derive_total=True))
+        return data
+
+    def record_rejected_usage(response):
+        if descriptor.search_usage is not None:
+            try:
+                usage = _http_response_usage(response.json(), wire, derive_total=True)
+            except (ValueError, TypeError):
+                return
+            if any(value is not None for value in usage.values()):
+                descriptor.search_usage.record(usage)
+
+    def send_final(payload):
+        response = send(payload, after_search=True)
+        record_usage(response)
+        return response
+
+    if not descriptor.offer_web_search:
+        payload = copy.deepcopy(original)
+        if descriptor.attempt.phase != "repair" and turn.result_context and (not can_send or can_send()):
+            prepend_search_context(payload, wire, turn.result_context)
+        return send_final(payload)
+
+    primary = copy.deepcopy(original)
+    declare_search_tool(primary, wire)
+    try:
+        response = send(primary)
+    except _ChatResponseHTTPError as failure:
+        response = failure.response
+        record_rejected_usage(response)
+        if not is_web_search_combination_unsupported(response.status_code, _extract_error_detail(response)):
+            raise
+    else:
+        status = getattr(response, "status_code", 200)
+        if status < 400:
+            data = record_usage(response)
+            if not has_search_call(data, wire):
+                return response
+            if can_send and not can_send():
+                return send_final(copy.deepcopy(original))
+            continuation = search_continuation(original, data, wire, turn, can_search=can_send)
+            return send_final(continuation) if continuation is not None else response
+        record_rejected_usage(response)
+        if not is_web_search_combination_unsupported(status, _extract_error_detail(response)):
+            return response
+
+    # 구조화 출력 자체는 유지하고 명시적으로 거절된 도구 조합만 직렬 판단으로 돌린다.
+    if descriptor.mark_search_unsupported:
+        descriptor.mark_search_unsupported()
+    fallback = copy.deepcopy(original)
+    if not can_send or can_send():
+        prepend_search_context(fallback, wire, turn.fallback_context(can_search=can_send))
+    return send_final(fallback)
 
 
 def _normalize_generation_params(params: dict | None) -> dict:
@@ -1521,6 +1594,7 @@ class _CommonMixin:
         settings_source: object | None = None,
         history_snapshot: list[dict] | None = None,
         generation_params_snapshot: dict | None = None,
+        web_search_decision: bool = False,
     ) -> LLMRequestContext:
         normalized_request_kind = LLMRequestKind(request_kind)
         normalized_response_mode = ResponseMode(response_mode)
@@ -1549,7 +1623,7 @@ class _CommonMixin:
             request_kind=normalized_request_kind,
             response_mode=normalized_response_mode,
             schema_version=str(schema_version),
-            system_prompt=build_runtime_system_prompt(
+            system_prompt=WEB_SEARCH_DECISION_SYSTEM_PROMPT if web_search_decision else build_runtime_system_prompt(
                 include_sub_prompt=include_sub_prompt,
                 include_analysis_appendix=True,
                 settings_source=prompt_settings,
@@ -1560,7 +1634,7 @@ class _CommonMixin:
             history=copy.deepcopy(history_source) if include_history else [],
             attachments_metadata=attachments,
             include_sub_prompt=include_sub_prompt,
-            generation_params=dict(generation_source),
+            generation_params={**generation_source, "temperature": 0.0} if web_search_decision else dict(generation_source),
         )
         fingerprint = context.fingerprint()
         self._last_request_context_fingerprint = fingerprint
@@ -1650,6 +1724,7 @@ class _CommonMixin:
         provider_format: str,
         attachments_metadata: list[dict] | None = None,
         mood_event_context: Mapping[str, str] | None = None,
+        web_search: _HTTPWebSearch | None = None,
     ) -> LLM_RESPONSE_TUPLE:
         """최종 응답을 검증한 뒤 사용자에게 보이는 텍스트만 대화 기록에 저장한다."""
         self._last_response_delivery_metadata = ResponseDeliveryMetadata.empty()
@@ -1691,7 +1766,17 @@ class _CommonMixin:
             mood_event_context=mood_event_context,
         )
 
+        turn = web_search.turn if web_search else None
+        search_offered = False
+        self._last_http_token_usage = web_search.usage if web_search else None
+
+        def mark_search_unsupported():
+            self.__dict__.setdefault("_unsupported_web_search", set()).add((capability_key, initial_mode))
+
         def request_attempt(attempt: ResponseAttempt) -> ProviderResponse:
+            nonlocal search_offered
+            offer = turn is not None and not search_offered and attempt.phase == "primary"
+            search_offered |= offer
             is_repair = attempt.phase == "repair"
             if is_repair:
                 request_user_content = build_response_repair_prompt(
@@ -1750,6 +1835,9 @@ class _CommonMixin:
                 schema_name=schema_name,
                 schema=schema,
                 timeout_seconds=20.0 if is_repair else 60.0,
+                web_search=turn, offer_web_search=offer, mark_search_unsupported=mark_search_unsupported,
+                search_usage=web_search.usage if web_search else None,
+                screen_search_context=web_search.screen_context if web_search else "",
             )
             public_error = None
             try:
@@ -1826,13 +1914,10 @@ class _CommonMixin:
             ResponseDeliveryMetadata.empty(),
         )
 
-    def get_last_token_usage(self) -> dict[str, None]:
-        """HTTP 제공자는 아직 공통 토큰 사용량을 수집하지 않으므로 빈 값을 반환한다."""
-        return {
-            "input_tokens": None,
-            "output_tokens": None,
-            "total_tokens": None,
-        }
+    def get_last_token_usage(self) -> dict[str, int | None]:
+        """검색 도구를 쓴 턴에 실제로 반환된 사용량만 합산한다."""
+        usage = getattr(self, "_last_http_token_usage", None)
+        return (usage or TurnTokenUsageAccumulator()).snapshot()
 
     def _build_life_record_request_descriptor(
         self,
@@ -2060,14 +2145,26 @@ class _CommonMixin:
         self._history.append({"role": "user", "content": user_content})
         self._history.append({"role": "assistant", "content": assistant_content})
 
-    def _create_web_search_decision_provider(self):
-        return create_web_search_decision_provider(
-            lambda prompt: self._request_one_shot_raw(
-                prompt,
-                request_kind=LLMRequestKind.DECISION,
-                include_sub_prompt=False,
-            )
-        )
+    def _create_web_search_decision_provider(self, usage=None):
+        usage = usage or TurnTokenUsageAccumulator()
+
+        def generate(prompt):
+            before = usage.attempt_count
+            try:
+                return self._request_one_shot_raw(
+                    prompt, request_kind=LLMRequestKind.DECISION, include_sub_prompt=False,
+                    search_decision_usage=usage,
+                )
+            finally:
+                if before == usage.attempt_count:
+                    usage.record(None)
+        return create_web_search_decision_provider(generate)
+
+    def _one_shot_response_data(self, response, search_decision_usage):
+        data = response.json()
+        if search_decision_usage is not None:
+            search_decision_usage.record(_http_response_usage(data, self.wire_format, derive_total=True))
+        return data
 
     def _to_openai_input_content(self, content) -> list[dict]:
         items = []
@@ -2256,7 +2353,49 @@ class _CommonMixin:
             include_life_record_context=include_life_record_context,
         )
 
-    async def _build_contextual_message(
+    def _web_search_capability(self) -> tuple[ResponseCapabilityKey, ResponseMode] | None:
+        profile = ProviderProfile(self.provider_name, self.wire_format, self.endpoint, self.model_name)
+        named = profile.provider
+        if named == "custom_api":
+            official = _official_profile_for_endpoint(profile.wire_format, profile.endpoint)
+            named = official[0] if official else ""
+        if named not in {"openai", "openrouter", "anthropic"} or profile.wire_format not in {
+            "openai_chat", "openai_responses", "anthropic",
+        }:
+            return None
+        key = build_capability_key(profile)
+        mode = _HTTP_RESPONSE_CAPABILITY_REGISTRY.resolve(
+            profile, _settings_to_dict(getattr(self, "settings", None)).get("structured_response_mode") or "auto",
+            capability_key=key,
+        )
+        return None if mode is ResponseMode.STRICT_TOOL else (key, mode)
+
+    def _prepare_http_search(self, message, *, latest_user_message="", recent_context="", progress_callback=None, can_search=None):
+        capability = self._web_search_capability() if self._setting_enabled("web_search_enabled") else None
+        compatible = capability is not None and capability not in getattr(self, "_unsupported_web_search", ())
+        usage = TurnTokenUsageAccumulator()
+        context, turn = prepare_web_search(
+            getattr(self, "settings", None), function_calling=compatible,
+            message=message, latest_user_message=latest_user_message or "", recent_context=recent_context or "",
+            progress_callback=progress_callback, decision_provider=self._create_web_search_decision_provider(usage),
+            search_cache=self._get_web_search_cache(), turn_index=self._next_web_search_turn_index(), can_search=can_search,
+        )
+        manual = _is_manual_search_command(latest_user_message or message)
+        if can_search is not None and not manual and usage.attempt_count:
+            # 직렬로 받은 검색 결과도 화면을 붙일 때까지 원래 질문과 분리한다.
+            return "", _HTTPWebSearch(turn, usage, context)
+        return context, _HTTPWebSearch(turn, usage) if turn or usage.attempt_count or manual else None
+
+    def _direct_search(self, message, history_user_content, turn):
+        if history_user_content is None and (
+            self._setting_enabled("web_search_enabled") or _is_manual_search_command(message)
+        ):
+            search_context, turn = self._prepare_http_search(message)
+            if search_context:
+                message = compose_contextual_message(message, web_search_context=search_context)
+        return message, turn
+
+    async def _build_searchable_message(
         self,
         message: str,
         *,
@@ -2268,7 +2407,8 @@ class _CommonMixin:
         head_pat_count_before_message: int | None = None,
         include_life_record_context: bool = False,
         progress_callback=None,
-    ) -> str:
+        can_search=None,
+    ) -> tuple[str, _HTTPWebSearch | None]:
         search_query = str(memory_search_text or "").strip() or message
         primary_query = str(latest_user_message or "").strip() or search_query
         support_context = str(recent_memory_context or "").strip()
@@ -2286,21 +2426,15 @@ class _CommonMixin:
             primary_query,
             **memory_context_kwargs,
         )
-        web_search_context = build_web_search_context_from_settings(
-            getattr(self, "settings", None),
-            message=message,
-            latest_user_message=str(latest_user_message or ""),
-            recent_context=support_context,
-            progress_callback=progress_callback,
-            decision_provider=self._create_web_search_decision_provider(),
-            search_cache=self._get_web_search_cache(),
-            turn_index=self._next_web_search_turn_index(),
+        web_search_context, turn = self._prepare_http_search(
+            message, latest_user_message=latest_user_message,
+            recent_context=support_context, progress_callback=progress_callback, can_search=can_search,
         )
         return compose_contextual_message(
             message,
             memory_context=memory_context,
             web_search_context=web_search_context,
-        )
+        ), turn
 
     def _get_web_search_cache(self) -> dict:
         cache = getattr(self, "_web_search_cache", None)

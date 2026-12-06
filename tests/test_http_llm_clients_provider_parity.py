@@ -500,7 +500,7 @@ def test_http_web_search_decision_uses_decision_request_kind(monkeypatch):
     monkeypatch.setattr(client, "_request_one_shot_raw", generate)
     decision = client._create_web_search_decision_provider()("합성 최신 정보 질문")
     assert decision.should_search is False
-    assert generate.call_args.kwargs == {"request_kind": LLMRequestKind.DECISION, "include_sub_prompt": False}
+    assert generate.call_args.kwargs["request_kind"] is LLMRequestKind.DECISION
     generate.assert_called_once()
 
 

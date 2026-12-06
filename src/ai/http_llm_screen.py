@@ -19,6 +19,7 @@ from .http_llm_common import (
     _CommonMixin,
     is_explicit_structured_output_unsupported,
 )
+from .http_web_search import prepend_user_search_context
 from .input_device_context import append_input_device_context
 from .visual_summary import extract_visual_summary, summary_instruction, summary_schema
 from .response_pipeline import ResponseAttempt
@@ -103,25 +104,31 @@ def _append_screen_part(wire_format: str, current: dict, encoded: str | None) ->
 
 
 def _prepare_screen_payload(
-    payload: dict, descriptor: HTTPFinalRequestDescriptor, frame: ScreenFrame,
+    payload: dict, descriptor: HTTPFinalRequestDescriptor, frame: ScreenFrame, unsearched: dict | None,
 ) -> None:
     wire = descriptor.context.provider_format
     messages_key = {"google_cloud": "contents", "openai_responses": "input"}.get(wire, "messages")
     messages = payload[messages_key]
-    current = messages[-1]
+    # 이어지는 도구 결과가 있더라도 화면은 원래 사용자의 질문에만 붙인다.
+    index = len(unsearched[messages_key]) - 1 if unsearched is not None else -1
     jpeg = frame.read()
     if jpeg and descriptor.attempt.phase == "repair":
-        # 누락된 음성/생각 필드를 고치는 요청에는 보존한 답변 텍스트만 사용한다.
         return
     if jpeg:
         encoded = base64.b64encode(jpeg).decode("ascii")
+        current = prepend_user_search_context(messages[index], wire, descriptor.screen_search_context)
         with_image = _append_screen_part(wire, current, encoded)
         if frame.read() is not None:
-            messages[-1] = with_image
+            messages[index] = with_image
             return
     if descriptor.context.request_kind is LLMRequestKind.PLAIN_TEXT:
         raise _ObservationExpired()
-    messages[-1] = _append_screen_part(wire, current, None)
+    if unsearched is not None:
+        # 권한을 잃으면 화면에서 유래할 수 있는 검색어·도구 응답도 함께 버린다.
+        payload.clear()
+        payload.update(unsearched)
+        messages = payload[messages_key] = list(unsearched[messages_key])
+    messages[index] = _append_screen_part(wire, messages[index], None)
 
 
 class _ScreenClientMixin(_CommonMixin):
@@ -170,7 +177,8 @@ class _ScreenClientMixin(_CommonMixin):
                 schema=summary_schema(descriptor.schema) if descriptor.schema else None)
         with_screen = replace(
             descriptor,
-            prepare_screen_payload=lambda payload: _prepare_screen_payload(payload, descriptor, frame),
+            prepare_screen_payload=lambda payload, original: _prepare_screen_payload(payload, descriptor, frame, original),
+            screen_available=lambda: frame.read() is not None,
         )
         try:
             response = request(descriptor.context.user_content, request_descriptor=with_screen)
@@ -208,7 +216,8 @@ class _ScreenClientMixin(_CommonMixin):
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
         """일반 대화의 문맥과 응답 규약을 유지하고 현재 화면만 일회성으로 보낸다."""
-        enhanced = await self._build_contextual_message(
+        use_screen = screen_frame is not None and self._allows_screen_input(lookup=True)
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -217,18 +226,20 @@ class _ScreenClientMixin(_CommonMixin):
             memory_request_id=memory_request_id,
             head_pat_count_before_message=head_pat_count_before_message,
             progress_callback=progress_callback,
+            can_search=(lambda: screen_frame.read() is not None) if use_screen else None,
             include_life_record_context=include_life_record_context,
         )
-        if screen_frame is None or not self._allows_screen_input(lookup=True):
+        if not use_screen:
             return self.send_message(
                 f"{enhanced}\n\n{SCREEN_UNAVAILABLE_HINT}", history_user_content=message,
                 request_device=request_device, mood_event_context=mood_event_context,
+                **({"_web_search": turn} if turn else {}),
             )
         enhanced = append_input_device_context(enhanced, request_device, self._prompt_language())
         result = self._execute_final_response(
             lambda descriptor: self._request_screen(descriptor, screen_frame),
             user_content=enhanced, history_user_content=message,
-            provider_format=self.wire_format, mood_event_context=mood_event_context,
+            provider_format=self.wire_format, mood_event_context=mood_event_context, web_search=turn,
         )
         if self._last_response_delivery_metadata.response_mode:
             self._last_response_delivery_metadata = replace(self._last_response_delivery_metadata,

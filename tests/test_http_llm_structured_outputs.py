@@ -774,3 +774,96 @@ def test_first_complete_reply_after_length_retry_only_corrects_metadata(
     result = client.send_message(USER)
     assert [_wire_budget(route, call["json"]) for call in calls] == [256, 768]
     assert result[0] == REPLY and result[10] == expected
+
+
+@pytest.mark.parametrize("phase", ["repair", "regenerate", "policy_regenerate"])
+def test_http_retries_never_repeat_tool_round(monkeypatch, phase):
+    settings = structured_settings(web_search_enabled=True, web_search_api_keys={"tavily": "synthetic"},
+                                   enable_ene_thoughts=phase == "repair", **(MOOD_SETTINGS if phase == "policy_regenerate" else {}))
+    client = _client("router", settings=settings)
+    if phase == "repair":
+        first, last = valid_envelope_json(reply=REPLY), repair_json(thought=THOUGHT)
+    elif phase == "regenerate":
+        first, last = "{", valid_envelope_json(reply=REPLY)
+    else:
+        first = valid_envelope_json(reply=REPLY, mood_analysis=mood_analysis(risk="urgent", stance="distance"))
+        last = valid_envelope_json(reply=REPLY, mood_analysis=mood_analysis(risk="urgent"))
+    posts = capture_http_posts(monkeypatch, _tool_body('{"query":"synthetic grid"}', name="web_search"),
+                               {"results": [{"title": "Grid reference", "url": "https://example.invalid/grid"}]},
+                               _chat_body(first), _chat_body(last))
+    assert REPLY in client.send_message(USER)[0]
+    primary, search, final, retry = posts
+    assert search["url"] == "https://api.tavily.com/search" and "tools" in primary["json"]
+    assert all("tools" not in post["json"] for post in (final, retry))
+    assert "[WEB_SEARCH_RESULTS]" in str(final["json"]["messages"][-1])
+    assert ("[WEB_SEARCH_RESULTS]" in str(retry["json"]["messages"][-1])) is (phase != "repair")
+    assert "[WEB_SEARCH_" not in str(client.get_conversation_history())
+
+
+def test_ollama_web_search_decision_omits_persona_and_uses_zero_temperature(monkeypatch):
+    client = make_http_client("ollama", generation_params={"temperature": 0.75})
+    body = {"message": {"content": '{"need_search": false}'}}
+    posts = capture_http_posts(monkeypatch, body, body)
+    client._create_web_search_decision_provider()(USER)
+    client._request_one_shot_raw(USER, request_kind=LLMRequestKind.DECISION)
+    decision, ordinary = [post["json"] for post in posts]
+    assert decision["options"]["temperature"] == 0
+    assert ordinary["options"]["temperature"] == 0.75
+    assert len(decision["messages"][0]["content"]) < len(ordinary["messages"][0]["content"])
+
+
+@pytest.mark.parametrize("revoke_at", ["fallback_decision", "cached_decision", "cached_after_search", "searching"])
+def test_screen_search_respects_revocation_and_keeps_usage(monkeypatch, revoke_at):
+    import asyncio
+    from src.core.screen_frame import SCREEN_UNAVAILABLE_HINT, ScreenFrame
+
+    client = _client("chat", settings=structured_settings(web_search_enabled=True, web_search_api_keys={"tavily": "synthetic"}))
+    monkeypatch.setattr(client, "_allows_screen_input", lambda **kw: True)
+    frame, posts = ScreenFrame(b"synthetic-frame", lambda: True), []
+    billed = {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+    refusal = DummyHTTPResponse({"error": {"message": "tools cannot be used with response_format"}, "usage": billed}, status_code=400)
+    initial = revoke_at == "fallback_decision"
+    if revoke_at.startswith("cached"):
+        warm = capture_http_posts(monkeypatch, refusal, _chat_body('{"should_search":false}'), _chat_body(valid_envelope_json(reply=REPLY)))
+        assert client.send_message(USER)[0] == REPLY and len(warm) == 3
+    if revoke_at == "cached_after_search":
+        request = client._request_screen
+
+        def expire_before_final(descriptor, screen):
+            frame.close()
+            return request(descriptor, screen)
+
+        monkeypatch.setattr(client, "_request_screen", expire_before_final)
+
+    def post(url, **kwargs):
+        posts.append((url, deepcopy(kwargs["json"])))
+        if len(posts) == 1 and initial:
+            return refusal
+        if url == "https://api.tavily.com/search":
+            return DummyHTTPResponse({"results": [{"title": "Synthetic metadata", "url": "https://example.invalid/geometry"}]})
+        if len(posts) == 1 + initial:
+            if revoke_at.endswith("decision"):
+                frame.close()
+            data = (_tool_body('{"query":"synthetic metadata"}', name="web_search") if revoke_at == "searching"
+                    else _chat_body('{"should_search":true,"query":"synthetic metadata","reason":"current"}'))
+            usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        else:
+            data = _chat_body(valid_envelope_json(reply=REPLY))
+            usage = {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
+        return DummyHTTPResponse({**data, "usage": usage})
+
+    def progress(stage):
+        if stage == "searching" and revoke_at == "searching":
+            frame.close()
+
+    monkeypatch.setattr(requests, "post", post)
+    assert asyncio.run(client.send_screen_question(USER, frame, progress_callback=progress))[0] == REPLY
+    urls = [url for url, _ in posts]
+    assert urls.count(client.endpoint) == 2 + initial
+    assert urls.count("https://api.tavily.com/search") == int(revoke_at == "cached_after_search")
+    final = str(posts[-1][1]["messages"])
+    assert SCREEN_UNAVAILABLE_HINT in final
+    assert not any(value in final for value in ("[WEB_SEARCH_", "synthetic metadata", "data:image/", "tool_call_id"))
+    assert client.get_last_token_usage() == {
+        "input_tokens": 8 + initial, "output_tokens": 9 + 2 * initial, "total_tokens": 17 + 3 * initial,
+    }

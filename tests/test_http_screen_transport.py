@@ -88,8 +88,8 @@ def test_screen_question_only_attaches_at_current_transmission(monkeypatch, api_
     assert json.loads(bridge.get_screen_share_state())["available"] is (sys.platform == "win32")
     client._history = [{"role": "user", "content": "합성 이전 질문"}]
     wire = []
-    context = AsyncMock(return_value=QUESTION + " 합성 기억")
-    monkeypatch.setattr(client, "_build_contextual_message", context)
+    context = AsyncMock(return_value=(QUESTION + " 합성 기억", None))
+    monkeypatch.setattr(client, "_build_searchable_message", context)
 
     def post(url, **kwargs):
         wire.append(copy.deepcopy(kwargs))
@@ -487,3 +487,119 @@ def test_screen_uses_provider_information_when_available(monkeypatch, provider, 
     assert len(sent) == (2 if allowed else 0)
     for payload in sent:
         assert_current_image(client.wire_format, payload)
+
+
+def _search_reply(wire, number=1):
+    calls = [{"id": f"grid-{i}", "name": "web_search", "arguments": '{"query":"synthetic tile catalogue"}'}
+             for i in range(number)]
+    if wire == "openai_chat":
+        msg = {"role": "assistant", "content": None, "reasoning_details": [{"type": "reasoning.encrypted", "data": "opaque-grid"}],
+               "tool_calls": [{"type": "function", "id": c["id"], "function": {
+                   "name": c["name"], "arguments": c["arguments"]}} for c in calls]}
+        return {"choices": [{"finish_reason": "tool_calls", "message": msg}]}
+    if wire == "openai_responses":
+        return {"status": "completed", "output": [
+            {"type": "reasoning", "id": "rs-grid", "summary": [], "encrypted_content": "opaque-grid"},
+            *[{"type": "function_call", "call_id": c["id"], "name": c["name"], "arguments": c["arguments"]} for c in calls],
+        ]}
+    return {"stop_reason": "tool_use", "content": [
+        {"type": "thinking", "thinking": "합성 분류", "signature": "opaque-grid"},
+        *[{"type": "tool_use", "id": c["id"], "name": c["name"], "input": json.loads(c["arguments"])} for c in calls],
+    ]}
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "openai", "anthropic"])
+def test_local_search_http_rounds_keep_usage_and_private_history(monkeypatch, provider):
+    client = create_llm_client(LLMProviderConfig(provider=provider, api_key="synthetic", model_name="synthetic-grid"),
+                               settings=structured_settings(web_search_enabled=True, web_search_api_keys={"tavily": "demo"}))
+    wire, posts, searches, progress = client.wire_format, [], [], []
+    fetching = False
+
+    def post(url, **kwargs):
+        payload = copy.deepcopy(kwargs["json"])
+        if url == "https://api.tavily.com/search":
+            searches.append(payload["query"])
+            return DummyHTTPResponse({"results": [{"url": "https://example.invalid/grid", "title": "합성 색 목록"}]})
+        posts.append(payload)
+        tool_turn = fetching and "tools" in payload
+        data = _search_reply(wire) if tool_turn else response(wire, native_final_reply(ANSWER)).json()
+        a, b = (2, 3) if tool_turn else (5, 7)
+        data["usage"] = ({"prompt_tokens": a, "completion_tokens": b, "total_tokens": a + b} if wire == "openai_chat"
+                         else {"input_tokens": a, "output_tokens": b, "total_tokens": a + b})
+        return DummyHTTPResponse(data)
+
+    monkeypatch.setattr(requests, "post", post)
+    assert client.send_message("가상 격자를 설명해 줘.")[0] == ANSWER
+    assert len(posts) == 1 and not searches
+    declaration, = posts[0]["tools"]
+    if wire == "anthropic":
+        assert "type" not in declaration and declaration["name"] == "web_search"
+        assert posts[0]["tool_choice"]["type"] == "auto"
+    else:
+        assert declaration["type"] == "function" and posts[0]["tool_choice"] == "auto"
+        assert declaration.get("function", declaration)["name"] == "web_search"
+    if wire == "openai_responses":
+        assert posts[0]["store"] is False and "reasoning.encrypted_content" in posts[0]["include"]
+    fetching = True
+    for source in ("fresh", "cache"):
+        posts.clear()
+        if provider == "openrouter":
+            reply = asyncio.run(client.send_message_with_memory(QUESTION, progress_callback=progress.append))
+        elif provider == "openai":
+            reply = asyncio.run(client.send_message_with_images(QUESTION, [{"dataUrl": "data:image/jpeg;base64," + ENCODED}],
+                                                                 progress_callback=progress.append))
+        else:
+            monkeypatch.setattr(client, "_allows_screen_input", lambda **kw: True)
+            frame = ScreenFrame(JPEG, lambda: True)
+            reply = asyncio.run(client.send_screen_question(QUESTION, frame, progress_callback=progress.append))
+            frame.close()
+        assert reply[0] == ANSWER and len(posts) == 2
+        assert {"tools", "tool_choice", "parallel_tool_calls", "previous_response_id"}.isdisjoint(posts[1])
+        second = str(posts[1])
+        assert "grid-0" in second and "opaque-grid" in second and f"SearchContextSource: {source}" in second
+        assert searches == ["synthetic tile catalogue"] and progress == ["searching", "thinking"]
+        assert client.get_last_token_usage() == {"input_tokens": 7, "output_tokens": 10, "total_tokens": 17}
+        if provider == "anthropic":
+            assert ENCODED in str(posts[0]) and ENCODED in second
+        history = client.get_conversation_history()
+        assert QUESTION in str(history[-2]) and history[-1]["content"] == ANSWER
+        assert all(token not in str(history) for token in ("[WEB_SEARCH_", "opaque-grid", "grid-0"))
+
+
+@pytest.mark.parametrize("wire", ["openai_chat", "openai_responses", "anthropic"])
+def test_extra_function_calls_receive_a_result_without_executing_twice(wire):
+    from unittest.mock import Mock
+    from src.ai.http_web_search import search_continuation
+
+    key = "input" if wire == "openai_responses" else "messages"
+    payload = {key: [{"role": "user", "content": "합성 도형"}]}
+    turn = Mock()
+    turn.execute.return_value = "합성 검색 결과"
+    followup = search_continuation(payload, _search_reply(wire, 2), wire, turn)
+    turn.execute.assert_called_once()
+    transcript = followup[key][1:]
+    results = (transcript[-1]["content"] if wire == "anthropic" else
+               [item for item in transcript if item.get("type") == "function_call_output" or item.get("role") == "tool"])
+    assert [next(item[k] for k in ("tool_call_id", "call_id", "tool_use_id") if k in item)
+            for item in results] == ["grid-0", "grid-1"]
+    assert len(payload[key]) == 1
+
+
+def test_screen_revoked_after_tool_request_discards_the_query(monkeypatch):
+    client = create_llm_client(LLMProviderConfig(provider="anthropic", api_key="synthetic", model_name="synthetic-grid"),
+                               settings=structured_settings(web_search_enabled=True, web_search_api_keys={"tavily": "demo"}))
+    monkeypatch.setattr(client, "_allows_screen_input", lambda **kw: True)
+    frame, posts = ScreenFrame(JPEG, lambda: True), []
+
+    def post(url, **kwargs):
+        assert url == client.endpoint
+        posts.append(copy.deepcopy(kwargs["json"]))
+        if len(posts) == 1:
+            frame.close()
+            return DummyHTTPResponse(_search_reply(client.wire_format))
+        return response(client.wire_format, native_final_reply(ANSWER))
+
+    monkeypatch.setattr(requests, "post", post)
+    assert asyncio.run(client.send_screen_question(QUESTION, frame))[0] == ANSWER
+    assert len(posts) == 2 and ENCODED in str(posts[0]) and SCREEN_UNAVAILABLE_HINT in str(posts[1])
+    assert "tools" not in posts[1] and all(v not in str(posts[1]) for v in (ENCODED, "opaque-grid", "grid-0"))

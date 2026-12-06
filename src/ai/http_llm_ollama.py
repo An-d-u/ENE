@@ -251,6 +251,7 @@ class OllamaClient(_ScreenClientMixin):
         *,
         request_kind: LLMRequestKind,
         include_sub_prompt: bool = True,
+        search_decision_usage=None,
     ) -> str:
         context = self._build_request_context(
             message,
@@ -258,6 +259,7 @@ class OllamaClient(_ScreenClientMixin):
             request_kind=request_kind,
             include_sub_prompt=include_sub_prompt,
             include_history=False,
+            web_search_decision=search_decision_usage is not None,
         )
         payload = {
             "model": self.model_name,
@@ -270,15 +272,15 @@ class OllamaClient(_ScreenClientMixin):
             ],
             "stream": False,
             "options": {
-                "temperature": self.generation_params["temperature"],
-                "top_p": self.generation_params["top_p"],
+                "temperature": context.generation_params["temperature"],
+                "top_p": context.generation_params["top_p"],
             },
         }
-        if self.generation_params["max_tokens"] > 0:
-            payload["options"]["num_predict"] = self.generation_params["max_tokens"]
+        if context.generation_params["max_tokens"] > 0:
+            payload["options"]["num_predict"] = context.generation_params["max_tokens"]
         response = _post_with_safe_errors(self.provider_name, self.endpoint, requests.post, headers=self._headers(), json=payload, timeout=60)
         _raise_for_status_with_detail(response, self.provider_name)
-        data = response.json()
+        data = self._one_shot_response_data(response, search_decision_usage)
         return str(data.get("message", {}).get("content", "")).strip()
 
     async def send_message_with_memory(
@@ -296,7 +298,7 @@ class OllamaClient(_ScreenClientMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -310,6 +312,7 @@ class OllamaClient(_ScreenClientMixin):
         return self.send_message(
             enhanced,
             history_user_content=message,
+            **({"_web_search": turn} if turn else {}),
             **({"request_device": request_device} if request_device is not None else {}),
             mood_event_context=mood_event_context,
         )
@@ -330,7 +333,7 @@ class OllamaClient(_ScreenClientMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -360,6 +363,7 @@ class OllamaClient(_ScreenClientMixin):
             user_content=enhanced,
             history_user_content=user_content,
             provider_format=self.wire_format,
+            web_search=turn,
             attachments_metadata=self._image_context_metadata(images_data),
             mood_event_context=mood_event_context,
         )
@@ -371,8 +375,10 @@ class OllamaClient(_ScreenClientMixin):
         *,
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
+        _web_search=None,
     ) -> LLM_RESPONSE_TUPLE:
-        request_message = append_input_device_context(message, request_device, self._prompt_language())
+        request_message, _web_search = self._direct_search(message, history_user_content, _web_search)
+        request_message = append_input_device_context(request_message, request_device, self._prompt_language())
         return self._execute_final_response(
             lambda descriptor: self._request_ollama(
                 descriptor.context.user_content,
@@ -383,6 +389,7 @@ class OllamaClient(_ScreenClientMixin):
                 history_user_content if history_user_content is not None else message
             ),
             provider_format=self.wire_format,
+            web_search=_web_search,
             mood_event_context=mood_event_context,
         )
 

@@ -378,6 +378,7 @@ class OpenAICompatibleClient(_ScreenClientMixin):
         *,
         request_kind: LLMRequestKind,
         include_sub_prompt: bool = True,
+        search_decision_usage=None,
     ) -> str:
         context = self._build_request_context(
             user_content,
@@ -385,6 +386,7 @@ class OpenAICompatibleClient(_ScreenClientMixin):
             request_kind=request_kind,
             include_sub_prompt=include_sub_prompt,
             include_history=False,
+            web_search_decision=search_decision_usage is not None,
         )
         payload = {
             "model": self.model_name,
@@ -395,15 +397,15 @@ class OpenAICompatibleClient(_ScreenClientMixin):
                 },
                 {"role": "user", "content": context.user_content},
             ],
-            "temperature": self.generation_params["temperature"],
-            "top_p": self.generation_params["top_p"],
+            "temperature": context.generation_params["temperature"],
+            "top_p": context.generation_params["top_p"],
             "stream": False,
         }
-        if self.generation_params["max_tokens"] > 0:
-            payload["max_tokens"] = self.generation_params["max_tokens"]
+        if context.generation_params["max_tokens"] > 0:
+            payload["max_tokens"] = context.generation_params["max_tokens"]
         response = _post_with_safe_errors(self.provider_name, self.endpoint, requests.post, headers=self._headers(), json=payload, timeout=60)
         _raise_for_status_with_detail(response, self.provider_name)
-        data = response.json()
+        data = self._one_shot_response_data(response, search_decision_usage)
         content = data["choices"][0]["message"]["content"]
         if isinstance(content, list):
             return "\n".join([c.get("text", "") for c in content if isinstance(c, dict)]).strip()
@@ -424,7 +426,7 @@ class OpenAICompatibleClient(_ScreenClientMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -438,6 +440,7 @@ class OpenAICompatibleClient(_ScreenClientMixin):
         return self.send_message(
             enhanced,
             history_user_content=message,
+            **({"_web_search": turn} if turn else {}),
             **({"request_device": request_device} if request_device is not None else {}),
             mood_event_context=mood_event_context,
         )
@@ -458,7 +461,7 @@ class OpenAICompatibleClient(_ScreenClientMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -486,6 +489,7 @@ class OpenAICompatibleClient(_ScreenClientMixin):
             user_content=parts,
             history_user_content=history_parts,
             provider_format=self.wire_format,
+            web_search=turn,
             mood_event_context=mood_event_context,
         )
 
@@ -496,8 +500,10 @@ class OpenAICompatibleClient(_ScreenClientMixin):
         *,
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
+        _web_search=None,
     ) -> LLM_RESPONSE_TUPLE:
-        request_message = append_input_device_context(message, request_device, self._prompt_language())
+        request_message, _web_search = self._direct_search(message, history_user_content, _web_search)
+        request_message = append_input_device_context(request_message, request_device, self._prompt_language())
         return self._execute_final_response(
             lambda descriptor: self._request_openai(
                 descriptor.context.user_content,
@@ -508,6 +514,7 @@ class OpenAICompatibleClient(_ScreenClientMixin):
                 history_user_content if history_user_content is not None else message
             ),
             provider_format=self.wire_format,
+            web_search=_web_search,
             mood_event_context=mood_event_context,
         )
 
@@ -844,6 +851,7 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
         *,
         request_kind: LLMRequestKind,
         include_sub_prompt: bool = True,
+        search_decision_usage=None,
     ) -> str:
         context = self._build_request_context(
             user_content,
@@ -851,6 +859,7 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
             request_kind=request_kind,
             include_sub_prompt=include_sub_prompt,
             include_history=False,
+            web_search_decision=search_decision_usage is not None,
         )
         user_item = {"role": "user", "content": []}
         if isinstance(context.user_content, list):
@@ -873,10 +882,10 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
             "input": [user_item],
             "store": False,
         }
-        self._apply_generation_payload(payload)
+        self._apply_generation_payload(payload, context.generation_params)
         response = _post_with_safe_errors(self.provider_name, self.endpoint, requests.post, headers=self._headers(), json=payload, timeout=60)
         _raise_for_status_with_detail(response, self.provider_name)
-        data = response.json()
+        data = self._one_shot_response_data(response, search_decision_usage)
         return self._extract_text(data)
 
     async def send_message_with_memory(
@@ -894,7 +903,7 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -908,6 +917,7 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
         return self.send_message(
             enhanced,
             history_user_content=message,
+            **({"_web_search": turn} if turn else {}),
             **({"request_device": request_device} if request_device is not None else {}),
             mood_event_context=mood_event_context,
         )
@@ -928,7 +938,7 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
     ) -> LLM_RESPONSE_TUPLE:
-        enhanced = await self._build_contextual_message(
+        enhanced, turn = await self._build_searchable_message(
             message,
             memory_search_text=memory_search_text,
             latest_user_message=latest_user_message,
@@ -956,6 +966,7 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
             user_content=parts,
             history_user_content=history_parts,
             provider_format=self.wire_format,
+            web_search=turn,
             mood_event_context=mood_event_context,
         )
 
@@ -966,8 +977,10 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
         *,
         mood_event_context: Mapping[str, str] | None = None,
         request_device: str | None = None,
+        _web_search=None,
     ) -> LLM_RESPONSE_TUPLE:
-        request_message = append_input_device_context(message, request_device, self._prompt_language())
+        request_message, _web_search = self._direct_search(message, history_user_content, _web_search)
+        request_message = append_input_device_context(request_message, request_device, self._prompt_language())
         return self._execute_final_response(
             lambda descriptor: self._request_responses(
                 descriptor.context.user_content,
@@ -978,6 +991,7 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
                 history_user_content if history_user_content is not None else message
             ),
             provider_format=self.wire_format,
+            web_search=_web_search,
             mood_event_context=mood_event_context,
         )
 
@@ -1093,6 +1107,7 @@ class MistralClient(OpenAICompatibleClient):
         *,
         request_kind: LLMRequestKind,
         include_sub_prompt: bool = True,
+        search_decision_usage=None,
     ) -> str:
         context = self._build_request_context(
             user_content,
@@ -1100,6 +1115,7 @@ class MistralClient(OpenAICompatibleClient):
             request_kind=request_kind,
             include_sub_prompt=include_sub_prompt,
             include_history=False,
+            web_search_decision=search_decision_usage is not None,
         )
         content = str(context.user_content)
         payload = {
@@ -1112,13 +1128,13 @@ class MistralClient(OpenAICompatibleClient):
                 {"role": "user", "content": content},
             ],
             "safe_prompt": False,
-            "temperature": self.generation_params["temperature"],
-            "top_p": self.generation_params["top_p"],
+            "temperature": context.generation_params["temperature"],
+            "top_p": context.generation_params["top_p"],
             "stream": False,
         }
-        if self.generation_params["max_tokens"] > 0:
-            payload["max_tokens"] = self.generation_params["max_tokens"]
+        if context.generation_params["max_tokens"] > 0:
+            payload["max_tokens"] = context.generation_params["max_tokens"]
         response = _post_with_safe_errors(self.provider_name, self.endpoint, requests.post, headers=self._headers(), json=payload, timeout=60)
         _raise_for_status_with_detail(response, self.provider_name)
-        data = response.json()
+        data = self._one_shot_response_data(response, search_decision_usage)
         return self._message_content_text(data["choices"][0]["message"])
