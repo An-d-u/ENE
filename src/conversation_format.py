@@ -1,4 +1,19 @@
-"""대화 컨텍스트 직렬화 공용 유틸리티."""
+"""대화 문장과 모델 문맥의 서식을 정리한다."""
+
+
+def shorten_at_boundary(text: str, limit: int) -> str:
+    """상한을 넘기면 뒤쪽 절반의 문장 끝, 마지막 어절, 글자 순으로 끊는다."""
+    if len(text) <= limit:
+        return text
+    word_end = 0
+    for end in range(limit, 0, -1):
+        space = text[end].isspace()
+        sentence_end = text[end - 1] in "。！？" or (space and text[end - 1] in ".!?")
+        if sentence_end and end >= limit // 2:
+            return text[:end]
+        if not word_end and (space or sentence_end):
+            word_end = end
+    return text[:word_end or limit].rstrip()
 
 
 def prepend_message_time(content: str, timestamp: str | None = None) -> str:

@@ -1,9 +1,16 @@
 """선택한 화면의 변화를 로컬에서 비교하고 자동 발화의 빈도를 제한한다."""
 import json
+import re
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QImage
+from ..conversation_format import shorten_at_boundary
 from .observation_intervals import DEFAULT_REQUEST_SECONDS, DEFAULT_SAMPLE_SECONDS
+
+
+_OBSERVATION_FENCE = re.compile(r"```[ \t]*(?:json[ \t]*)?\r?\n(.*)\n[ \t]*```", re.IGNORECASE | re.DOTALL)
+_MAX_REPLY_CHARS = 480
+_MAX_TTS_CHARS = 600
 
 
 class ObservationSchedule:
@@ -70,20 +77,19 @@ def observation_prompt(language, tts_language, *, mobile=False):
 def parse_observation(raw):
     if not isinstance(raw, str) or len(raw) > 4096:
         return "", ""
+    fence = _OBSERVATION_FENCE.fullmatch(raw.strip())
     try:
-        data = json.loads(raw)
+        data = json.loads(fence.group(1) if fence else raw)
     except (ValueError, RecursionError):
         return "", ""
     if not isinstance(data, dict):
         return "", ""
     reply, speech = data.get("reply"), data.get("tts")
-    if not isinstance(reply, str) or not reply.strip() or len(reply) > 240:
-        return "", ""
-    if not isinstance(speech, str) or len(speech) > 300:
+    if not isinstance(reply, str) or not reply.strip() or not isinstance(speech, str):
         return "", ""
     try:
         reply.encode("utf-8")
         speech.encode("utf-8")
     except UnicodeEncodeError:
         return "", ""
-    return reply.strip(), speech.strip()
+    return shorten_at_boundary(reply.strip(), _MAX_REPLY_CHARS), shorten_at_boundary(speech.strip(), _MAX_TTS_CHARS)
