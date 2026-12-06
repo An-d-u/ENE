@@ -47,6 +47,22 @@ def selected_payload(bridge):
                 profile_selections=[dict(proposal_id=proposal.proposal_id, selected=True)])
 
 
+def test_review_shows_original_user_turn_for_normalized_evidence(tmp_path):
+    bridge = bridge_case(tmp_path)
+    pending = bridge._pending_summary_review
+    pending["profile_proposals"][0].update["evidence"] = "paper folding"
+    original = "The label reads PAPER-FOLDING."
+    pending["original_messages"] = [
+        {"role": "assistant", "text": "paper folding"}, {"role": "user", "text": original},
+        {"role": "user", "text": "paper glue"},
+    ]
+
+    bridge._emit_summary_review()
+
+    payload = json.loads(bridge.summary_review_ready.values[-1][0])
+    assert payload["profile_proposals"][0]["evidence"] == [original]
+
+
 def persist(bridge, payload=None):
     payload = bridge._resolve_profile_review_payload(payload or selected_payload(bridge))
     return asyncio.run(bridge._persist_reviewed_summary(

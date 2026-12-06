@@ -873,6 +873,8 @@ class MemorySummaryBridgeMixin:
 
     def _emit_summary_review(self):
         """현재 대기 중인 수동 요약 검토 payload를 UI로 보낸다."""
+        from src.ai.profile_updates import iter_user_evidence
+
         pending = getattr(self, "_pending_summary_review", None)
         if not isinstance(pending, dict):
             return
@@ -891,9 +893,7 @@ class MemorySummaryBridgeMixin:
         selections = pending.get("selection_state", {})
         for proposal in pending.get("profile_proposals", []):
             selection = selections.get(proposal.proposal_id, {})
-            snippet = str(proposal.update.get("evidence") or "")
-            evidence = [str(item.get("text") or "") for item in pending.get("original_messages", [])
-                        if isinstance(item, dict) and item.get("role") == "user" and snippet and snippet in str(item.get("text") or "")]
+            evidence = list(iter_user_evidence(proposal.update.get("evidence"), pending.get("original_messages")))
             payload["profile_proposals"].append({
                 "proposal_id": proposal.proposal_id, "update": proposal.update,
                 "fact_index": next((index for index, value in enumerate(payload["user_facts"])
