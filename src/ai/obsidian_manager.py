@@ -16,6 +16,11 @@ import time
 from pathlib import Path, PurePosixPath
 
 
+def _ps_quote(value: str) -> str:
+    # PowerShell 5.1은 U+2018~U+201B도 작은따옴표로 읽는다. 같은 문자를 겹쳐 원문을 보존한다.
+    return "'" + re.sub(r"['\u2018-\u201b]", lambda match: match[0] * 2, value) + "'"
+
+
 @dataclass
 class ObsidianOpResult:
     ok: bool
@@ -154,25 +159,33 @@ class ObsidianManager:
         )
 
     @staticmethod
-    def _windows_note_needs_native_args(args: list[str]) -> bool:
-        if os.name != "nt" or not ObsidianManager._is_mutating_command(args):
+    def _windows_note_needs_native_args(args: list[str], *, route: str = "batch") -> bool:
+        if os.name != "nt":
             return False
-        # 단순 메모는 기존 래퍼로도 보낼 수 있다. 줄바꿈·인용부호·셸 기호는 네이티브 argv로 전달한다.
-        return any(re.search(r"""[\r\n\t"'&|<>`;%!^()$]""", value) for value in args[1:])
+        if ObsidianManager._is_mutating_command(args):
+            special = r"""[\r\n\t"'&|<>`;%!^()$]"""
+            if route == "batch":
+                special += r"|[\u2018-\u201b]"
+        elif route == "ps1":
+            return False  # 지정한 스크립트는 읽기 인자를 PowerShell 리터럴로 받는다.
+        else:
+            # 읽기 전용 명령의 파일명·검색어도 배치에서 셸 기호나 환경 변수로 해석될 수 있다.
+            special = r'[\r\n"&|<>%!^()]'
+        return any(re.search(special, value) for value in args[1:])
+
+    def _resolve_powershell_cli(self, name: str) -> str | None:
+        # 프로필 별칭이 가리키는 파일만 확인한다. 조회에는 노트 인자를 쓰지 않는다.
+        query = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                 f"$cli = Get-Command -Name {_ps_quote(name)} -ErrorAction SilentlyContinue; "
+                 "if ($cli.CommandType -eq 'Alias') { $cli = $cli.ResolvedCommand }; "
+                 "if ($cli.CommandType -in 'Application', 'ExternalScript') { $cli.Path }")
+        resolved = self._run_process(["powershell", "-Command", query])
+        path = resolved.stdout.strip()
+        return path if resolved.returncode == 0 and os.path.isabs(path) and os.path.isfile(path) else None
 
     def _windows_note_cli(self, launcher: str) -> list[str]:
         configured = self._split_cli_bin()
         executable = Path(shutil.which(launcher) or launcher)
-        if not executable.is_file():
-            # 프로필 별칭이 실제로 가리키는 실행 파일만 얻는다. 노트 본문은 PowerShell에 보내지 않는다.
-            name = configured[0].replace("'", "''")
-            query = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
-                     f"$cli = Get-Command -Name '{name}' -ErrorAction SilentlyContinue; "
-                     "if ($cli.CommandType -eq 'Alias') { $cli = $cli.ResolvedCommand }; "
-                     "if ($cli.CommandType -eq 'Application') { $cli.Path }")
-            resolved = self._run_process(["powershell", "-Command", query])
-            if resolved.returncode == 0 and resolved.stdout.strip():
-                executable = Path(resolved.stdout.strip())
         if executable.is_file():
             executable = executable.resolve()
             if executable.stem.lower() not in {"cmd", "powershell", "pwsh"}:
@@ -212,17 +225,18 @@ class ObsidianManager:
         last_error: Exception | None = None
         base_parts = self._split_cli_bin()
         prefixes = [base_parts] if len(base_parts) > 1 else [[path] for path in self._resolve_cli_candidates()]
-        native_args = self._windows_note_needs_native_args(args)
         for prefix in prefixes:
             launcher = shutil.which(prefix[0]) or prefix[0]
-            if native_args and os.path.isfile(launcher) and (
+            script = os.name == "nt" and launcher.lower().endswith(".ps1") and os.path.isfile(launcher)
+            if self._windows_note_needs_native_args(args, route="ps1" if script else "batch") and os.path.isfile(launcher) and (
                 launcher.lower().endswith((".cmd", ".bat", ".ps1"))
                 or os.path.basename(launcher).lower() in {"cmd.exe", "powershell.exe", "pwsh.exe"}
             ):
                 return self._run_windows_note(args, launcher)
             try:
-                if os.name == "nt" and launcher.lower().endswith(".ps1") and os.path.isfile(launcher):
-                    return self._run_process(["powershell", "-Command", self._build_powershell_command(args)])
+                if script:
+                    command = self._build_powershell_command([launcher, *prefix[1:], *args])
+                    return self._run_process(["powershell", "-Command", command])
                 return self._run_process([launcher, *prefix[1:], *args])
             except FileNotFoundError as e:
                 last_error = e
@@ -230,10 +244,14 @@ class ObsidianManager:
         # 2차: Windows 환경에서 PowerShell alias/function 환경 폴백
         # shell=True는 GUI 앱 실행으로 튈 수 있어 사용하지 않는다.
         if os.name == "nt":
-            if native_args:
-                return self._run_windows_note(args, base_parts[0])
+            if self._windows_note_needs_native_args(args, route="alias"):
+                target = self._resolve_powershell_cli(base_parts[0])
+                if target and target.lower().endswith(".ps1") and not self._windows_note_needs_native_args(args, route="ps1"):
+                    base_parts = [target, *base_parts[1:]]
+                else:
+                    return self._run_windows_note(args, target or base_parts[0])
             try:
-                ps_cmd = self._build_powershell_command(args)
+                ps_cmd = self._build_powershell_command([*base_parts, *args])
                 return self._run_process(["powershell", "-Command", ps_cmd])
             except Exception as e:
                 last_error = e
@@ -312,13 +330,9 @@ class ObsidianManager:
             or "command not found" in text
         )
 
-    def _build_powershell_command(self, args: list[str]) -> str:
-        # PowerShell 인자 이스케이프: ' -> ''
-        def ps_quote(v: str) -> str:
-            return "'" + str(v).replace("'", "''") + "'"
-
-        parts = [ps_quote(v) for v in [*self._split_cli_bin(), *list(args)]]
-        return "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & " + " ".join(parts)
+    @staticmethod
+    def _build_powershell_command(parts: list[str]) -> str:
+        return "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & " + " ".join(map(_ps_quote, parts))
 
     @staticmethod
     def _normalize_rel(path: str) -> str:

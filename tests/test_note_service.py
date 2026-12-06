@@ -1,3 +1,5 @@
+import pytest
+
 from src.ai.note_service import NoteService
 
 
@@ -132,6 +134,12 @@ def test_normalize_args_for_create_and_append():
     assert append_args == ["append", "path=ene_01.md", "content=본문"]
     args = ["append", "file=Sample Shape", "inline", "content=Table | shape |"]
     assert sorted(service._normalize_args_for_cli(args)) == sorted(args)
+    plan = service.parse_plan('# NOTE PLAN\n## COMMANDS\n1. obsidian create name="Sample Shape" content="견본" overwrite')
+    service.validate_plan(plan)
+    assert service._normalize_args_for_cli(plan.commands[0].args) == ["create", "name=Sample Shape", "content=견본", "overwrite"]
+    invalid = service.parse_plan("# NOTE PLAN\n## COMMANDS\n1. obsidian create path=base.md name=../other")
+    with pytest.raises(ValueError, match="허용되지 않은 경로"):
+        service.validate_plan(invalid)
 
 
 def test_cli_error_output_detection():

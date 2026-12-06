@@ -143,8 +143,20 @@ def test_run_cli_windows_uses_powershell_fallback_without_shell_true(monkeypatch
     assert calls["powershell"] == 1
 
 
+def install_test_alias(manager, monkeypatch, target):
+    monkeypatch.setenv("ENE_NOTE_TEST_ALIAS_TARGET", str(target))
+    run = manager._run_process
+
+    def with_alias(command, **kwargs):
+        if command[:2] == ["powershell", "-Command"]:
+            alias = "Set-Alias ene-note-test-alias $env:ENE_NOTE_TEST_ALIAS_TARGET; "
+            command = ["powershell", "-NoProfile", "-Command", alias + command[2]]
+        return run(command, **kwargs)
+    monkeypatch.setattr(manager, "_run_process", with_alias)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows의 네이티브 CLI와 래퍼를 실행한다.")
-@pytest.mark.parametrize("route", ["exe", "cmd", "portable", "powershell", "mismatch", "standalone"])
+@pytest.mark.parametrize("route", ["exe", "cmd", "portable", "powershell", "smart", "mismatch", "standalone"])
 def test_markdown_reaches_selected_vault_intact(route, tmp_path, monkeypatch):
     from src.ai.note_service import NoteCommand, NotePlan, NoteService
 
@@ -172,25 +184,22 @@ def test_markdown_reaches_selected_vault_intact(route, tmp_path, monkeypatch):
         "else: (vault / 'receipt.json').write_text(json.dumps(sys.argv), encoding='utf-8')\n"
     )
     for folder in (tmp_path, vault):
-        for command in ("vault", "append"):
+        for command in ("vault", "append", "read"):
             (folder / command).write_text(probe, encoding="utf-8")
     monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
     cli = sys.executable
     if route in {"cmd", "portable", "standalone", "mismatch"}:
-        wrapper = tmp_path / "note-runner.cmd"
+        wrapper = tmp_path / ("note-runner.bat" if route == "portable" else "note-runner.cmd")
         wrapper.write_bytes(b'@"%ENE_NOTE_TEST_PYTHON%" %*\r\n')
         cli = str(wrapper)
-    if route == "powershell":
+    if route in {"powershell", "smart"}:
         cli = "ene-note-test-alias"
     manager = ObsidianManager({"obsidian_cli_bin": cli}, None)
-    if route == "powershell":
-        run_process = manager._run_process
-        def with_test_alias(command, **kwargs):
-            if command[:2] == ["powershell", "-Command"]:
-                command = ["powershell", "-NoProfile", "-Command", "Set-Alias ene-note-test-alias $env:ENE_NOTE_TEST_PYTHON; " + command[2]]
-            return run_process(command, **kwargs)
-        monkeypatch.setattr(manager, "_run_process", with_test_alias)
+    if route in {"powershell", "smart"}:
+        install_test_alias(manager, monkeypatch, sys.executable)
     body = "| 칸 | 값 |\n| --- | --- |\n> '원'\n\n```text\n겹따옴표 \"별\"; " + r"줄\n자료\견본" + "\n```"
+    if route == "smart":
+        body = "The shape’s label"
     args = ["append", "path=합성 자료.md", "content=" + body, "inline"]
     plan = NotePlan("서식 확인", [NoteCommand(args)])
     service = NoteService()
@@ -207,6 +216,33 @@ def test_markdown_reaches_selected_vault_intact(route, tmp_path, monkeypatch):
     else:
         assert result.ok
         assert json.loads(receipt.read_text(encoding="utf-8")) == args
+
+    if route in {"cmd", "portable"}:
+        run = manager._run_process
+        def read_safely(command, **kwargs):
+            if command[0] == str(wrapper) and "read" in command:
+                pytest.fail("해석이 필요한 읽기 인자는 배치에 전달할 수 없다.")
+            return run(command, **kwargs)
+        monkeypatch.setattr(manager, "_run_process", read_safely)
+        for name in ("R&D.md", "%SAMPLE%.md"):
+            manager.read_file(name)
+            assert json.loads(receipt.read_text(encoding="utf-8")) == ["read", name]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell의 실제 인자 전달을 확인한다.")
+@pytest.mark.parametrize("via_alias", [False, True])
+def test_resolved_powershell_script_receives_literal_smart_quotes(tmp_path, monkeypatch, via_alias):
+    script = tmp_path / "도형’s tool.ps1"
+    script.write_text("ConvertTo-Json -Compress -InputObject @($args)", encoding="ascii")
+    cli = "ene-note-test-alias"
+    monkeypatch.setattr(shutil, "which", lambda name: str(script) if not via_alias and name == cli else None)
+    manager = ObsidianManager({"obsidian_cli_bin": cli + " preset"}, None)
+    if via_alias:
+        install_test_alias(manager, monkeypatch, script)
+    args = ["read", "path=R&D (도형) ‘원’ ‚별‛ %SAMPLE%.md"]
+    completed = manager.execute_cli_args(args, allow_retry=False)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == ["preset", *args]
 
 
 def test_read_file_failure_marks_manager_disconnected(monkeypatch):
