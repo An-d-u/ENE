@@ -20,6 +20,12 @@ def test_create_memory_entry_sets_defaults():
     ("은여울뜰에서는 도형을 전시한다.", ["은여울뜰에서"], "은여울뜰"),
     ("타원형 도형을 전시한다.", ["안개파도"], "안개파도"),
     ("나선 회랑에서는 오각형을 전시한다.", ["나선 회랑에서도"], "나선 회랑"),
+    ("바다별은 둥글고 새바다별이를 표시했다.", ["바다별이"], "바다별"),
+    ("새바다별은 이미 표시했다. 바다별이는 네모다.", ["바다별이"], "바다별이"),
+    ("しずくは図形。", ["しずくから"], "しずく"),
+    ("しょうが、しょうにん。", ["しょうが"], "しょうが"),
+    ("가을 들판의 모양을 바꾸었다.", ["가을 들판"], "가을 들판"),
+    ("'사' 표시 옆에 놓인 사과.", ["사과"], "사과"),
 ])
 def test_create_memory_entry_infers_distinctive_tags_without_particles(summary, tags, name):
     entry = create_memory_entry(summary, [], tags=tags)
@@ -28,8 +34,18 @@ def test_create_memory_entry_infers_distinctive_tags_without_particles(summary, 
     assert entry.tags == tags
 
 
+def test_tag_endings_are_not_particles_without_separate_evidence():
+    names = "제주도 고양이 사과 가을 겨울 きもの やまと おに うで いろは しょうが ちから".split()
+    entry = create_memory_entry("、".join(names), [], tags=names)
+    assert entry.entity_names == names
+
+
 @pytest.mark.parametrize(("summary", "message", "name"), [
     ("초승틀이라는 도형을 배치했다.", "작은 도형을 다시 옮겼다.", "초승틀"),
+    ("고양이라는 이름으로 표시했다.", "", "고양이"),
+    ("호랑이라는 이름으로 표시했다.", "", "호랑이"),
+    ("돌송이라는 도형을 그렸다.", "돌송이를 칠했다.", "돌송이"),
+    ("고양이라는 장소를 그렸다.", "고양을 다시 표시했다.", "고양"),
     ("外周を確認した。", "サザナミ環という図形を置いた。", "サザナミ環"),
     ("프로젝트 ‘네모 여울’의 배치를 바꿨다.", "", "네모 여울"),
     ("「しずく門」という場所を示す。", "", "しずく門"),
@@ -44,9 +60,9 @@ def test_legacy_memory_infers_only_names_with_naming_context(summary, message, n
 
 def test_ordinary_korean_and_japanese_text_does_not_supply_entity_names():
     entry = create_memory_entry(
-        "작은 도형을 다시 옮겼다. 일반적인 모양이다.",
+        "타원을 배치했다. 작은 도형을 다시 옮겼다. 일반적인 모양이다.",
         ["カーブをチェックした。このまるという図形を描いた。"],
-        tags=["도형을 옮겼다", "안녕하세요", "チェックしました", "図形を移動", "こんにちは"],
+        tags=["타원을 배치", "도형을 옮겼다", "안녕하세요", "チェックしました", "図形を移動", "こんにちは"],
     )
 
     assert entry.entity_names == []

@@ -3,10 +3,13 @@
 """
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from typing import Any
 import re
+
+from .persona_names import korean_subject_particle
 
 
 CURRENT_MEMORY_SCHEMA_VERSION = 5
@@ -437,8 +440,8 @@ def _message_texts(messages: list[MemoryMessage]) -> list[str]:
 _KO_ENTITY_KIND = r"(?:이름|명칭|프로젝트|장소|도형|도구)"
 _JA_ENTITY_KIND = r"(?:名前|名称|プロジェクト|場所|図形|道具)"
 _QUOTED_ENTITY = r"""["'“‘「『]([가-힣ぁ-ゖァ-ヺ一-龯々ー]{1,16}(?: [가-힣ぁ-ゖァ-ヺ一-龯々ー]{1,16})?)["'”’」』]"""
+_KO_NAMING = re.compile(rf"(?<!\w)([가-힣]{{2,25}})라는[ \t]*{_KO_ENTITY_KIND}")
 _NAMED_ENTITIES = (
-    re.compile(rf"(?<!\w)([가-힣]{{2,24}}?)이?라는[ \t]*{_KO_ENTITY_KIND}"),
     re.compile(rf"(?<![ァ-ヺ一-龯々ー])([ァ-ヺ一-龯々ー]{{2,24}})という{_JA_ENTITY_KIND}"),
     # 히라가나만 쓰인 이름은 문장 첫머리의 짧은 명명 표현에서만 읽고 지시어는 제외한다.
     re.compile(
@@ -448,8 +451,8 @@ _NAMED_ENTITIES = (
     re.compile(rf"(?:{_KO_ENTITY_KIND}|{_JA_ENTITY_KIND})[ \t]*{_QUOTED_ENTITY}"),
     re.compile(rf"{_QUOTED_ENTITY}(?:이?라는[ \t]*{_KO_ENTITY_KIND}|という{_JA_ENTITY_KIND})"),
 )
-_KO_TAG_PARTICLE = re.compile(r"(?:에게서|에서|에게|으로|부터|까지)(?:는|도|만)?$|[은는이가을를의에와과도]$")
-_JA_TAG_PARTICLE = re.compile(r"(?:から|まで|[にでへ])(?:は|も)?$|[はがをのと]$")
+_KO_TAG_PARTICLE = r"(?:(?:에게서|에서|에게|으로|부터|까지)(?:는|도|만)?|[은는이가을를의에와과도])"
+_JA_TAG_PARTICLE = r"(?:(?:から|まで|[にでへ])(?:は|も)?|[はがをのと])"
 _GENERIC_ENTITY_WORDS = frozenset((
     "은 는 이 가 을 를 의 에 와 과 도 에서 에게 으로 부터 까지 그리고 하지만 그래서 이것 그것 저것 "
     "여기 거기 오늘 어제 내일 지금 이번 사용자 어시스턴트 대화 일반 기타 기억 요약 정보 내용 상태 "
@@ -461,16 +464,62 @@ _GENERIC_ENTITY_WORDS = frozenset((
 ).split())
 
 
-def _entity_tag_name(tag: str, text: str) -> str:
+def _entity_particle_forms(name: str, text: str, particle: str) -> list[str]:
+    # 일본어의 붙여 쓴 다음 단어는 한자·가타카나로 구분될 때만 인정한다. 빈 문자열은 독립 표기다.
+    end = r"(?=[ァ-ヺ一-龯々]|\W|$)" if particle == _JA_TAG_PARTICLE else r"(?!\w)"
+    return re.findall(rf"(?<!\w){re.escape(name)}(?:({particle}){end}|(?!\w))", text)
+
+
+def _ko_named_entity(surface: str, text: str, tagged_names: list[str]) -> str:
+    """'라는' 앞에 남은 '이'가 이름에 속하는지 앞 음절의 받침과 다른 용례로 판정한다."""
+    if korean_subject_particle(surface) == "이":
+        return ""
+    stem = surface.removesuffix("이")
+    if stem == surface or len(stem) < 2 or korean_subject_particle(stem) != "이":
+        return surface
+    if surface in tagged_names or stem in tagged_names:
+        return surface if surface in tagged_names else stem
+    forms = _entity_particle_forms(surface, text, _KO_TAG_PARTICLE)
+    if any(forms):
+        return surface
+    if any(form != "이" for form in _entity_particle_forms(stem, text, _KO_TAG_PARTICLE)):
+        return stem
+    # 두 분석 모두 받침 규칙에 맞는다. 흔한 이-말음 명사는 보존하고 나머지는 '이라는'으로 읽는다.
+    return surface if "" in forms or surface in {"고양이", "호랑이"} else stem
+
+
+def _tag_stem(tag: str, text: str, particle: str, tags: Collection[str]) -> str:
+    suffix = re.search(particle + "$", tag)
+    if not suffix:
+        return tag
+    stem, ending = tag[:suffix.start()], suffix.group()
+    if not stem or (len(stem) >= 2 and stem in _GENERIC_ENTITY_WORDS):
+        return ""
+    if len(stem) < 2 or (stem not in tags and not any(
+        form != ending for form in _entity_particle_forms(stem, text, particle)
+    )):
+        return tag
+    # 원형 태그에 조사가 붙은 용례는 보존한다. '에서는' 같은 복합 조사는 한 묶음이다.
+    if any(form and not re.fullmatch(particle, ending + form)
+           for form in _entity_particle_forms(tag, text, particle)):
+        return tag
+    return stem
+
+
+def _entity_tag_name(tag: str, text: str, tags: Collection[str] = ()) -> str:
     """짧은 명칭 태그에서 조사만 떼고 문장이나 범용 태그는 버린다."""
     if not 2 <= len(tag) <= 24 or tag in _GENERIC_ENTITY_WORDS:
         return ""
     if re.fullmatch(r"[가-힣]+(?: [가-힣]+){0,2}", tag):
-        if any(
-            word in _GENERIC_ENTITY_WORDS or word.endswith(("은", "는", "을", "를"))
-            for word in tag.split()[:-1]
-        ):
-            return ""
+        for word in tag.split()[:-1]:
+            if word in _GENERIC_ENTITY_WORDS:
+                return ""
+            if word.endswith(("을", "를")):
+                # 앞말이 받침에 맞는 목적격이면 '타원을 배치' 같은 행위 어구다. '가을'의 '을'은 어근이다.
+                if word[-1] == ("을" if korean_subject_particle(word[:-1]) == "이" else "를"):
+                    return ""
+            elif word.endswith(("은", "는")) and _tag_stem(word, text, _KO_TAG_PARTICLE, tags) != word:
+                return ""
         particle = _KO_TAG_PARTICLE
     elif re.fullmatch(r"[ぁ-ゖァ-ヺ一-龯々ー]+(?: [ぁ-ゖァ-ヺ一-龯々ー]+){0,2}", tag):
         if re.search(r"(?<=[ァ-ヺ一-龯々ー])[をはが](?=[ぁ-ゖァ-ヺ一-龯々])", tag):
@@ -480,29 +529,26 @@ def _entity_tag_name(tag: str, text: str) -> str:
         return ""
     if re.search(r"(?:습니다|했어요|한다|했다|합니다|です|ます|ました|でした|する|した)$", tag):
         return ""
-    suffix = particle.search(tag)
-    if suffix:
-        stem = tag[:suffix.start()]
-        # 끝 글자가 조사처럼 보이는 이름은 조사로 쓰인 근거가 없으면 원형을 남긴다.
-        if suffix.group() in {"이", "가", "도", "과", "와", "에", "의"} and stem not in _GENERIC_ENTITY_WORDS:
-            if stem not in text or re.search(re.escape(tag) + r"[은는이가을를의에와과도]", text):
-                return tag
-        tag = stem
+    tag = _tag_stem(tag, text, particle, tags)
     return tag if len(tag) >= 2 and tag not in _GENERIC_ENTITY_WORDS else ""
 
 
 def _extract_entity_names(summary: str, original_messages: list[MemoryMessage], tags: list[str]) -> list[str]:
     """요약/원문/태그에서 보수적으로 엔티티 이름을 추출한다."""
     text = "\n".join([summary, *_message_texts(original_messages)])
+    tags = [str(tag).strip() for tag in tags]
     candidates = re.findall(r"[A-Z][A-Za-z0-9_.-]{1,}", text + "\n" + " ".join(tags))
-
+    tag_set = set(tags)
     for tag in tags:
-        normalized = str(tag).strip()
-        if re.search(r"[A-Z]", normalized):
-            candidates.append(normalized)
-        elif name := _entity_tag_name(normalized, text):
+        if re.search(r"[A-Z]", tag):
+            candidates.append(tag)
+        elif name := _entity_tag_name(tag, text, tag_set):
             candidates.append(name)
 
+    for surface in _KO_NAMING.findall(text):
+        name = _ko_named_entity(surface, text, candidates)
+        if 2 <= len(name) <= 24 and name not in _GENERIC_ENTITY_WORDS:
+            candidates.append(name)
     for pattern in _NAMED_ENTITIES:
         candidates.extend(
             name for name in pattern.findall(text)
