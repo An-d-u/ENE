@@ -14,6 +14,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from .life_record_types import LifeRecord
+from .memory_recall import assess_narrow_recall, collect_known_entities, is_narrow_recall_query, memory_matches_recall
 from .mood_engine import AFFECTS, RELATION_CATEGORIES
 from .mood_policy import allowed_stances
 from .persona_names import resolve_prompt_persona_names
@@ -906,13 +907,14 @@ async def build_memory_context(
         trace.candidates["primary"] = [str(getattr(memory, "id", "")) for memory, _ in primary_memories]
         trace.calls["primary_search"] = 1
     selection_limit = max_activated if activation_attempted else max_similar
-    if recent_memory_messages:
-        from .memory_recall import collect_known_entities, resolve_followup_recall, memory_matches_recall, is_narrow_recall_query
+    # 사용자가 이전 발화를 검색에서 제외했다면 빈 목록은 실제 대화에 대상이 없다는 증거가 아니다.
+    has_history_input = recent_memory_messages is not None and (bool(recent_memory_messages) or normalize_int_setting(
+        settings_config.get("memory_search_recent_turns", 2) or 0, default=2, min_value=0, max_value=50) > 0)
+    if has_history_input and is_narrow_recall_query(normalized_query):
         topics = getattr(getattr(client, "knowledge_map_manager", None), "topics", [])
         entities = collect_known_entities(getattr(memory_manager, "memories", []), topics)
-        recall_plan = resolve_followup_recall(normalized_query, recent_memory_messages, entities)
-        if recall_plan is None and is_narrow_recall_query(normalized_query):
-            unresolved_recall = True
+        recall_plan, unresolved_recall = assess_narrow_recall(normalized_query, recent_memory_messages, entities)
+        if unresolved_recall:
             # 보완 검색만 차단하면 기존 프로필·기억을 보고 답변 모델이 대상을 다시 추측할 수 있다.
             context_parts.append(
                 "\n[MEMORY_REFERENCE_UNRESOLVED]\n"
