@@ -11,6 +11,7 @@ from copy import deepcopy
 from src.ai.profile_review import (
     ProfileProposal, StaleProfileReview, fact_fingerprint, make_proposals, review_proposal,
 )
+from ..settings import Settings
 
 from PyQt6.QtCore import QThread, pyqtSignal, pyqtSlot
 
@@ -282,9 +283,18 @@ class MemorySummaryBridgeMixin:
         if current[:len(messages)] != list(messages):
             return
         recent = list(getattr(self, "_summarized_recent_context", []) or []) + list(messages)
-        recent = recent[-6:]
-        while recent and recent[0][0] != "user":
-            recent.pop(0)
+        settings = getattr(self, "settings", None)
+        config = getattr(settings, "config", settings) or {}
+        turns = config.get("summary_recent_context_turns")
+        if type(turns) is not int or turns < 1:
+            turns = Settings.DEFAULT_CONFIG["summary_recent_context_turns"]
+        start = max(0, len(recent) - turns * 2)
+        # 경계가 답변에 걸리면 그 질문까지 함께 남긴다.
+        while start > 0 and recent[start][0] != "user":
+            start -= 1
+        while start < len(recent) and recent[start][0] != "user":
+            start += 1
+        recent = recent[start:]
         self._summarized_recent_context = recent
         MemorySummaryBridgeMixin._drop_reviewed_messages_from_buffer(self, messages)
         client = getattr(self, "llm_client", None)

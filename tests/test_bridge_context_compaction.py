@@ -103,13 +103,13 @@ def _history_texts(client):
 
 def test_auto_summary_approval_saves_reviewed_turns_and_preserves_new_messages(memory_bridge, tmp_path):
     bridge = memory_bridge
-    bridge.set_summarize_threshold(8)
+    bridge.set_summarize_threshold(14)
     reviews = QSignalSpy(bridge.summary_review_ready)
     finished = QSignalSpy(bridge.summary_review_finished)
     saved = QSignalSpy(bridge.summary_review_saved)
 
     reviewed = []
-    for color in ("청록", "남색", "금색", "보라"):
+    for color in ("청록", "남색", "금색", "보라", "은색", "갈색", "노랑"):
         pair = (f"가상 격자에 {color} 조각을 놓습니다.", f"{color} 조각을 표시했습니다.")
         _send_turn(bridge, *pair)
         reviewed.extend(pair)
@@ -122,7 +122,7 @@ def test_auto_summary_approval_saves_reviewed_turns_and_preserves_new_messages(m
 
     later = ["가상 격자를 한 칸 넓힙니다.", "빈 칸을 추가했습니다."]
     _send_turn(bridge, *later)
-    payload["summary"] = "네 조각의 색을 확인한 승인 기록"
+    payload["summary"] = "일곱 조각의 색을 확인한 승인 기록"
     bridge.approve_summary_review(json.dumps(payload, ensure_ascii=False))
 
     assert list(finished) == [["auto", "saved"]]
@@ -146,12 +146,37 @@ def test_auto_summary_approval_saves_reviewed_turns_and_preserves_new_messages(m
         "speaking_style", "도형의 이름을 먼저 말한다.", "auto", True, None,
     )
     assert fact.source == f"대화 요약 ({messages[-1].timestamp})"
-    assert _history_texts(bridge.llm_client) == reviewed[-6:] + later
+    assert _history_texts(bridge.llm_client) == reviewed[-12:] + later
 
     bridge.summarize_now()
-    _review_payload(reviews, 1)
+    next_payload = _review_payload(reviews, 1)
     assert [text for _, text, _ in bridge.llm_client.summarize_conversation.await_args.args[0]] == later
-    bridge.cancel_summary_review()
+    bridge.approve_summary_review(json.dumps(next_payload, ensure_ascii=False))
+    assert bridge.conversation_buffer == []
+    assert _history_texts(bridge.llm_client) == (reviewed + later)[-12:]
+
+
+@pytest.mark.parametrize(("retained_turns", "expected_start"), [(3, 8), (8, 0), ("오류", 2)])
+def test_summary_history_keeps_complete_turns_when_review_ends_with_user(memory_bridge, retained_turns, expected_start):
+    bridge = memory_bridge
+    bridge.settings["summary_recent_context_turns"] = retained_turns
+    bridge.settings["memory_search_recent_turns"] = 0
+    reviewed = [
+        (role, f"가상 타일 {index}", f"2080-01-01 10:{index:02d}")
+        for index, role in enumerate(["user", "assistant"] * 7 + ["user"])
+    ]
+    later = [("assistant", "마지막 타일을 표시했습니다.", "2080-01-01 10:15")]
+    bridge.conversation_buffer = reviewed + later
+
+    bridge._complete_summary_context(reviewed)
+
+    assert bridge._summarized_recent_context == reviewed[expected_start:]
+    assert bridge.conversation_buffer == later
+    history = bridge.llm_client.get_conversation_history()
+    assert [(item["role"], item["parts"][0]["text"]) for item in history] == [
+        ("user" if role == "user" else "model", f"[Message Time: {time}]\n{text}")
+        for role, text, time in reviewed[expected_start:] + later
+    ]
 
 
 def test_cancelled_auto_summary_waits_another_threshold_and_keeps_all_turns(memory_bridge):
