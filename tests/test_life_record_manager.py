@@ -1,4 +1,5 @@
 import json
+import subprocess
 from concurrent.futures import Future
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -144,7 +145,7 @@ def test_no_usable_rows_never_selects_an_invalid_or_duplicate_record(store_path,
     assert store_path.read_bytes() == original
 
 
-@pytest.mark.parametrize("operation", ["add", "replace", "backup_error", "backup_mismatch"])
+@pytest.mark.parametrize("operation", ["add", "replace", "backup_error", "backup_process", "backup_mismatch"])
 def test_partial_store_reads_valid_records_and_backs_up_before_writing(store_bridge, monkeypatch, operation):
     runtime, visible = store_bridge
     valid, duplicate = _hourly(8), _hourly(9)
@@ -162,11 +163,17 @@ def test_partial_store_reads_valid_records_and_backs_up_before_writing(store_bri
     original += b"\n"
     visible.write_bytes(original)
     if operation.startswith("backup_"):
-        write = (Mock(side_effect=OSError("가상 백업 실패")) if operation == "backup_error" else
-                 lambda path, data: (visible.parent / path.name).write_bytes(b"{}"))
+        expected = "backup_failed"
+        if operation == "backup_mismatch":
+            write = lambda path, data: (visible.parent / path.name).write_bytes(b"{}")
+            expected = "backup_mismatch"
+        else:
+            error = subprocess.CalledProcessError(1, "powershell") if operation == "backup_process" else OSError()
+            write = Mock(side_effect=error)
         monkeypatch.setattr(app_paths, "write_bytes_data_atomic", write)
-        with pytest.raises(LifeRecordStoreError, match="backup"):
+        with pytest.raises(LifeRecordStoreError) as exc:
             manager.add(_hourly(10))
+        assert exc.value.code == expected
         assert visible.read_bytes() == original
         assert manager.records == (valid,)
         return
