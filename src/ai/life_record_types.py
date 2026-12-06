@@ -6,8 +6,8 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Iterable, Mapping
 
@@ -16,6 +16,7 @@ from src.core.local_time import LocalTimeContext, resolve_local_time_context
 
 _OUTPUT_FIELDS = frozenset({"entries", "ending_state"})
 _ENTRY_FIELDS = frozenset({"started_at", "ended_at", "place", "activity"})
+_MODEL_BOUNDARY_TOLERANCE = timedelta(minutes=5)
 _ENDING_FIELDS = frozenset({"place", "summary"})
 _STORE_FIELDS = frozenset({"version", "records"})
 _RECORD_FIELDS = frozenset(
@@ -238,6 +239,43 @@ def _validate_output_interval(
         _fail("invalid_ending_state")
 
 
+def _align_model_entries(
+    entries: tuple[LifeRecordEntry, ...], start: datetime, end: datetime
+) -> tuple[LifeRecordEntry, ...]:
+    """모델 경계 사이에서 각 항목의 길이가 한 초 이상인 연속 구간을 찾는다."""
+
+    start_utc, end_utc = _utc(start), _utc(end)
+    if start_utc >= end_utc:
+        _fail("invalid_range")
+    if (
+        abs(_utc(entries[0].started_at) - start_utc) > _MODEL_BOUNDARY_TOLERANCE
+        or abs(_utc(entries[-1].ended_at) - end_utc) > _MODEL_BOUNDARY_TOLERANCE
+    ):
+        _fail("out_of_range")
+
+    boundaries = [start_utc]
+    for left, right in zip(entries, entries[1:]):
+        left_end, right_start = _utc(left.ended_at), _utc(right.started_at)
+        if _utc(left.started_at) > right_start:
+            _fail("invalid_range")
+        if abs(right_start - left_end) > _MODEL_BOUNDARY_TOLERANCE:
+            _fail("gap" if left_end < right_start else "overlap")
+
+        earliest, latest = sorted((left_end, right_start))
+        # 가능한 가장 이른 경계를 골라 뒤의 짧은 항목에도 시간을 남긴다.
+        boundary = max(earliest, boundaries[-1] + timedelta(seconds=1))
+        if boundary > latest or boundary >= end_utc:
+            _fail("invalid_range")
+        boundaries.append(boundary)
+    boundaries.append(end_utc)
+
+    local = [boundary.astimezone(start.tzinfo) for boundary in boundaries]
+    return tuple(
+        replace(entry, started_at=left, ended_at=right)
+        for entry, left, right in zip(entries, local, local[1:])
+    )
+
+
 def _decode_model_json(raw_json: object) -> dict[str, object]:
     if not isinstance(raw_json, str):
         _fail("invalid_json")
@@ -261,7 +299,7 @@ def parse_and_validate_life_record_output(
     returned_at: datetime,
     timezone_name: str,
 ) -> LifeRecordOutput:
-    """모델 JSON 출력만 파싱하고 호스트 구간에 정확히 맞는지 검증한다."""
+    """모델 출력의 작은 시간 오차와 종료 장소를 보정한 뒤 호스트 구간을 검증한다."""
 
     context = _time_context(timezone_name)
     start = _validated_endpoint(inactive_started_at, context, allow_fractional=True)
@@ -269,6 +307,8 @@ def parse_and_validate_life_record_output(
     data = _strict_fields(_decode_model_json(raw_json), _OUTPUT_FIELDS)
     entries = _entries(data["entries"], context, allow_fractional=True)
     ending_state = _ending_state(data["ending_state"])
+    entries = _align_model_entries(entries, start, end)
+    ending_state = replace(ending_state, place=entries[-1].place)
     _validate_output_interval(entries, ending_state, start, end)
     return LifeRecordOutput(entries=entries, ending_state=ending_state)
 
