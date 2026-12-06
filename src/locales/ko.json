@@ -1,7 +1,9 @@
 {
+  "chat.text_request_rejected": "대화 요청을 서버가 거절했습니다. {reason}",
   "chat.image_request_rejected": "이미지 첨부 요청을 서버가 거절했습니다. {reason}",
   "chat.api_authentication_failed": "API 인증에 실패했습니다. {reason}",
   "chat.api_access_denied": "이 API 요청을 실행할 권한이 없습니다. {reason}",
+  "chat.api_not_found": "모델이나 API 요청 경로를 찾을 수 없습니다. {reason}",
   "chat.api_limit_reached": "API 요청 또는 사용량 한도에 도달했습니다. {reason}",
   "chat.api_server_error": "API 서버 오류가 발생했습니다. {reason}",
   "chat.api_request_failed": "API 요청에 실패했습니다. {reason}",

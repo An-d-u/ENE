@@ -1,7 +1,9 @@
 {
+  "chat.text_request_rejected": "The server rejected the chat request. {reason}",
   "chat.image_request_rejected": "The server rejected the request containing the image. {reason}",
   "chat.api_authentication_failed": "API authentication failed. {reason}",
   "chat.api_access_denied": "You do not have permission to make this API request. {reason}",
+  "chat.api_not_found": "The requested model or API endpoint could not be found. {reason}",
   "chat.api_limit_reached": "The API rate or usage limit was reached. {reason}",
   "chat.api_server_error": "The API server returned an error. {reason}",
   "chat.api_request_failed": "The API request failed. {reason}",

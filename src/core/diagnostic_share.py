@@ -2,30 +2,26 @@
 
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Iterator
 
+from .debug_logging import contains_log_credentials
 
-# 사용자 설정이나 플러그인이 추가한 식별자를 공개 목록으로 사용하지 않는다.
-_PUBLIC_MODELS = {
-    "llm": {
-        "gemini": ("gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-pro"),
-        "openai": ("gpt-4o-mini", "gpt-4o", "gpt-4.1", "gpt-4.1-mini", "gpt-5", "gpt-5-mini"),
-        "anthropic": ("claude-sonnet-4-6", "claude-3-5-sonnet-latest"),
-        "openrouter": ("openai/gpt-4o-mini",),
-        "deepseek": ("deepseek-chat", "deepseek-reasoner"),
-        "ollama": ("llama3.1",),
-        "custom_api": (),
-    },
-    "tts": {
-        "gpt_sovits_http": (),
-        "genie_tts_http": (),
-        "openai_audio_speech": ("gpt-4o-mini-tts", "tts-1", "tts-1-hd"),
-        "openai_compatible_audio_speech": (),
-        "elevenlabs": ("eleven_multilingual_v2", "eleven_turbo_v2_5", "eleven_flash_v2_5"),
-        "fish_audio": ("s2.1-pro", "s2.1-pro-free", "s2-pro", "s1"),
-    },
+
+# 플러그인이 추가한 임의의 공급자명은 공개하지 않는다.
+_PUBLIC_PROVIDERS = {
+    "llm": {"gemini", "openai", "anthropic", "openrouter", "deepseek", "ollama", "custom_api"},
+    "tts": {"gpt_sovits_http", "genie_tts_http", "openai_audio_speech",
+            "openai_compatible_audio_speech", "elevenlabs", "fish_audio"},
 }
+# 모델 별칭은 직접 입력할 수 있다. 주소와 파일 경로는 공유 대상에서 제외한다.
+_MODEL_ADDRESS = re.compile(
+    r"://|\\|[?&][^=&\s]+="
+    r"|(?:^|[\s('\"\[])(?:/|[a-z]:/|~/|(?:https?|file|data|mailto):)"
+    r"|(?:^|/)\.{1,2}(?:/|$)|@(?:[\w-]+\.)+[^\W\d_]{2,}\b",
+    re.IGNORECASE,
+)
 
 
 def _error_category(code, error_type):
@@ -52,10 +48,11 @@ def _shareable_result(event) -> dict | None:
 
     row = {"stage": stage, "status": status}
     provider = event.get("provider")
-    if isinstance(provider, str) and provider in _PUBLIC_MODELS[stage]:
+    if isinstance(provider, str) and provider in _PUBLIC_PROVIDERS[stage]:
         row["provider"] = provider
         model = event.get("model")
-        if model in _PUBLIC_MODELS[stage][provider]:
+        if (isinstance(model, str) and model.strip() and model.isprintable()
+                and not _MODEL_ADDRESS.search(model) and not contains_log_credentials(model)):
             row["model"] = model
 
     seconds = event.get("elapsed_seconds")

@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from src.ai.response_protocol import ImageRequestHTTPError
+from src.ai.response_protocol import ChatRequestHTTPError, ImageRequestHTTPError
 from src.core.companion.protocol import decode_message, encode_message
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission, mobile_message  # noqa: F401
@@ -97,17 +97,20 @@ def test_mobile_retry_of_provider_error(admission, kind):
     assert [item.id for item in state(bridge).messages] == [item.id for item in before]
 
 
-def test_mobile_retry_reports_image_error_without_sharing_pc_detail(admission):
+@pytest.mark.parametrize(("error", "code"), [
+    (ImageRequestHTTPError("413", "합성 도형 진단"), "image_http_413"),
+    (ChatRequestHTTPError("401", "합성 도형 진단"), "chat_http_401"),
+])
+def test_mobile_retry_reports_http_error_without_sharing_pc_detail(admission, error, code):
     bridge, context, _ = completed_pair(admission)
     before = state(bridge).messages
     notices = []
     bridge.summary_notice.connect(lambda text, level: notices.append(text))
     retry = action(bridge, context)
     assert bridge.submit_extension(context, retry).fields["state"] == "accepted"
-    reason = "합성 도형 자료의 픽셀 수를 줄여 주세요."
-    bridge.worker.error_occurred.emit(ImageRequestHTTPError("413", reason).public_message())
-    assert any(reason in text for text in notices)
-    assert bridge.submit_extension(context, retry).fields["code"] == "image_http_413"
+    bridge.worker.error_occurred.emit(error.public_message())
+    assert any("합성 도형 진단" in text for text in notices)
+    assert bridge.submit_extension(context, retry).fields["code"] == code
     assert state(bridge).messages == before
 
 

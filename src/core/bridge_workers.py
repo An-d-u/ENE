@@ -17,6 +17,7 @@ from ..ai.life_record_types import (
 )
 from ..ai.note_service import NoteCommand, NoteCommandResult, NotePlan, NoteService
 from ..ai.response_protocol import (
+    ChatRequestHTTPError,
     ImageRequestHTTPError,
     OneShotGenerationResult,
     OneShotTokenUsage,
@@ -697,7 +698,11 @@ class AIWorker(QThread):
             local_message = _local_validation_message(failure)
             category = "validation_error" if local_message is not None else "provider_error"
             public_error = local_message if local_message is not None else category
-            if type(failure) is ImageRequestHTTPError and self.images and self.screen_frame is None:
+            expected_http_error = ImageRequestHTTPError if self.images else ChatRequestHTTPError
+            if (
+                type(failure) is expected_http_error and self.screen_frame is None
+                and not self.note_request and not self.diary_request
+            ):
                 public_error = failure.public_message()
             print(f"[AI Worker] request_failed category={category} exception_class={exception_class}")
             if self._is_cancelled():

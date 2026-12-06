@@ -15,7 +15,7 @@ from src.ai.http_llm_clients import (
     OllamaClient, OpenAICompatibleClient, OpenAIResponseAPIClient,
 )
 from src.ai.llm_provider import LLMProviderConfig, create_llm_client
-from src.ai.response_protocol import ImageRequestHTTPError
+from src.ai.response_protocol import ChatRequestHTTPError, ImageRequestHTTPError
 from src.core.bridge_mixins.screen import ScreenBridgeMixin
 from src.core.bridge_workers import AIWorker
 from src.core.debug_logging import configure_debug_logging
@@ -201,6 +201,39 @@ def test_named_provider_forwards_manual_image_http_status_and_detail(monkeypatch
     assert len(sent) == 1
     assert_current_image(client.wire_format, sent[0])
     assert errors == [f"image_request_error:HTTP {status} — {detail}"]
+
+
+@pytest.mark.parametrize(("api_format", "status"), [
+    ("openai_compatible", 401), ("openai_response_api", 403), ("anthropic", 429),
+    ("cohere", 404), ("ollama", 503), ("mistral", 422), ("google_cloud", 400),
+])
+def test_text_http_error_preserves_status_and_scrubs_reflected_credentials(monkeypatch, tmp_path, api_format, status):
+    key = "synthetic-demo-credential"
+    reason = "합성 격자 모델에 대한 서버 안내입니다."
+    client = create_llm_client(
+        LLMProviderConfig(provider="custom_api", api_key=key, model_name="demo-grid"),
+        settings=structured_settings(custom_api_format=api_format, custom_api_url="https://example.invalid/v1"),
+    )
+    sent = []
+
+    def post(url, **kwargs):
+        sent.append(kwargs["json"])
+        return DummyHTTPResponse({"error": {"message": f"{reason} Bearer {key}"}}, status_code=status)
+
+    monkeypatch.setattr(requests, "post", post)
+    configure_debug_logging({"debug_mode": True}, root=tmp_path)
+    try:
+        with pytest.raises(ChatRequestHTTPError) as failure:
+            client.send_message(QUESTION)
+    finally:
+        configure_debug_logging({"debug_mode": False}, root=tmp_path)
+
+    assert len(sent) == 1 and client.get_conversation_history() == []
+    public = failure.value.public_message()
+    assert public.startswith(f"chat_request_error:HTTP {status}") and reason in public
+    log, = tmp_path.rglob("*.jsonl")
+    body = json.loads(log.read_text("utf-8").splitlines()[-1])["error_body"]
+    assert reason in body and key not in body and key not in public
 
 
 def test_manual_image_schema_downgrade_reaches_legacy_sender(monkeypatch):

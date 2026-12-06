@@ -1,7 +1,8 @@
 from PyQt6.QtCore import QCoreApplication
 
-from src.ai.response_protocol import ResponseDeliveryMetadata
+from src.ai.response_protocol import ChatRequestHTTPError, ResponseDeliveryMetadata
 from src.core.bridge_workers import AIWorker
+from src.core.screen_frame import ScreenFrame
 
 
 STRUCTURED_METADATA = ResponseDeliveryMetadata(
@@ -73,6 +74,20 @@ def test_ai_worker_sends_images_when_client_declares_image_support():
     assert client.calls == [("이미지 설명해줘", [{"dataUrl": "data:image/png;base64,QUJD"}])]
     assert responses == ["이미지 응답"]
     assert worker.response_metadata == STRUCTURED_METADATA
+
+
+def test_ai_worker_does_not_forward_http_detail_from_a_screen_question(capsys):
+    class ScreenClient:
+        async def send_screen_question(self, *_args, **_kwargs):
+            raise ChatRequestHTTPError("422", "합성 화면의 비공개 도형")
+
+    errors = []
+    frame = ScreenFrame(b"synthetic-frame", lambda: True)
+    worker = AIWorker(ScreenClient(), "합성 화면 점검", screen_frame=frame)
+    worker.error_occurred.connect(errors.append)
+    worker.run()
+    assert errors == ["provider_error"]
+    assert "합성 화면의 비공개 도형" not in capsys.readouterr().out
 
 
 def test_ai_worker_forwards_defensive_per_call_mood_context_to_final_calls():

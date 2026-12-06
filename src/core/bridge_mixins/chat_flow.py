@@ -15,6 +15,7 @@ from ...ai.persona_names import role_label_for_prompt
 from ...ai.prompt_language import resolve_prompt_language
 from ...ai.response_cleanup import sanitize_visible_response_text
 from ...ai.response_protocol import (
+    CHAT_REQUEST_ERROR_PREFIX,
     IMAGE_REQUEST_ERROR_PREFIX,
     RESPONSE_ENVELOPE_SCHEMA_VERSION,
     ResponseDeliveryMetadata,
@@ -58,14 +59,15 @@ def _prompt_time_header(timestamp: str, language: str) -> str:
     return f"[{labels.get(language, labels['ko'])}: {timestamp}]"
 
 
-def _image_http_error_key(status: str) -> str:
+def _http_error_key(status: str, *, image: bool) -> str:
     if status in {"400", "413", "415", "422"}:
-        return "chat.image_request_rejected"
+        return "chat.image_request_rejected" if image else "chat.text_request_rejected"
     if status.startswith("5"):
         return "chat.api_server_error"
     return {
         "401": "chat.api_authentication_failed",
         "403": "chat.api_access_denied",
+        "404": "chat.api_not_found",
         "429": "chat.api_limit_reached",
     }.get(status, "chat.api_request_failed")
 
@@ -1845,17 +1847,22 @@ class ChatFlowBridgeMixin:
         self._active_proactive_signature = None
         if proactive_manager and proactive_id:
             attempt(lambda: proactive_manager.set_status(proactive_id, "expired"))
+
         def display_error():
             text = "음... 무슨 일이 있었나봐요."
-            image_status = None
+            http_error_code = None
             public_text = None
-            if error_msg.startswith(IMAGE_REQUEST_ERROR_PREFIX):
-                status, separator, detail = error_msg.removeprefix(IMAGE_REQUEST_ERROR_PREFIX).partition(" — ")
-                image_status = status.removeprefix("HTTP ")
-                public_text = tr(_image_http_error_key(image_status), reason=status)
+            if error_msg.startswith((CHAT_REQUEST_ERROR_PREFIX, IMAGE_REQUEST_ERROR_PREFIX)):
+                image = error_msg.startswith(IMAGE_REQUEST_ERROR_PREFIX)
+                label, separator, detail = error_msg.partition(":")[2].partition(" — ")
+                status = label.removeprefix("HTTP ")
+                http_error_code = f"{'image' if image else 'chat'}_http_{status}"
+                public_text = tr(_http_error_key(status, image=image), reason=label)
                 text = public_text + separator + detail
             display = getattr(self, "_display_companion_error", None)
-            if callable(display) and display(text, request_ref=request_ref, image_status=image_status, public_text=public_text):
+            if callable(display) and display(
+                text, request_ref=request_ref, http_error_code=http_error_code, public_text=public_text,
+            ):
                 return
             self.message_received.emit(text, "confused", "")
 
