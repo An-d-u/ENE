@@ -171,7 +171,7 @@ _REJECTION_DETAILS = {
     "openai_responses": "Unknown parameter: text.format",
     "anthropic": "Unknown parameter: output_config.format",
     "mistral": "Unknown parameter: response_format",
-    "google_cloud": """Unknown name "responseFormat" at 'generationConfig': Cannot find field.""",
+    "google_cloud": """Unknown name "responseJsonSchema" at 'generationConfig': Cannot find field.""",
     "cohere": "Unknown parameter: response_format",
     "ollama": UNSUPPORTED_OLLAMA,
 }

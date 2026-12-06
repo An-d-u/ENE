@@ -217,9 +217,11 @@ def assert_wire_format(wire, payload, *, native):
         "cohere": "response_format",
         "openai_responses": "text",
         "anthropic": "output_config",
-        "google_cloud": "responseFormat",
+        "google_cloud": "responseJsonSchema",
         "ollama": "format",
     }[wire]
+    if wire == "google_cloud":
+        assert container.get("responseMimeType") == ("application/json" if native else None)
     if not native:
         assert key not in container, f"{wire} 재시도에 {key} 필드가 남았습니다."
         return
@@ -230,7 +232,7 @@ def assert_wire_format(wire, payload, *, native):
         "mistral": {"type": "json_schema", "json_schema": strict},
         "openai_responses": {"format": {"type": "json_schema", **strict}},
         "anthropic": {"format": {"type": "json_schema", "schema": schema}},
-        "google_cloud": {"text": {"mimeType": "application/json", "schema": schema}},
+        "google_cloud": schema,
         "cohere": {"type": "json_object", "schema": schema},
         "ollama": schema,
     }

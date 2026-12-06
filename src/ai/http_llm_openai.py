@@ -89,24 +89,6 @@ class OpenAICompatibleClient(_ScreenClientMixin):
         headers.update(self.extra_headers)
         return headers
 
-    def _response_output_token_cap(self) -> int:
-        return 8192
-
-    def _expanded_output_token_budget(self, current: object) -> int:
-        try:
-            current_tokens = max(0, int(current or 0))
-        except (TypeError, ValueError):
-            current_tokens = 0
-        cap = self._response_output_token_cap()
-        if current_tokens <= 0:
-            return cap
-        if current_tokens >= cap:
-            return current_tokens
-        return min(
-            cap,
-            max(current_tokens + 512, current_tokens * 2),
-        )
-
     def _apply_structured_response_payload(
         self,
         payload: dict,
@@ -188,13 +170,10 @@ class OpenAICompatibleClient(_ScreenClientMixin):
         content = message.get("content", "")
         if isinstance(content, list):
             return "\n".join(
-                part.get("text", "")
-                for part in content
-                if isinstance(part, dict)
+                part["text"] for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
             ).strip()
-        if content is None:
-            return ""
-        return str(content).strip()
+        return content.strip() if isinstance(content, str) else ""
 
     @staticmethod
     def _strict_tool_arguments(message: dict, function_name: str) -> str:
@@ -221,7 +200,7 @@ class OpenAICompatibleClient(_ScreenClientMixin):
             message = {}
         finish_reason = str(choice.get("finish_reason", "") or "").strip().lower()
         refusal = message.get("refusal")
-        if refusal is not None:
+        if refusal is not None or finish_reason in {"content_filter", "refusal"}:
             return ProviderResponse(
                 carrier=str(refusal or "").strip(),
                 status=ResponseStatus.REFUSAL,
@@ -360,18 +339,10 @@ class OpenAICompatibleClient(_ScreenClientMixin):
         *,
         request_descriptor: HTTPFinalRequestDescriptor | None = None,
     ) -> str | ProviderResponse:
-        generation_params = dict(
-            request_descriptor.context.generation_params
-            if request_descriptor is not None
-            else self.generation_params
+        generation_params = self._chat_generation_params(
+            request_descriptor.context.generation_params if request_descriptor else self.generation_params,
+            request_descriptor,
         )
-        if (
-            request_descriptor is not None
-            and request_descriptor.attempt.expand_output_budget
-        ):
-            generation_params["max_tokens"] = self._expanded_output_token_budget(
-                generation_params.get("max_tokens")
-            )
         payload = {
             "model": self.model_name,
             "messages": self._messages_for_openai(
@@ -797,18 +768,6 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
         }
         return known_caps.get(model_name, 8192)
 
-    def _expanded_output_token_budget(self, current: object) -> int:
-        try:
-            current_tokens = max(0, int(current or 0))
-        except (TypeError, ValueError):
-            current_tokens = 0
-        cap = self._response_output_token_cap()
-        if current_tokens <= 0:
-            return cap
-        if current_tokens >= cap:
-            return current_tokens
-        return min(cap, max(current_tokens + 512, current_tokens * 2))
-
     def _apply_generation_payload(self, payload: dict, generation_params: dict | None = None) -> None:
         params = generation_params or self.generation_params
         policy = resolve_openai_model_policy(self.provider_name, self.model_name)
@@ -862,14 +821,7 @@ class OpenAIResponseAPIClient(_ScreenClientMixin):
                     "schema": request_descriptor.schema,
                 }
             }
-        generation_params = dict(context.generation_params)
-        if (
-            request_descriptor is not None
-            and request_descriptor.attempt.expand_output_budget
-        ):
-            generation_params["max_tokens"] = self._expanded_output_token_budget(
-                generation_params.get("max_tokens")
-            )
+        generation_params = self._chat_generation_params(context.generation_params, request_descriptor)
         self._apply_generation_payload(payload, generation_params)
         timeout = request_descriptor.timeout_seconds if request_descriptor is not None else 60
         response = _post_with_safe_errors(
@@ -1104,11 +1056,10 @@ class MistralClient(OpenAICompatibleClient):
         include_sub_prompt: bool = True,
         *,
         request_descriptor: HTTPFinalRequestDescriptor | None = None,
-    ) -> str:
-        generation_params = (
-            request_descriptor.context.generation_params
-            if request_descriptor is not None
-            else self.generation_params
+    ) -> str | ProviderResponse:
+        generation_params = self._chat_generation_params(
+            request_descriptor.context.generation_params if request_descriptor else self.generation_params,
+            request_descriptor,
         )
         payload = {
             "model": self.model_name,
@@ -1132,8 +1083,9 @@ class MistralClient(OpenAICompatibleClient):
         )
         _raise_for_status_with_detail(response, self.provider_name)
         data = response.json()
-        content = data["choices"][0]["message"]["content"]
-        return str(content).strip()
+        if request_descriptor is not None:
+            return self._provider_response_from_chat_data(data, request_descriptor)
+        return self._message_content_text(data["choices"][0]["message"])
 
     def _request_one_shot_raw(
         self,
@@ -1169,5 +1121,4 @@ class MistralClient(OpenAICompatibleClient):
         response = _post_with_safe_errors(self.provider_name, self.endpoint, requests.post, headers=self._headers(), json=payload, timeout=60)
         _raise_for_status_with_detail(response, self.provider_name)
         data = response.json()
-        content = data["choices"][0]["message"]["content"]
-        return str(content).strip()
+        return self._message_content_text(data["choices"][0]["message"])
