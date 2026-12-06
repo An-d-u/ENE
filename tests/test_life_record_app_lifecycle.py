@@ -179,9 +179,10 @@ def test_clear_and_quit_summary_completion_rules(origin, outcome, completes):
     assert finish.call_count == int(completes)
 
 
-def test_startup_passes_authoritative_record_ids_to_tracker(tmp_path):
+@pytest.mark.parametrize("status", ["ready", "partial"])
+def test_startup_passes_authoritative_record_ids_to_tracker(tmp_path, status):
     ids = ("record-a", "record-b")
-    app, _bridge = _start_runtime(tmp_path, manager_status="ready", record_ids=ids, init_only=True)
+    app, _bridge = _start_runtime(tmp_path, manager_status=status, record_ids=ids, init_only=True)
     assert app.life_session_tracker.start_kwargs == {
         "persisted_record_ids": frozenset(ids), "record_store_healthy": True,
     }

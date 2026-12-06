@@ -386,12 +386,20 @@ def create_life_record(
 
 
 def parse_life_record_store(raw: str) -> tuple[LifeRecord, ...]:
-    """저장소 envelope와 모든 호스트 레코드를 strict 역직렬화한다."""
+    """저장소 전체의 필드, 기록, 중복 ID를 엄격하게 검증한다."""
+    return _parse_stored_records(raw, isolate_invalid=False)[0]
 
+
+def recover_life_record_store(raw: str) -> tuple[tuple[LifeRecord, ...], int]:
+    """정상 저장소 안에서만 잘못된 행과 중복 ID의 모든 사본을 격리한다."""
+    return _parse_stored_records(raw, isolate_invalid=True)
+
+
+def _parse_stored_records(raw: str, *, isolate_invalid: bool) -> tuple[tuple[LifeRecord, ...], int]:
     if not isinstance(raw, str):
         _fail("invalid_store")
     try:
-        decoded = json.loads(raw)
+        decoded = json.loads(raw, parse_constant=(lambda _: _fail("invalid_store")) if isolate_invalid else None)
     except (TypeError, ValueError):
         _fail("invalid_store")
     if not isinstance(decoded, dict):
@@ -402,16 +410,23 @@ def parse_life_record_store(raw: str) -> tuple[LifeRecord, ...]:
     raw_records = data["records"]
     if not isinstance(raw_records, list):
         _fail("invalid_store")
-    records: list[LifeRecord] = []
-    seen: set[str] = set()
-    for raw_record in raw_records:
-        fields = _strict_fields(raw_record, _RECORD_FIELDS)
-        record = create_life_record(**fields)
-        if record.id in seen:
-            _fail("duplicate_id")
-        seen.add(record.id)
-        records.append(record)
-    return tuple(records)
+    records: dict[str, LifeRecord] = {}
+    duplicate_ids: set[str] = set()
+    for row in raw_records:
+        try:
+            record = create_life_record(**_strict_fields(row, _RECORD_FIELDS))
+        except LifeRecordValidationError:
+            if not isolate_invalid:
+                raise
+            continue
+        if record.id in records:
+            if not isolate_invalid:
+                _fail("duplicate_id")
+            duplicate_ids.add(record.id)
+        else:
+            records[record.id] = record
+    valid = tuple(record for key, record in records.items() if key not in duplicate_ids)
+    return valid, len(raw_records) - len(valid)
 
 
 def _entry_to_dict(entry: LifeRecordEntry) -> dict[str, object]:

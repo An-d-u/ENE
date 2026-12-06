@@ -290,7 +290,7 @@ class ENEApplication(QObject):
             store_status = str(
                 getattr(self.life_record_manager, "store_status", "missing")
             )
-            store_healthy = store_status in {"missing", "ready"}
+            store_healthy = store_status in {"missing", "ready", "partial"}
             records = tuple(getattr(self.life_record_manager, "records", ()) or ())
             persisted_record_ids = frozenset(
                 str(record_id)

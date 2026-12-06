@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import logging
+from hashlib import sha256
 from datetime import date, datetime, timezone
 from pathlib import Path
 from threading import Lock, RLock
@@ -20,7 +22,11 @@ from .life_record_types import (
     create_life_record,
     life_record_store_to_dict,
     parse_life_record_store,
+    recover_life_record_store,
 )
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class LifeRecordStoreError(RuntimeError):
@@ -137,12 +143,11 @@ class LifeRecordManager:
     def records(self) -> tuple[LifeRecord, ...]:
         return self._records
 
-    def _load(self) -> None:
+    def _load(self) -> bytes | None:
+        self.invalid_record_count = 0
         try:
-            decoded = app_paths.load_json_data(
-                self.store_path,
-                encoding="utf-8-sig",
-            )
+            original = app_paths.read_bytes_data(self.store_path)
+            records, rejected = recover_life_record_store(original.decode("utf-8-sig"))
         except FileNotFoundError:
             self._records = ()
             self.store_status = "missing"
@@ -152,21 +157,32 @@ class LifeRecordManager:
             self.store_status = "read_error"
             return
 
-        try:
-            raw = json.dumps(decoded, ensure_ascii=False, allow_nan=False)
-            records = parse_life_record_store(raw)
-        except Exception:
-            self._records = ()
-            self.store_status = "read_error"
-            return
         self._records = _sorted_records(records)
-        self.store_status = "ready"
+        self.invalid_record_count = rejected
+        self.store_status = "partial" if rejected else "ready"
+        if rejected:
+            _LOGGER.warning("category=life_record_store status=partial invalid_records=%d", rejected)
+            return original
+        return None
 
     def _require_healthy_store(self) -> None:
         if self.store_status == "read_error":
             raise LifeRecordStoreError("read_error")
 
-    def _commit(self, records: Iterable[LifeRecord]) -> tuple[LifeRecord, ...]:
+    def _preserve_original(self, source: bytes) -> None:
+        backup = self.store_path.with_name(f"{self.store_path.name}.recovery-{sha256(source).hexdigest()}.bak")
+        try:
+            try:
+                saved = app_paths.read_bytes_data(backup)
+            except FileNotFoundError:
+                app_paths.write_bytes_data_atomic(backup, source)
+                saved = app_paths.read_bytes_data(backup)
+            if saved != source:
+                raise LifeRecordStoreError("backup_mismatch")
+        except OSError as error:
+            raise LifeRecordStoreError("backup_failed") from error
+
+    def _commit(self, records: Iterable[LifeRecord], *, damaged_source: bytes | None) -> tuple[LifeRecord, ...]:
         self._require_healthy_store()
         unvalidated_payload = life_record_store_to_dict(_sorted_records(records))
         candidate = _sorted_records(
@@ -175,6 +191,8 @@ class LifeRecordManager:
             )
         )
         payload = life_record_store_to_dict(candidate)
+        if damaged_source is not None:
+            self._preserve_original(damaged_source)
         app_paths.save_json_data(
             self.store_path,
             payload,
@@ -183,6 +201,7 @@ class LifeRecordManager:
             ensure_ascii=False,
         )
         self._records = candidate
+        self.invalid_record_count = 0
         self.store_status = "ready"
         return candidate
 
@@ -191,17 +210,14 @@ class LifeRecordManager:
 
     def add(self, record: LifeRecord) -> bool:
         with _exclusive_store_write(self.store_path):
-            authoritative = LifeRecordManager(
-                self.store_path,
-                time_context=self.time_context,
-            )
-            authoritative._require_healthy_store()
-            if any(existing.id == record.id for existing in authoritative.records):
+            damaged_source = self._load()
+            self._require_healthy_store()
+            if any(existing.id == record.id for existing in self._records):
                 return False
             validated = parse_life_record_store(
                 json.dumps(life_record_store_to_dict([record]), ensure_ascii=False)
             )[0]
-            self._commit((*authoritative.records, validated))
+            self._commit((*self._records, validated), damaged_source=damaged_source)
             return True
 
     def records_overlapping_date(
@@ -261,13 +277,13 @@ class LifeRecordManager:
         if not isinstance(expected, LifeRecord):
             raise LifeRecordStoreError("invalid_expected_record")
         with _exclusive_store_write(self.store_path):
-            self._load()
+            damaged_source = self._load()
             self._require_healthy_store()
             current = self.latest()
             if current != expected:
                 raise LifeRecordStoreError("stale_record")
             replacement = self._replacement_record(current, generated, updated_at)
-            committed = self._commit((replacement, *self._records[1:]))
+            committed = self._commit((replacement, *self._records[1:]), damaged_source=damaged_source)
             authoritative = committed[0] if committed else None
             if authoritative != replacement:
                 raise LifeRecordStoreError("commit_verification_failed")
