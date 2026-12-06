@@ -175,29 +175,115 @@ def test_duplicate_titles_in_native_picker_select_the_second_identity():
 
 
 @pytest.fixture
-def monitors():
+def monitor_layout(monkeypatch):
     from PyQt6.QtCore import QRect
-    from PyQt6.QtGui import QPixmap
-    from src.core.screen_monitors import Monitor
+    from PyQt6.QtGui import QGuiApplication, QPixmap
+    from src.core.screen_monitors import WindowsMonitors
 
     class Screen:
-        def __init__(self, color, x):
-            self.color = color
+        def __init__(self, name, logical, ratio, physical, color):
+            self.label, self.rect, self.ratio, self.color = name, QRect(*logical), ratio, color
+            self.frame_size = physical[2:]
             self.calls = 0
-            self.x = x
+
+        def name(self):
+            return self.label
 
         def geometry(self):
-            return QRect(self.x, 0, 800, 600)
+            return QRect(self.rect)
+
+        def devicePixelRatio(self):
+            return self.ratio
 
         def grabWindow(self, window):
             assert window == 0
             self.calls += 1
-            pixels = QPixmap(800, 600)
+            pixels = QPixmap(*self.frame_size)
+            pixels.setDevicePixelRatio(self.ratio)
             pixels.fill(QColor(self.color))
             return pixels
 
-    return tuple(Monitor(i, f"DISPLAY{i}", QRect(x, 0, 800, 600), Screen(color, x), f"모니터 {i}")
-                 for i, x, color in [(1, -800, "red"), (2, 0, "green"), (3, 800, "blue")])
+    def layout(*rows):
+        screens = [Screen(*row) for row in rows]
+        monkeypatch.setattr(QGuiApplication, "screens", lambda: screens)
+        native = {i: (rf"\\.\DISPLAY{i}", QRect(*row[3])) for i, row in enumerate(rows, 1)}
+        api = WindowsMonitors.__new__(WindowsMonitors)
+        api._handles = lambda: reversed(native)
+        api.info = native.get
+        return api, screens
+    return layout
+
+
+@pytest.fixture
+def monitors(monitor_layout):
+    api, _ = monitor_layout(*[(f"DISPLAY{i}", (x, 0, 800, 600), 1, (x, 0, 800, 600), color)
+                              for i, x, color in [(1, -800, "red"), (2, 0, "green"), (3, 800, "blue")]])
+    return tuple(api.options())
+
+
+@pytest.mark.parametrize(("name", "origin", "frame_size"), [
+    (r"\\.\display3", 1920, (1201, 899)), ("합성 패널", 960, (800, 600))])
+def test_mixed_dpi_resolves_physical_displays_and_composes_checked_frames(monitor_layout, name, origin, frame_size):
+    from src.core.screen_monitors import MonitorSelection
+
+    api, screens = monitor_layout(
+        ("합성 패널 (2)", (-799, -160, 800, 600), 1.5, (-1200, -240, 1199, 900), "red"),
+        ("합성 패널 (1)", (0, 0, 960, 540), 2, (0, 0, 1920, 1080), "green"),
+        (name, (origin, 0, 960, 720), 1.25, (1920, 0, 1200, 900), "blue"))
+    screens[0].frame_size = frame_size
+    available = api.options()
+    assert [m.handle for m in available] == [1, 2, 3]
+    image = MonitorSelection((available[0], available[2])).image()
+    assert image is not None and image.width() == 1280
+    assert [image.pixelColor(x, image.height() // 2) for x in (0, 640, 1279)] == [
+        QColor("red"), QColor("black"), QColor("blue")]
+    assert [s.calls for s in screens] == [1, 0, 1]
+
+
+def test_monitor_names_or_positions_must_identify_one_device(monitor_layout):
+    api, _ = monitor_layout(
+        ("DISPLAY9", (0, 0, 80, 60), 1, (0, 0, 80, 60), "red"),
+        ("합성 패널", (350, 0, 40, 30), 2, (500, 0, 80, 60), "green"),
+        ("합성 패널", (400, 0, 40, 30), 2, (600, 0, 80, 60), "blue"))
+    assert api.options() == []
+
+
+def test_explicit_device_disambiguates_another_display_with_the_same_size(monitor_layout):
+    api, _ = monitor_layout(
+        ("DISPLAY1", (800, 0, 400, 300), 1.5, (1200, 0, 600, 450), "red"),
+        ("합성 패널", (1200, 0, 600, 450), 1, (1800, 0, 600, 450), "blue"),
+        ("합성 기본 패널", (0, 0, 800, 600), 1.5, (0, 0, 1200, 900), "green"))
+    assert [m.handle for m in api.options()] == [1, 2, 3]
+
+
+def test_replaced_screen_or_wrong_frame_size_returns_no_image(monitors, monkeypatch):
+    from copy import copy
+    from PyQt6.QtGui import QGuiApplication
+    from src.core.screen_monitors import MonitorSelection
+
+    selection = MonitorSelection(monitors[:1])
+    screen = monitors[0].screen
+    screen.frame_size = (810, 600)
+    assert selection.image() is None
+    screen.frame_size = (800, 600)
+    monkeypatch.setattr(QGuiApplication, "screens", lambda: [copy(screen)])
+    assert selection.image() is None and screen.calls == 1
+
+
+def test_oversized_monitor_and_capture_buffer_are_rejected_before_conversion(monitor_layout):
+    from unittest.mock import Mock
+    from PyQt6.QtCore import QSize
+    from src.core.screen_monitors import MonitorSelection
+
+    api, screens = monitor_layout(("DISPLAY1", (0, 0, 8001, 8000), 1, (0, 0, 8001, 8000), "red"),
+                                  ("DISPLAY2", (8001, 0, 8000, 8000), 1, (8001, 0, 8000, 8000), "green"))
+    available = api.options()
+    assert [m.handle for m in available] == [2]
+    large = Mock()
+    large.size.return_value, large.isNull.return_value = QSize(8001, 8000), False
+    screens[1].grabWindow = lambda _: large
+    assert MonitorSelection(tuple(available)).image() is None
+    large.toImage.assert_not_called()
 
 
 @pytest.mark.parametrize("rows", [(0,), (1,), (0, 1), (0, 2)])
@@ -264,7 +350,7 @@ def test_failed_monitor_capture_discards_whole_image(monitors, monkeypatch):
 def test_stale_qt_screen_origin_is_rejected_before_capture(monitors):
     from src.core.screen_monitors import MonitorSelection
 
-    monitors[0].screen.x = monitors[1].rect.x()
+    monitors[0].screen.rect.moveLeft(monitors[1].rect.x())
     assert MonitorSelection(monitors[:1]).image() is None
     assert not monitors[0].screen.calls
 

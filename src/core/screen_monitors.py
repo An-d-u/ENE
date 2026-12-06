@@ -3,11 +3,36 @@
 import ctypes
 from ctypes import wintypes as wt
 from dataclasses import dataclass, field
+from math import isfinite
 
-from PyQt6.QtCore import QRect, Qt
+from PyQt6.QtCore import QPoint, QRect, Qt
 from PyQt6.QtGui import QGuiApplication, QImage, QPainter, QScreen
 
 from .i18n import tr
+
+
+def _safe_size(size):
+    return not size.isEmpty() and size.width() * size.height() <= 64_000_000
+
+
+def _matches_size(size, physical, ratio=1):
+    return (not size.isEmpty() and isfinite(ratio) and ratio > 0
+            and abs(size.width() * ratio - physical.width()) <= 2
+            and abs(size.height() * ratio - physical.height()) <= 2)
+
+
+def _matches_origin(origin, physical, ratio=1):
+    return (abs(origin.x() * ratio - physical.x()) <= 2
+            and abs(origin.y() * ratio - physical.y()) <= 2)
+
+
+def _display_number(name):
+    device = name.casefold().removeprefix("\\\\.\\")
+    return device[7:] if device.startswith("display") and device[7:].isdecimal() else ""
+
+
+def _axis_signs(rect):
+    return tuple((v > 2) - (v < -2) for v in (rect.x(), rect.y()))
 
 
 @dataclass(frozen=True)
@@ -17,6 +42,28 @@ class Monitor:
     rect: QRect
     screen: QScreen = field(repr=False)
     title: str
+    qt_name: str = field(repr=False)
+    qt_origin: QPoint = field(repr=False)
+
+    def grab(self):
+        if not any(screen is self.screen for screen in QGuiApplication.screens()):
+            return None
+        try:
+            geometry = self.screen.geometry()
+            ratio = self.screen.devicePixelRatio()
+            if (self.screen.name() != self.qt_name or not _safe_size(self.rect.size())
+                    or not _matches_origin(geometry.topLeft(), self.qt_origin)
+                    or not _matches_size(geometry.size(), self.rect.size(), ratio)):
+                return None
+            pixels = self.screen.grabWindow(0)
+        except RuntimeError:
+            # 연결 해제 도중 Qt가 화면 객체를 먼저 폐기할 수 있다.
+            return None
+        if pixels is None or pixels.isNull() or not _safe_size(pixels.size()):
+            return None
+        if any(_matches_size(pixels.size(), self.rect.size(), scale) for scale in (1, ratio)):
+            return pixels
+        return None
 
 
 @dataclass(frozen=True)
@@ -43,12 +90,10 @@ class MonitorSelection:
             painter.scale(canvas.width() / bounds.width(), canvas.height() / bounds.height())
             painter.translate(-bounds.left(), -bounds.top())
             for monitor in self.monitors:
-                if monitor.screen.geometry().topLeft() != monitor.rect.topLeft():
+                pixels = monitor.grab()
+                if pixels is None:
                     return None
-                pixels = monitor.screen.grabWindow(0).toImage()
-                if pixels.isNull() or pixels.size() != monitor.rect.size():
-                    return None
-                painter.drawImage(monitor.rect, pixels)
+                painter.drawPixmap(monitor.rect, pixels, pixels.rect())
         return canvas
 
 
@@ -59,8 +104,10 @@ class _MonitorInfo(ctypes.Structure):
 
 class WindowsMonitors:
     def __init__(self, user):
-        self._at = user.MonitorFromPoint
-        self._at.argtypes, self._at.restype = [wt.POINT, wt.DWORD], wt.HMONITOR
+        rect_ptr = ctypes.POINTER(wt.RECT)
+        self._callback = ctypes.WINFUNCTYPE(wt.BOOL, wt.HMONITOR, wt.HDC, rect_ptr, wt.LPARAM)
+        self._enum = user.EnumDisplayMonitors
+        self._enum.argtypes, self._enum.restype = [wt.HDC, rect_ptr, self._callback, wt.LPARAM], wt.BOOL
         self._info = user.GetMonitorInfoW
         self._info.argtypes, self._info.restype = [wt.HMONITOR, ctypes.POINTER(_MonitorInfo)], wt.BOOL
 
@@ -72,19 +119,46 @@ class WindowsMonitors:
         box = data.bounds
         return data.device, QRect(box.left, box.top, box.right - box.left, box.bottom - box.top)
 
+    def _handles(self):
+        handles = []
+
+        @self._callback
+        def collect(handle, _dc, _rect, _data):
+            handles.append(handle)
+            return True
+
+        return handles if self._enum(None, None, collect, 0) else []
+
     def options(self):
+        native = {h: info for h in self._handles()
+                  if (info := self.info(h)) and info[0] and _safe_size(info[1].size())}
+        screens = QGuiApplication.screens()
+        scales = {1, *(s.devicePixelRatio() for s in screens)}
+        numbers = {s: _display_number(s.name()) for s in screens}
+        reserved = set(numbers.values()) - {""}
+        choices = {}
+        for screen in screens:
+            geometry, ratio = screen.geometry(), screen.devicePixelRatio()
+            matches = [h for h, (_, rect) in native.items()
+                       if _matches_size(geometry.size(), rect.size(), ratio)]
+            if number := numbers[screen]:
+                choices[screen] = [h for h in matches if number == _display_number(native[h][0])]
+            else:
+                # Qt가 제품명만 주면 확정된 장치를 제외하고 크기와 배치를 확인한다.
+                matches = [h for h in matches if _display_number(native[h][0]) not in reserved]
+                choices[screen] = [h for h in matches if any(
+                    _matches_origin(geometry.topLeft(), native[h][1].topLeft(), scale) for scale in scales)]
+                # 여러 배율이 누적된 원점에는 일정한 변환이 없다. 전체 목록에서 방향까지 유일해야 한다.
+                if not choices[screen] and len(scales) > 1 and len(native) == len(screens):
+                    choices[screen] = [h for h in matches if _axis_signs(geometry) == _axis_signs(native[h][1])]
         monitors = []
-        for screen in QGuiApplication.screens():
-            # Windows에서 Qt는 화면 원점을 네이티브 데스크톱 좌표로 유지한다.
-            origin = screen.geometry().topLeft()
-            handle = self._at(wt.POINT(origin.x(), origin.y()), 0)
-            info = self.info(handle)
-            if info is None:
+        for screen, handles in choices.items():
+            if len(handles) != 1 or sum(handles[0] in others for others in choices.values()) != 1:
                 continue
-            device, rect = info
-            if rect.topLeft() != origin or rect.isEmpty() or rect.width() * rect.height() > 64_000_000:
-                continue
-            number = device.rpartition("DISPLAY")[2]
-            title = tr("screen.monitor", number=number) if number.isdecimal() else screen.name()
-            monitors.append(Monitor(handle, device, rect, screen, title))
+            handle = handles[0]
+            device, rect = native[handle]
+            number = _display_number(device)
+            title = tr("screen.monitor", number=number) if number else screen.name()
+            monitors.append(Monitor(handle, device, rect, screen, title,
+                                    screen.name(), screen.geometry().topLeft()))
         return monitors
