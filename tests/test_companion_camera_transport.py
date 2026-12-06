@@ -39,11 +39,13 @@ def upload(store, generation, data):
 
 def test_camera_needs_current_opt_in_and_cannot_be_claimed_as_photo():
     store = UploadStore(SCOPE)
-    data = picture()
+    data = picture(size=(720, 1280))
     with pytest.raises(InputError):
         reserve(store, 1, data)
     store.configure_camera(SCOPE, 1, question=True, observe=False)
     store.camera_availability(SCOPE, 1, available=True, observe_allowed=False)
+    with pytest.raises(InputError, match="invalid_request"):
+        store.reserve(SCOPE, sample_id(504), "camera", 1024**2 + 1, "a" * 64, generation=1)
     frame = upload(store, 1, data)
     assert store.camera_current(SCOPE, 1, "question")
     assert not store.camera_current(SCOPE, 1, "observe")
@@ -84,7 +86,7 @@ def test_switch_turnoff_disconnect_and_reset_invalidate_frames():
     assert not store.camera_current(SCOPE, 1, "observe")
 
 
-@pytest.mark.parametrize("fmt,size", [("PNG", (8, 12)), ("JPEG", (1281, 10)), ("JPEG", (721, 721))])
+@pytest.mark.parametrize("fmt,size", [("PNG", (8, 12)), ("WEBP", (8, 12)), ("JPEG", (1281, 10)), ("JPEG", (721, 721))])
 def test_camera_rejects_other_formats_and_oversize_frames(fmt, size):
     store = UploadStore(SCOPE)
     store.configure_camera(SCOPE, 1, question=True, observe=False)
@@ -123,7 +125,7 @@ def test_delayed_frame_cannot_be_observed_after_pc_takes_and_returns_ownership()
     assert reserve(store, 4, data)
 
 
-def test_camera_transport_binds_slot_to_connection_and_releases_unused_input(tmp_path):
+def test_camera_transport_binds_slot_to_connection_and_releases_unused_input(tmp_path, monkeypatch):
     async def scenario():
         async with harness(tmp_path, capabilities=("camera_v1",)) as (gateway, client, base, token, port, _):
             original = port.call
@@ -165,9 +167,14 @@ def test_camera_transport_binds_slot_to_connection_and_releases_unused_input(tmp
             await ws.send_json(dict(**envelope, type="camera_observation", generation=2, frame=dict(
                 upload_id=key, byte_length=len(data), sha256=digest, mime="image/jpeg")))
             await asyncio.wait_for(started.wait(), 3)
-            await ws.send_json(share | dict(generation=3, question=False, observe=False))
-            await ws.send_json(dict(type="ping", protocol_version=1, nonce=sample_id(512)))
-            assert (await ws.receive_json(timeout=3))["type"] == "pong"
+            stop_share = share | dict(generation=3, question=False, observe=False)
+            with monkeypatch.context() as m:
+                m.setattr(gateway._active._extension_rate, "take", lambda: False)
+                await ws.send_json(stop_share)
+                error = await ws.receive_json(timeout=3)
+                assert (error["code"], error["rejected_type"], error["camera_generation"]) == ("rate_limited", "camera_share", 3)
+                assert not gateway._active.uploads.camera_current(gateway._active.extension_context, 2, "observe")
+            await ws.send_json(stop_share)
             resume.set()
             assert (await ws.receive_json(timeout=3))["generation"] == 3
             assert gateway._active.uploads.reserved_bytes == 0

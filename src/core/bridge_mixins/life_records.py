@@ -99,6 +99,7 @@ class PreparedChatRequest:
     prior_token_usage: Mapping[str, Any] | None = None
     request_ref: RequestRef | None = None
     screen_frame: ScreenFrame | None = None
+    verified_image_sizes: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if self.received_at.tzinfo is None or self.received_at.utcoffset() is None:

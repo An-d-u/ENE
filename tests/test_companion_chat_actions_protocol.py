@@ -43,9 +43,9 @@ def test_chat_action_guards_and_body_privacy():
 
 
 def test_chat_action_utf8_limits_and_raw_query_limit():
-    decode_message(json.dumps({**EDIT, "text": "가" * 5461 + "a"}, ensure_ascii=False))
+    decode_message(json.dumps({**EDIT, "text": "가" * 21845 + "a"}, ensure_ascii=False))
     with pytest.raises(ProtocolError, match="text_too_large"):
-        decode_message(json.dumps({**EDIT, "text": "가" * 5461 + "ab"}, ensure_ascii=False))
+        decode_message(json.dumps({**EDIT, "text": "가" * 21845 + "ab"}, ensure_ascii=False))
     with pytest.raises(ProtocolError, match="message_too_large"):
         decode_message(json.dumps({**CASES[2]["message"], "ignored": "x" * 2048}))
     with pytest.raises(ProtocolError):

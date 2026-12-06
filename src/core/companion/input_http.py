@@ -7,7 +7,7 @@ from aiohttp import web
 from .connection_resources import MediaError
 from .adapter import AdapterError
 from .image_thumbnail import thumbnail
-from .input_protocol import UPLOAD_FEATURES
+from .input_protocol import UPLOAD_FEATURES, UPLOAD_LIMITS
 from .input_uploads import InputError
 from .media_http import media_response, validate_policy
 from .protocol import ProtocolError, uuid_value
@@ -18,7 +18,7 @@ def validate_upload_policy(request):
             or any(name in request.headers for name in ("Origin", "Range", "If-Range", "Transfer-Encoding", "Content-Encoding"))
             or len(request.headers.getall("Content-Length", [])) != 1
             or request.headers.getall("Content-Type", []) != ["application/octet-stream"]
-            or request.content_length is None or not 0 < request.content_length <= 4194304):
+            or request.content_length is None or not 0 < request.content_length <= max(UPLOAD_LIMITS.values())):
         raise InputError("invalid_request")
 
 
@@ -106,7 +106,7 @@ class InputHttp:
                 current()
                 revision, data = await session.adapter.call("image_capture", session.context, pending=ids)
                 current()
-                body, mime = await asyncio.to_thread(thumbnail, data)
+                body, mime = await asyncio.to_thread(thumbnail, data, budget=session.uploads.budget)
                 current()
                 fresh_revision, _ = await session.adapter.call("image_capture", session.context, pending=ids)
                 current()

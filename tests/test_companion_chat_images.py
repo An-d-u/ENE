@@ -1,5 +1,6 @@
 """실제 Qt 요청 gate에서 모바일 사진의 수락·중복·공개 경계를 검사한다."""
 
+from base64 import b64encode
 from hashlib import sha256
 import json
 
@@ -68,6 +69,52 @@ def test_photo_only_uses_existing_default_and_known_nonvision_blocks(admission):
     result = submit(admission, message, store)
     assert result.state == "accepted"
     assert owner._last_request_payload["message"] == "첨부한 자료를 확인해 줘."
+
+
+@pytest.mark.parametrize("outcome", ["rejected", "failed"])
+def test_mobile_photo_failure_keeps_pc_preview_cache_unchanged(admission, monkeypatch, outcome):
+    owner, _, _, _ = admission
+    owner._cache_prepared_attachments([{"id": sample_id(98), "name": "preview.png"}])
+    original = dict(owner._pending_attachment_cache)
+    message, store = images_request(admission)
+    if outcome == "rejected":
+        monkeypatch.setattr(owner, "_dispatch_general_request", lambda _request: False)
+    else:
+        def fail(*args, **kwargs):
+            raise ValueError("synthetic_failure")
+
+        monkeypatch.setattr(owner, "_build_memory_search_inputs", fail)
+    assert submit(admission, message, store).state == outcome
+    assert owner._pending_attachment_cache == original
+
+
+def test_deferred_mobile_images_keep_verified_sizes_out_of_pc_preview_cache(admission):
+    from tests.test_companion_request_lifecycle import enable_preparation
+
+    owner, _, _, _ = admission
+    enable_preparation(owner)
+    message, store = images_request(admission, count=2)
+    assert submit(admission, message, store).state == "reserved"
+    assert not owner._pending_attachment_cache
+    state = owner.life_record_state
+    state.worker_error = "generation_failed"
+    owner._finalize_life_record_operation(state.operation_id)
+    result = submit(admission, message, store)
+    assert result.state == "accepted" and not owner._pending_attachment_cache
+    items = owner._message_attachment_records[result.message_id]["attachments"]
+    assert [(item["width"], item["height"], item["tokenEstimate"]) for item in items] == [(16, 12, 256), (17, 12, 256)]
+
+
+def test_pc_attachment_size_is_read_from_pixels_even_with_preview_fields(admission):
+    owner, _, _, _ = admission
+    data = picture((129, 513), "WEBP")
+    attachment = dict(id=sample_id(98), name="sample.webp", type="image/webp", width=4096, height=4096,
+                      tokenEstimate=16384, status="ready", category="image",
+                      dataUrl="data:image/webp;base64," + b64encode(data).decode("ascii"))
+    result = owner.submit_chat_request("합성 표면 색상", request_type="attachments", attachments=[attachment])
+    assert result.state == "accepted"
+    item, = owner._message_attachment_records[result.message_id]["attachments"]
+    assert (item["width"], item["height"], item["tokenEstimate"]) == (129, 513, 512)
 
 
 def test_partial_upload_failure_never_publishes_text_only_message(admission):

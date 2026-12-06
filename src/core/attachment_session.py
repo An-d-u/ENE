@@ -5,7 +5,7 @@ import json
 from collections.abc import Callable
 
 from ..ai.prompt_language import resolve_prompt_language
-from .chat_attachments import build_attachment_note
+from .chat_attachments import build_attachment_note, prepare_image_attachment
 
 
 class AttachmentSession:
@@ -33,6 +33,8 @@ class AttachmentSession:
         self,
         attachments_data: list[dict],
         prepare: Callable[[list[dict]], list[dict]],
+        *,
+        verified_image_sizes: tuple[tuple[int, int], ...] = (),
     ) -> list[dict]:
         """캐시가 있으면 재사용하고, 없으면 전달받은 준비 함수로 분석한다."""
         items = list(attachments_data or [])
@@ -44,14 +46,19 @@ class AttachmentSession:
             self.cache_prepared_attachments(prepared)
             return prepared
 
+        if verified_image_sizes and len(verified_image_sizes) != len(items):
+            raise ValueError("invalid_mobile_images")
         missing: list[dict] = []
         prepared_by_id: dict[str, dict] = {}
 
-        for raw in items:
+        for index, raw in enumerate(items):
             attachment_id = str((raw or {}).get("id", "")).strip()
             cached = self.pending_attachment_cache.get(attachment_id)
             if cached and cached.get("dataUrl") == raw.get("dataUrl"):
                 prepared_by_id[attachment_id] = cached
+            elif verified_image_sizes:
+                # 업로드에서 확인한 사진은 요청의 결과에만 넣고 PC 미리보기 캐시에 남기지 않는다.
+                prepared_by_id[attachment_id] = prepare_image_attachment(raw, verified_image_sizes[index])
             else:
                 missing.append(raw)
 

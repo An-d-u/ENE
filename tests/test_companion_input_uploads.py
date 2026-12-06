@@ -1,11 +1,14 @@
 """실제 사진 대신 생성한 단색 픽셀로 업로드 소유권과 상한을 검사한다."""
 
 import importlib
+from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
+from threading import Event
 
-from PIL import Image
+from PIL import Image, PngImagePlugin, WebPImagePlugin
 import pytest
 
 from src.core.companion.extension_protocol import ExtensionContext
@@ -21,9 +24,9 @@ def api():
     return importlib.import_module(module)
 
 
-def picture(size=(16, 12), format="PNG"):
+def picture(size=(16, 12), format="PNG", **options):
     output = BytesIO()
-    Image.new("RGB", size, (20, 40, 80)).save(output, format)
+    Image.new("RGB", size, (20, 40, 80)).save(output, format, **options)
     return output.getvalue()
 
 
@@ -118,7 +121,7 @@ def test_single_receiver_and_bounded_slot_counts():
     store.begin(SCOPE, pcm, 2)
 
 
-@pytest.mark.parametrize("purpose,length", [("image", 0), ("image", 4194305), ("pcm", 960001), ("pcm", 3)])
+@pytest.mark.parametrize("purpose,length", [("image", 0), ("image", 10 * 1024**2 + 1), ("pcm", 960001), ("pcm", 3)])
 def test_rejects_bad_declared_lengths_before_reserving(purpose, length):
     mod = api()
     store = mod.UploadStore(SCOPE)
@@ -127,15 +130,15 @@ def test_rejects_bad_declared_lengths_before_reserving(purpose, length):
     assert store.reserved_bytes == 0
 
 
-@pytest.mark.parametrize("mode", ["short", "long", "hash", "garbage", "oversized_pixels", "animated"])
+@pytest.mark.parametrize("mode", ["short", "long", "hash", "garbage", "oversized_pixels", "animated", "animated_webp"])
 def test_failed_input_is_disposed(mode):
     mod = api()
     store = mod.UploadStore(SCOPE)
-    data = picture((2049, 1)) if mode == "oversized_pixels" else picture()
-    if mode == "animated":
+    data = picture((4097, 1)) if mode == "oversized_pixels" else picture()
+    if mode in {"animated", "animated_webp"}:
         output = BytesIO()
         first = Image.new("RGB", (2, 2), "blue")
-        first.save(output, "PNG", save_all=True, append_images=[Image.new("RGB", (2, 2), "red")])
+        first.save(output, "WEBP" if mode == "animated_webp" else "PNG", save_all=True, append_images=[Image.new("RGB", (2, 2), "red")])
         data = output.getvalue()
     if mode == "garbage":
         data = b"not an image"
@@ -146,6 +149,115 @@ def test_failed_input_is_disposed(mode):
         store.append(SCOPE, key, payload)
         store.finish(SCOPE, key)
     assert store.reserved_bytes == 0
+
+
+def test_shared_byte_budget_accepts_four_full_photos_and_pcm_then_releases():
+    mod = api()
+    budget = mod.InputBudget()
+    store = mod.UploadStore(SCOPE, budget=budget)
+    other = mod.UploadStore(replace(SCOPE, connection_generation=sample_id(4)), budget=budget)
+    limit = 10 * 1024**2
+    digest = "b" * 64
+    keys = [store.reserve(SCOPE, sample_id(n), "image", limit, digest) for n in range(10, 14)]
+    store.reserve(SCOPE, sample_id(15), "pcm", 960000, digest)
+    assert store.reserved_bytes == 4 * limit + 960000
+    with pytest.raises(mod.InputError, match="input_limit"):
+        other.reserve(other.context, sample_id(16), "image", 1, digest)
+    store.cancel(SCOPE, keys[0])
+    other.reserve(other.context, sample_id(16), "image", limit, digest)
+    store.close()
+    other.close()
+
+
+def test_disconnected_decoder_holds_actual_pixel_and_byte_budgets_until_finished(monkeypatch):
+    mod = api()
+    budget = mod.InputBudget()
+    first = mod.UploadStore(SCOPE, budget=budget)
+    second = mod.UploadStore(SCOPE, budget=budget)
+    size = (32, 24)
+    old, normal, small = picture(size), picture((20, 16)), picture((8, 8))
+    monkeypatch.setattr(mod, "TOTAL_DECODE_PIXELS", 32 * 24 + 8 * 8)
+    monkeypatch.setattr(mod, "TOTAL_BYTES", len(old) + max(len(normal), len(small)))
+    entered, resume = Event(), Event()
+    load = PngImagePlugin.PngImageFile.load
+
+    def delayed(image):
+        if image.size == size:
+            entered.set()
+            assert resume.wait(5)
+        return load(image)
+
+    monkeypatch.setattr(PngImagePlugin.PngImageFile, "load", delayed)
+    key = reserve(first, old)
+    first.begin(SCOPE, key, len(old))
+    first.append(SCOPE, key, old)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        finished = workers.submit(first.finish, SCOPE, key)
+        try:
+            assert entered.wait(5)
+            first.close()
+            with pytest.raises(mod.InputError, match="input_limit"):
+                second.reserve(SCOPE, sample_id(22), "image", len(normal) + len(small), "b" * 64)
+            with pytest.raises(mod.InputError, match="input_limit"):
+                ready(second, normal)
+            assert second.reserved_bytes == 0
+            key = ready(second, small, 11)
+            second.claim(SCOPE, [descriptor(key, small)], "image")
+        finally:
+            resume.set()
+        with pytest.raises(mod.InputError, match="stale_extension"):
+            finished.result()
+    key = ready(second, normal, 12)
+    second.claim(SCOPE, [descriptor(key, normal)], "image")
+    assert second.reserved_bytes == 0
+
+
+@pytest.mark.parametrize("options", [{}, {"lossless": True}, {"xmp": b"<synthetic/>"}], ids=["lossy", "lossless", "extended"])
+def test_webp_canvas_is_charged_before_open_for_upload_and_thumbnail(monkeypatch, options):
+    from src.core.companion.image_thumbnail import thumbnail
+
+    mod = api()
+    budget = mod.InputBudget()
+    width, height = 32, 24
+    data = picture((width, height), "WEBP", **options)
+    digest = sha256(data).hexdigest()
+    url = "data:image/webp;base64," + b64encode(data).decode("ascii")
+    opened = []
+    original = WebPImagePlugin.WebPImageFile._open
+
+    def record(image):
+        opened.append(True)
+        return original(image)
+
+    monkeypatch.setattr(WebPImagePlugin.WebPImageFile, "_open", record)
+    monkeypatch.setattr(mod, "TOTAL_DECODE_PIXELS", width * height)
+    with budget.decoding(1):
+        for operation in (lambda: mod.verify_input(data, "image", digest, budget=budget),
+                          lambda: thumbnail(url, budget=budget)):
+            with pytest.raises(mod.InputError, match="input_limit"):
+                operation()
+        assert not opened
+    item = mod.verify_input(data, "image", digest, budget=budget)
+    assert (item.width, item.height, item.mime) == (width, height, "image/webp")
+    assert thumbnail(url, budget=budget)[1] == "image/png"
+
+
+def test_original_byte_and_pixel_boundaries_apply_to_upload_and_thumbnail(monkeypatch):
+    from src.core.companion.image_thumbnail import thumbnail
+
+    mod = api()
+    size = (4096, 4096)
+    data = picture(size, "JPEG")
+    digest = sha256(data).hexdigest()
+    url = "data:image/jpeg;base64," + b64encode(data).decode("ascii")
+    monkeypatch.setitem(mod.UPLOAD_LIMITS, "image", len(data))
+    item = mod.verify_input(data, "image", digest)
+    assert (item.width, item.height) == size and thumbnail(url)[1] == "image/jpeg"
+    monkeypatch.setitem(mod.UPLOAD_LIMITS, "image", len(data) - 1)
+    with pytest.raises(mod.InputError, match="invalid_image"):
+        mod.verify_input(data, "image", digest)
+    with pytest.raises(mod.InputError, match="image_unavailable"):
+        thumbnail(url)
 
 
 def test_expiry_and_reset_reject_late_completion():

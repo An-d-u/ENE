@@ -164,6 +164,7 @@ def test_header_and_hello_then_snapshot_and_text_command(tmp_path):
         async with harness(tmp_path) as (gateway, client, base, token, port, clock):
             port.transcript.append_user("가상의 원")
             ws, ready = await connect(client, base, token)
+            assert ready["max_text_bytes"] == 65536
             send = {
                 "type": "send_text",
                 "protocol_version": 1,
@@ -458,7 +459,7 @@ def test_registration_write_failure_notifies_pair_and_only_restores_known_old_st
 
 
 @pytest.mark.parametrize(
-    "raw", ["not-json", "x" * 65537], ids=["invalid_json", "oversized"]
+    "raw", ["not-json", "x" * 262145], ids=["invalid_json", "oversized"]
 )
 def test_invalid_or_oversized_messages_close_without_submission(tmp_path, raw):
     async def scenario():
@@ -540,5 +541,104 @@ def test_control_message_flood_closes_real_socket(tmp_path):
             await ws.receive(timeout=1)
             assert ws.closed
             assert not any(op == "send" for op, _ in port.calls)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("kind", "blocked", "key"), [
+    ("send_text", "_rate", "request_id"), ("send_text", "_commands", "request_id"),
+    ("input_reserve", "_extension_rate", "command_id"), ("chat_actions_request", "_extensions", "query_id"),
+])
+def test_short_burst_rejects_one_request_and_recovers(tmp_path, monkeypatch, kind, blocked, key):
+    from tests.test_companion_media_http import media_connection
+
+    async def scenario():
+        caps = ("chat_actions_v1", "chat_images_v1")
+        async with harness(tmp_path, capabilities=caps) as (gateway, client, base, token, port, _):
+            ws, ready, ext, _ = await media_connection(client, base, token, caps)
+            message = {**ext, "conversation_id": ready["conversation_id"], "type": kind, key: sample_id(601)}
+            message.update({"send_text": {"text": "가상 도형"}, "chat_actions_request": {"refresh": False},
+                            "input_reserve": {"purpose": "image", "byte_length": 16, "sha256": "a" * 64}}[kind])
+            queue_or_rate = getattr(gateway._active, blocked)
+            def queue_full(_):
+                raise asyncio.QueueFull
+            with monkeypatch.context() as m:
+                if blocked.endswith("rate"):
+                    m.setattr(queue_or_rate, "take", lambda: False)
+                elif blocked == "_extensions":
+                    m.setattr(queue_or_rate, "full", lambda: True)
+                else:
+                    m.setattr(queue_or_rate, "put_nowait", queue_full)
+                await ws.send_json(message)
+                assert await ws.receive_json(timeout=2) == {
+                    "type": "error", "protocol_version": 1, "code": "rate_limited", key: sample_id(601)}
+            await ws.send_json({**message, key: sample_id(602)})
+            if kind == "chat_actions_request":
+                await ws.send_json({"type": "ping", "protocol_version": 1, "nonce": sample_id(603)})
+                assert (await ws.receive_json(timeout=2))["type"] == "pong"
+                assert [op for op, _ in port.calls].count("extension") == 1
+            else:
+                assert (await ws.receive_json(timeout=2))[key] == sample_id(602)
+            await ws.close()
+
+    asyncio.run(scenario())
+
+
+def test_accepted_command_resets_consecutive_rate_rejections(tmp_path, monkeypatch):
+    async def scenario():
+        async with harness(tmp_path) as (gateway, client, base, token, _, _):
+            ws, ready = await connect(client, base, token)
+            await synchronize(ws)
+            send = {**ready, "type": "send_text", "text": "가상 원", "request_id": sample_id(603)}
+            decisions = iter([False] * 7 + [True] + [False] * 8)
+            monkeypatch.setattr(gateway._active._rate, "take", lambda: next(decisions))
+            for expected in ["error"] * 7 + ["request_status"] + ["error"] * 7:
+                await ws.send_json(send)
+                assert (await ws.receive_json(timeout=2))["type"] == expected
+            await ws.send_json(send)
+            assert (await ws.receive(timeout=2)).type == aiohttp.WSMsgType.CLOSE
+
+    asyncio.run(scenario())
+
+
+def test_rejected_photo_releases_only_its_own_uploads(tmp_path, monkeypatch):
+    from tests.test_companion_input_uploads import picture, descriptor
+    from tests.test_companion_media_http import media_connection
+
+    async def scenario():
+        async with harness(tmp_path, capabilities=("chat_images_v1",)) as (gateway, client, base, token, port, _):
+            ws, ready, ext, _ = await media_connection(client, base, token, ("chat_images_v1",))
+            store = gateway._active.uploads
+            data = picture()
+            photos = []
+            for n in range(4):
+                key = store.reserve(store.context, sample_id(610 + n), "image", len(data), hashlib.sha256(data).hexdigest())
+                store.begin(store.context, key, len(data))
+                store.append(store.context, key, data)
+                store.finish(store.context, key)
+                photos.append(descriptor(key, data))
+            started, finish = asyncio.Event(), asyncio.Event()
+            original = port.call
+            async def delay(operation, context, **kwargs):
+                if operation == "send_images":
+                    started.set()
+                    await finish.wait()
+                    store.claim(store.context, kwargs["message"].fields["images"], "image")
+                    return None
+                return await original(operation, context, **kwargs)
+            monkeypatch.setattr(port, "call", delay)
+            send = dict(ext, type="chat_images_send", conversation_id=ready["conversation_id"],
+                        request_id=sample_id(614), text="", images=photos[:1])
+            await ws.send_json(send)
+            await asyncio.wait_for(started.wait(), 2)
+            with monkeypatch.context() as m:
+                m.setattr(gateway._active._extension_rate, "take", lambda: False)
+                await ws.send_json(send)
+                await ws.send_json(dict(send, request_id=sample_id(615), images=photos))
+                error = await ws.receive_json(timeout=2)
+                assert (error["code"], error["request_id"]) == ("rate_limited", sample_id(615))
+            assert store.reserved_bytes == len(data)
+            finish.set()
+            await ws.close()
 
     asyncio.run(scenario())

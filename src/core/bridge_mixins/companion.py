@@ -384,7 +384,7 @@ class CompanionBridgeMixin:
         try:
             if verified_images:
                 try:
-                    attachments = _mobile_images.materialize()
+                    attachments, image_sizes = _mobile_images.materialize()
                 except InputError as error:
                     ledger.discard_reservation(ref.key)
                     return reject(error.code)
@@ -403,7 +403,10 @@ class CompanionBridgeMixin:
                 head_pat_count_before_message=head_pat_count_before_message,
                 request_ref=ref,
             )
-            if ref.source == "pc" and request_type == "text" and not attachments:
+            if verified_images:
+                # 생활 기록 판정이 끝날 때까지 업로드에서 확인한 크기를 해당 요청에만 보관한다.
+                prepared = replace(prepared, verified_image_sizes=image_sizes)
+            elif ref.source == "pc" and request_type == "text" and not attachments:
                 if _voice_token is None:
                     screen_frame = self._capture_question_frame()
                 else:

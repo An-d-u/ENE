@@ -11,6 +11,7 @@ from .adapter import AdapterError, AdmissionContext
 from .pairing import PairingError, PairingTicket, PendingPairing
 from .protocol import (
     MAX_PREAUTH_BYTES,
+    MAX_TEXT_BYTES,
     MAX_WIRE_BYTES,
     ProtocolError,
     decode_message,
@@ -327,6 +328,7 @@ class CompanionGateway:
                 ready = {
                     "type": "ready",
                     "protocol_version": 1,
+                    "max_text_bytes": MAX_TEXT_BYTES,
                     "server_id": registration.server_id,
                     "server_epoch": head.server_epoch,
                     "conversation_id": head.conversation_id,

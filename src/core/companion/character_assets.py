@@ -7,7 +7,6 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
-import re
 import stat
 import threading
 
@@ -196,8 +195,10 @@ def _name(value, *, expression=False):
         or not value.strip()
         or len(value.encode("utf-8")) > 128
         or value in {"__proto__", "constructor", "prototype", ".", ".."}
-        or any(ord(c) < 32 or c in "/\\:" for c in value)
-        or (not expression and not re.fullmatch(r"[\w-]+", value))
+        or any(
+            c in "/\\:" or ord(c) < 32 or (not expression and "\x7f" <= c <= "\x9f")
+            for c in value
+        )
     ):
         raise AssetError("invalid_asset_id")
     return value
@@ -292,23 +293,13 @@ def build_bundle(
         raw_model = read(model_path.name)
         model = _json(raw_model)
         refs = model.get("FileReferences")
-        allowed = {
-            "Moc",
-            "Textures",
-            "Physics",
-            "Pose",
-            "Expressions",
-            "Motions",
-            "DisplayInfo",
-            "UserData",
-        }
         if (
             type(model.get("Version")) is not int
             or model["Version"] != 3
             or not isinstance(refs, dict)
-            or set(refs) - allowed
         ):
             raise AssetError("unsupported_model")
+        # 모바일에서 쓰는 참조만 개별적으로 읽는다. 나머지 키와 파일은 전송하지 않는다.
         textures = refs.get("Textures", [])
         if (
             not isinstance(textures, list)

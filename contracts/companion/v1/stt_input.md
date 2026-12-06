@@ -22,7 +22,7 @@
 query_id/command_id/upload_id는 UUID. min_ms=0..30000, max_ms=max(1,min_ms)..30000. allowed=true와 reason=ready는 동치다.
 PCM16LE 16kHz 모노, 길이2..960000 짝수, 최대30초. 입력 파일·WAV 헤더를 받지 않는다. SHA 소문자64hex. 업로드 예약 명령 ID와 인식 명령 ID는 별개이며 입력 참조는 같은 연결에서 검증한다.
 
-status는 complete/failed/cancelled. complete는 비어있지 않은 UTF8 16384바이트 이하 text, 다른 상태는 빈 text. reason은 고정 코드. 실패 예외·녹음·인식 원문은 로그/진단에 남기지 않는다. 구문/현재 권한 오류는 extension_error(feature=stt_input_v1, code, command_id 또는 query_id). 조회/시작 ACK는5초, 모델준비+인식은120초, HTTP 전송은 별도 유휴10초/총60초.
+status는 complete/failed/cancelled. complete는 비어있지 않은 UTF-8 65,536바이트 이하 text, 다른 상태는 빈 text. reason은 고정 코드. 실패 예외·녹음·인식 원문은 로그/진단에 남기지 않는다. 구문/현재 권한 오류는 extension_error(feature=stt_input_v1, code, command_id 또는 query_id). 조회/시작 ACK는5초, 모델준비+인식은120초, HTTP 전송은 별도 유휴10초/총60초.
 
 ## 녹음 수명
 
@@ -40,6 +40,6 @@ cancel/timeout/대화·연결 세대 변경은 결과 적용권만 먼저 취소
 
 ## 초안과 개인정보
 
-녹음 시작 시 draft identity+revision 캡처. 그대로이면 결과를 초안 끝에 추가, 달라졌으면 명시 추가 영역에 보관한다. 문자열만 비교하지 않으며 수정후되돌림·전송후같은문구도 새 revision이다. 합친 초안16KiB초과/빈결과는 오류이며 자르지 않는다. 이전 연결/취소 결과는 폐기, 끊긴 전사는 자동 재실행하지 않는다.
+녹음 시작 시 draft identity+revision 캡처. 그대로이면 결과를 초안 끝에 추가, 달라졌으면 명시 추가 영역에 보관한다. 문자열만 비교하지 않으며 수정후되돌림·전송후같은문구도 새 revision이다. 합친 초안 64KiB 초과/빈 결과는 오류이며 자르지 않는다. 이전 연결/취소 결과는 폐기, 끊긴 전사는 자동 재실행하지 않는다.
 
 APP/PC 모두 새로운 녹음 파일을 만들지 않는다. 메모리 참조는 각 소유자 종료 시 해제한다. OS/네이티브 사본의 물리적 완전삭제를 보장하지 않는다. 미전송 텍스트는 프로세스수명만 유지, 실제 전송한 텍스트만 기존 대화 정책을 따른다.

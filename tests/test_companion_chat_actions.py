@@ -172,7 +172,7 @@ def test_reset_and_stale_connection_cannot_apply_late_action(admission):
 def test_large_pc_original_disables_only_mobile_edit(admission):
     bridge, context, _ = completed_pair(admission)
     captured = state(bridge)
-    bridge.chat_state.public_transcript.replace(captured.messages[0].id, "x" * 16385, expected_revision=captured.conversation_revision)
+    bridge.chat_state.public_transcript.replace(captured.messages[0].id, "x" * 65537, expected_revision=captured.conversation_revision)
     availability = bridge.submit_extension(context, query(bridge, context)).fields
     assert not availability["edit_allowed"] and availability["edit_reason"] == "text_too_large"
     assert availability["reroll_allowed"]
