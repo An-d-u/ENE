@@ -553,7 +553,7 @@ def test_gemini_send_message_with_memory_auto_search_uses_one_shot_decision(monk
     async def _build_memory_context(query, recent_context="", head_pat_count_before_message=None):
         return "Synthetic memory context."
 
-    def _generate_one_shot_text(prompt, *, request_kind, include_sub_prompt=True):
+    def _generate_one_shot_text(prompt, *, request_kind, include_sub_prompt=True, decision_system_prompt):
         decision_calls.append({
             "prompt": prompt,
             "request_kind": request_kind,
@@ -613,7 +613,7 @@ def test_gemini_send_message_with_memory_auto_no_search_marks_status_and_still_u
     async def _build_memory_context(query, recent_context="", head_pat_count_before_message=None):
         return ""
 
-    def _generate_one_shot_text(prompt, *, request_kind, include_sub_prompt=True):
+    def _generate_one_shot_text(prompt, *, request_kind, include_sub_prompt=True, decision_system_prompt):
         decision_calls.append({
             "prompt": prompt,
             "request_kind": request_kind,
