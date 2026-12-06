@@ -1,9 +1,10 @@
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from PyQt6.QtCore import QCoreApplication
 
 import src.ai.llm_client as llm_client_module
 from src.ai.calendar_manager import CalendarManager
@@ -25,6 +26,7 @@ from src.core.bridge_workers import (
     StreamingTTSWorker,
     TTSWorker,
 )
+from tests.privacy_assertions import assert_private, assert_private_life_error, console_output
 from tests.test_bridge_promise_reminders import build_promise_bridge_dummy
 
 
@@ -36,53 +38,20 @@ SAFE_METADATA = ResponseDeliveryMetadata(
 )
 
 
-class _AsyncModelsAdapter:
-    def __init__(self, sdk):
-        self._sdk = sdk
-
-    async def generate_content(self, **kwargs):
-        await asyncio.sleep(0)
-        self._sdk.repair_calls.append(kwargs)
-        if not self._sdk.repair_responses:
-            raise AssertionError("준비된 async 합성 응답이 없습니다.")
-        response = self._sdk.repair_responses.pop(0)
-        if isinstance(response, BaseException):
-            raise response
-        return response
+class _SdkError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
 
-class _SyncModelsTrap:
-    def generate_content(self, **_kwargs):
-        raise AssertionError("동기 Gemini transport를 호출하면 안 됩니다.")
-
-
-def _enable_aio_models(client):
+def _life_client(harness, *outcomes):
+    client = harness.client([])
     sdk = client.client
-    sdk.models = _SyncModelsTrap()
-    client.client.aio = SimpleNamespace(
-        models=_AsyncModelsAdapter(sdk)
-    )
+    sdk.repair_responses.extend(outcomes)
+    sdk.aio = SimpleNamespace(models=SimpleNamespace(generate_content=AsyncMock(wraps=sdk.models.generate_content)))
+    sdk.models = SimpleNamespace(generate_content=Mock(side_effect=AssertionError("동기 Gemini 전송을 호출했습니다.")))
     return client
-
-
-def _assert_safe_life_record_error(error, sentinels):
-    assert str(error) == "life_record_generation_failed"
-    pending = [error]
-    chain = []
-    seen = set()
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        chain.append(current)
-        if current.__context__ is not None:
-            pending.append(current.__context__)
-        if current.__cause__ is not None:
-            pending.append(current.__cause__)
-    assert chain == [error]
-    combined = " ".join(repr(item) for item in chain)
-    assert all(sentinel not in combined for sentinel in sentinels)
 
 
 def test_life_record_one_shot_result_repr_omits_raw_text():
@@ -99,217 +68,97 @@ def test_life_record_one_shot_result_repr_omits_raw_text():
         ),
     )
 
-    assert raw_text not in repr(result)
-    assert finish_reason not in repr(result)
-    assert "text=" not in repr(result)
-    assert "finish_reason=" not in repr(result)
+    assert_private(repr(result), (raw_text, finish_reason, "text=", "finish_reason="))
     assert result.text == raw_text
 
 
-def test_gemini_life_record_success_fallback_and_error_hide_sensitive_transport_data(
-    gemini_harness,
-    monkeypatch,
-    capsys,
-):
-    prompt_sentinel = "SYNTHETIC-LIFE-PRIVATE-PROMPT-SENTINEL"
-    system_sentinel = "SYNTHETIC-LIFE-PRIVATE-SYSTEM-SENTINEL"
-    raw_sentinel = "SYNTHETIC-LIFE-PRIVATE-RAW-SENTINEL"
+@pytest.mark.parametrize("fallback", [False, True], ids=["native", "fallback-then-cached-error"])
+def test_gemini_life_record_success_and_cached_error_hide_transport_data(gemini_harness, monkeypatch, capsys, fallback):
+    prompt, system, raw = (f"SYNTHETIC-LIFE-PRIVATE-{field}-SENTINEL" for field in ("PROMPT", "SYSTEM", "RAW"))
+    secrets = (prompt, system, raw)
+    monkeypatch.setattr(llm_client_module, "build_life_record_system_instruction", lambda _settings: system)
+    outcomes = [_SdkError(400, f"Unknown parameter: response_json_schema is unsupported {raw}")] if fallback else []
+    client = _life_client(gemini_harness, *outcomes, gemini_harness.response(raw))
+    result = asyncio.run(client.generate_life_record_once(prompt))
 
-    class SyntheticError(RuntimeError):
-        def __init__(self, code, message):
-            super().__init__(message)
-            self.code = code
-            self.message = message
-
-    monkeypatch.setattr(
-        llm_client_module,
-        "build_life_record_system_instruction",
-        lambda _settings: system_sentinel,
-        raising=False,
+    assert result.text == raw
+    assert_private(repr(result) + console_output(capsys), secrets)
+    assert ["response_json_schema" in call["config"] for call in client.client.repair_calls] == (
+        [True, False] if fallback else [True]
     )
-
-    success_client = _enable_aio_models(
-        gemini_harness.client(
-            [],
-            repair_responses=[gemini_harness.response(raw_sentinel)],
-        )
-    )
-    success_result = asyncio.run(
-        success_client.generate_life_record_once(prompt_sentinel)
-    )
-    assert raw_sentinel not in repr(success_result)
-
-    fallback_client = _enable_aio_models(
-        gemini_harness.client(
-            [],
-            repair_responses=[
-                SyntheticError(
-                    400,
-                    "Unknown parameter: response_json_schema is unsupported "
-                    + raw_sentinel,
-                ),
-                gemini_harness.response(raw_sentinel),
-            ],
-        )
-    )
-    fallback_result = asyncio.run(
-        fallback_client.generate_life_record_once(prompt_sentinel)
-    )
-    assert raw_sentinel not in repr(fallback_result)
-
-    error_client = _enable_aio_models(
-        gemini_harness.client(
-            [],
-            repair_responses=[SyntheticError(500, raw_sentinel + prompt_sentinel)],
-        )
-    )
-    with pytest.raises(RuntimeError) as captured_error:
-        asyncio.run(error_client.generate_life_record_once(prompt_sentinel))
-    _assert_safe_life_record_error(
-        captured_error.value,
-        (prompt_sentinel, system_sentinel, raw_sentinel),
-    )
-
-    combined = repr(success_result) + repr(fallback_result) + repr(captured_error.value)
-    combined += _combined_output(capsys)
-    assert prompt_sentinel not in combined
-    assert system_sentinel not in combined
-    assert raw_sentinel not in combined
-
-    monkeypatch.setattr(
-        llm_client_module,
-        "build_life_record_system_instruction",
-        lambda _settings: (_ for _ in ()).throw(RuntimeError(system_sentinel)),
-    )
-    setup_client = _enable_aio_models(
-        gemini_harness.client([], repair_responses=[])
-    )
-    with pytest.raises(RuntimeError) as setup_error:
-        asyncio.run(setup_client.generate_life_record_once(prompt_sentinel))
-    _assert_safe_life_record_error(
-        setup_error.value,
-        (prompt_sentinel, system_sentinel, raw_sentinel),
-    )
+    client.client.models.generate_content.assert_not_called()
+    if fallback:
+        # 같은 모델에서 캐시된 대체 형식으로 다시 요청해도 원래 오류를 노출하지 않는다.
+        cached = _life_client(gemini_harness, _SdkError(500, raw + prompt))
+        with pytest.raises(RuntimeError) as exc:
+            asyncio.run(cached.generate_life_record_once(prompt))
+        assert_private_life_error(exc.value, capsys, secrets)
+        call, = cached.client.repair_calls
+        assert "response_json_schema" not in call["config"]
+        cached.client.models.generate_content.assert_not_called()
 
 
-def test_gemini_life_record_fallback_and_parse_errors_drop_original_context(
-    gemini_harness,
-    monkeypatch,
-):
-    prompt_sentinel = "SYNTHETIC-CONTEXT-PROMPT-SENTINEL"
-    system_sentinel = "SYNTHETIC-CONTEXT-SYSTEM-SENTINEL"
-    raw_sentinel = "SYNTHETIC-CONTEXT-RAW-SENTINEL"
-    sentinels = (prompt_sentinel, system_sentinel, raw_sentinel)
+@pytest.mark.parametrize("stage", ["setup", "provider", "fallback", "parse", "classifier"])
+def test_gemini_life_record_errors_drop_private_exception_chain(gemini_harness, monkeypatch, capsys, stage):
+    family = "LIFE-PRIVATE" if stage in {"setup", "provider"} else "CONTEXT"
+    prompt, system, raw = (f"SYNTHETIC-{family}-{field}-SENTINEL" for field in ("PROMPT", "SYSTEM", "RAW"))
+    if stage == "classifier":
+        raw, prompt = "SYNTHETIC-CLASSIFIER-RAW-SENTINEL", "SYNTHETIC-CLASSIFIER-PROMPT"
+    read_text = Mock(side_effect=RuntimeError(raw + system))
+    read_code = Mock(side_effect=RuntimeError(raw))
 
-    class SyntheticError(RuntimeError):
-        def __init__(self, code, message):
-            super().__init__(message)
-            self.code = code
-            self.message = message
-
-    monkeypatch.setattr(
-        llm_client_module,
-        "build_life_record_system_instruction",
-        lambda _settings: system_sentinel,
-    )
-    llm_client_module.clear_gemini_response_capability_cache()
-    fallback_error_client = _enable_aio_models(
-        gemini_harness.client(
-            [],
-            repair_responses=[
-                SyntheticError(
-                    400,
-                    "Unknown parameter: response_json_schema is unsupported",
-                ),
-                SyntheticError(500, raw_sentinel + prompt_sentinel),
-            ],
-        )
-    )
-    with pytest.raises(RuntimeError) as fallback_error:
-        asyncio.run(
-            fallback_error_client.generate_life_record_once(prompt_sentinel)
-        )
-    _assert_safe_life_record_error(fallback_error.value, sentinels)
-
-    class ExplodingResponse:
+    class UnreadableResponse:
         usage_metadata = None
         candidates = []
 
         @property
         def text(self):
-            raise RuntimeError(raw_sentinel + system_sentinel)
+            return read_text()
 
-    llm_client_module.clear_gemini_response_capability_cache()
-    parse_error_client = _enable_aio_models(
-        gemini_harness.client([], repair_responses=[])
-    )
-    gemini_harness.sdk.repair_responses.append(ExplodingResponse())
-    with pytest.raises(RuntimeError) as parse_error:
-        asyncio.run(parse_error_client.generate_life_record_once(prompt_sentinel))
-    _assert_safe_life_record_error(parse_error.value, sentinels)
-
-
-def test_gemini_life_record_classifier_failure_drops_original_context(
-    gemini_harness,
-):
-    raw_sentinel = "SYNTHETIC-CLASSIFIER-RAW-SENTINEL"
-
-    class ExplodingClassifierError(RuntimeError):
+    class ClassifierError(RuntimeError):
         @property
         def code(self):
-            raise RuntimeError(raw_sentinel)
+            return read_code()
 
-    client = _enable_aio_models(
-        gemini_harness.client(
-            [],
-            repair_responses=[ExplodingClassifierError("synthetic failure")],
-        )
+    setup = Mock(return_value=system, side_effect=RuntimeError(system) if stage == "setup" else None)
+    monkeypatch.setattr(llm_client_module, "build_life_record_system_instruction", setup)
+    provider_error = _SdkError(500, raw + prompt)
+    outcomes = {
+        "setup": [], "provider": [provider_error],
+        "fallback": [_SdkError(400, "Unknown parameter: response_json_schema is unsupported"), provider_error],
+        "parse": [UnreadableResponse()], "classifier": [ClassifierError("synthetic failure")],
+    }[stage]
+    client = _life_client(gemini_harness, *outcomes)
+    with pytest.raises(RuntimeError) as exc:
+        asyncio.run(client.generate_life_record_once(prompt))
+    assert_private_life_error(exc.value, capsys, (prompt, system, raw))
+    setup.assert_called_once()
+    if stage == "parse":
+        read_text.assert_called()
+    if stage == "classifier":
+        read_code.assert_called()
+    assert client.client.aio.models.generate_content.await_count == len(outcomes)
+    client.client.models.generate_content.assert_not_called()
+
+
+def _logging_client(payload, *, metadata=SAFE_METADATA, usage=None):
+    return SimpleNamespace(
+        send_message=lambda _message, *, mood_event_context=None: payload,
+        get_last_response_delivery_metadata=lambda: metadata,
+        get_last_token_usage=lambda: usage if usage is not None else {"input_tokens": 3, "output_tokens": 5, "total_tokens": 8},
     )
 
-    with pytest.raises(RuntimeError) as captured:
-        asyncio.run(
-            client.generate_life_record_once("SYNTHETIC-CLASSIFIER-PROMPT")
-        )
 
-    _assert_safe_life_record_error(captured.value, (raw_sentinel,))
-
-
-def _ensure_qt_app():
-    return QCoreApplication.instance() or QCoreApplication([])
-
-
-def _combined_output(capsys) -> str:
-    captured = capsys.readouterr()
-    return captured.out + captured.err
-
-
-class _LoggingClient:
-    def __init__(self, payload):
-        self.payload = payload
-
-    def send_message(self, _message, *, mood_event_context=None):
-        return self.payload
-
-    def get_last_response_delivery_metadata(self):
-        return SAFE_METADATA
-
-    def get_last_token_usage(self):
-        return {"input_tokens": 3, "output_tokens": 5, "total_tokens": 8}
+def _error_signals(worker):
+    emitted = []
+    worker.error_occurred.connect(lambda *args: emitted.append(args))
+    worker.run()
+    return emitted
 
 
 def test_final_reply_logs_are_content_free_and_include_current_metadata(capsys):
-    _ensure_qt_app()
-    secrets = {
-        "user": "SYNTHETIC-USER-CONTENT-SENTINEL",
-        "reply": "SYNTHETIC-REPLY-CONTENT-SENTINEL",
-        "tts": "SYNTHETIC-TTS-CONTENT-SENTINEL",
-        "thought": "SYNTHETIC-THOUGHT-CONTENT-SENTINEL",
-        "analysis": "SYNTHETIC-ANALYSIS-CONTENT-SENTINEL",
-        "event": "SYNTHETIC-EVENT-CONTENT-SENTINEL",
-        "promise": "SYNTHETIC-PROMISE-CONTENT-SENTINEL",
-        "goal": "SYNTHETIC-GOAL-CONTENT-SENTINEL",
-        "proactive": "SYNTHETIC-PROACTIVE-CONTENT-SENTINEL",
-    }
+    fields = ("user", "reply", "tts", "thought", "analysis", "event", "promise", "goal", "proactive")
+    secrets = {key: f"SYNTHETIC-{key.upper()}-CONTENT-SENTINEL" for key in fields}
     payload = (
         secrets["reply"],
         "normal",
@@ -323,41 +172,22 @@ def test_final_reply_logs_are_content_free_and_include_current_metadata(capsys):
         "nod",
     )
 
-    worker = AIWorker(_LoggingClient(payload), secrets["user"], use_memory=False)
+    worker = AIWorker(_logging_client(payload), secrets["user"], use_memory=False)
     worker.run()
 
-    combined = _combined_output(capsys)
-    for secret in secrets.values():
-        assert secret not in combined
-    assert "2099-12-31" not in combined
-    assert "response_mode=json_schema" in combined
-    assert "schema_version=1" in combined
-    assert "repair_performed=false" in combined
-    assert "reply_chars=32" in combined
-    assert "event_count=1" in combined
-    assert "goal_item_count=1" in combined
+    assert_private(console_output(capsys), (*secrets.values(), "2099-12-31"), contains=(
+        "response_mode=json_schema", "schema_version=1", "repair_performed=false",
+        "reply_chars=32", "event_count=1", "goal_item_count=1",
+    ))
 
 
 def test_provider_error_log_and_signal_omit_raw_exception_content(capsys):
-    _ensure_qt_app()
-    raw_error = "SYNTHETIC-PROVIDER-ERROR-BODY-SENTINEL"
-
-    class FailingClient:
-        def send_message(self, _message, *, mood_event_context=None):
-            raise RuntimeError(raw_error)
-
-    errors = []
-    worker = AIWorker(FailingClient(), "SYNTHETIC-PROVIDER-INPUT-SENTINEL", use_memory=False)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
-
-    combined = _combined_output(capsys)
-    assert raw_error not in combined
-    assert "SYNTHETIC-PROVIDER-INPUT-SENTINEL" not in combined
-    assert "Traceback" not in combined
-    assert "category=provider_error" in combined
-    assert "exception_class=RuntimeError" in combined
-    assert errors == ["provider_error"]
+    error = "SYNTHETIC-PROVIDER-ERROR-BODY-SENTINEL"
+    prompt = "SYNTHETIC-PROVIDER-INPUT-SENTINEL"
+    client = SimpleNamespace(send_message=Mock(side_effect=RuntimeError(error)))
+    assert _error_signals(AIWorker(client, prompt, use_memory=False)) == [("provider_error",)]
+    assert_private(console_output(capsys), (error, prompt, "Traceback"),
+                   contains=("category=provider_error", "exception_class=RuntimeError"))
 
 
 @pytest.mark.parametrize(
@@ -378,8 +208,6 @@ def test_note_capability_validation_keeps_fixed_user_message_and_safe_category(
     llm_client,
     expected_message,
 ):
-    _ensure_qt_app()
-    errors = []
     worker = AIWorker(
         llm_client,
         "SYNTHETIC-NOTE-MESSAGE-SENTINEL",
@@ -387,107 +215,47 @@ def test_note_capability_validation_keeps_fixed_user_message_and_safe_category(
         note_service=object(),
         obsidian_manager=object(),
     )
-    worker.error_occurred.connect(errors.append)
-
-    worker.run()
-
-    combined = _combined_output(capsys)
-    assert errors == [expected_message]
-    assert expected_message not in combined
-    assert "SYNTHETIC-NOTE-MESSAGE-SENTINEL" not in combined
-    assert "SYNTHETIC-NOTE-REQUEST-SENTINEL" not in combined
-    assert "category=validation_error" in combined
+    assert _error_signals(worker) == [(expected_message,)]
+    assert_private(console_output(capsys), (
+        expected_message, "SYNTHETIC-NOTE-MESSAGE-SENTINEL", "SYNTHETIC-NOTE-REQUEST-SENTINEL",
+    ), contains=("category=validation_error",))
 
 
-def test_obsidian_tree_worker_error_signal_uses_fixed_category(capsys):
-    _ensure_qt_app()
-    raw_error = "SYNTHETIC-OBSIDIAN-TREE-ERROR-SENTINEL"
-
-    class FailingManager:
-        def get_tree_json(self, **_kwargs):
-            raise RuntimeError(raw_error)
-
-    errors = []
-    worker = ObsidianTreeWorker(FailingManager())
-    worker.error_occurred.connect(errors.append)
-
-    worker.run()
-
-    combined = _combined_output(capsys)
-    assert raw_error not in combined
-    assert raw_error not in str(errors)
-    assert errors == ["obsidian_tree_error"]
+@pytest.mark.parametrize("checked", [False, True], ids=["tree", "checked-files"])
+def test_obsidian_worker_error_signals_are_fixed_and_content_free(capsys, checked):
+    path = "private/SYNTHETIC-OBSIDIAN-PATH-SENTINEL.md"
+    stage = "CHECKED" if checked else "TREE"
+    error = f"SYNTHETIC-OBSIDIAN-{stage}-ERROR-SENTINEL"
+    fail = Mock(side_effect=RuntimeError(error))
+    if checked:
+        worker = ObsidianCheckedFilesWorker(SimpleNamespace(get_checked_file_contents=fail), [path])
+        expected = ("obsidian_checked_files_error", "")
+    else:
+        worker = ObsidianTreeWorker(SimpleNamespace(get_tree_json=fail))
+        expected = ("obsidian_tree_error",)
+    signals = _error_signals(worker)
+    fail.assert_called_once()
+    assert signals == [expected]
+    assert_private(str(signals) + console_output(capsys), (error, path))
 
 
-def test_obsidian_checked_files_worker_error_signal_omits_exception_and_paths(capsys):
-    _ensure_qt_app()
-    raw_error = "SYNTHETIC-OBSIDIAN-CHECKED-ERROR-SENTINEL"
-    private_path = "private/SYNTHETIC-OBSIDIAN-PATH-SENTINEL.md"
-
-    class FailingManager:
-        def get_checked_file_contents(self, **_kwargs):
-            raise RuntimeError(raw_error)
-
-    errors = []
-    worker = ObsidianCheckedFilesWorker(FailingManager(), [private_path])
-    worker.error_occurred.connect(lambda category, signature: errors.append((category, signature)))
-
-    worker.run()
-
-    combined = _combined_output(capsys)
-    assert raw_error not in combined
-    assert private_path not in combined
-    assert raw_error not in str(errors)
-    assert private_path not in str(errors)
-    assert errors == [("obsidian_checked_files_error", "")]
-
-
-def test_tts_worker_logs_and_signal_omit_text_and_provider_error(capsys):
-    _ensure_qt_app()
-    text = "SYNTHETIC-TTS-WORKER-TEXT-SENTINEL"
-    raw_error = "SYNTHETIC-TTS-PROVIDER-ERROR-SENTINEL"
-
-    class FailingClient:
-        async def generate_speech(self, _text):
-            raise RuntimeError(raw_error)
-
-    errors = []
-    worker = TTSWorker(FailingClient(), text)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
-
-    combined = _combined_output(capsys)
-    assert text not in combined
-    assert raw_error not in combined
-    assert "Traceback" not in combined
-    assert "category=tts_error" in combined
-    assert "exception_class=RuntimeError" in combined
-    assert errors == ["tts_error"]
-
-
-def test_streaming_tts_worker_logs_and_signal_omit_text_and_provider_error(capsys):
-    _ensure_qt_app()
-    text = "SYNTHETIC-STREAMING-TTS-TEXT-SENTINEL"
-    raw_error = "SYNTHETIC-STREAMING-TTS-ERROR-SENTINEL"
-
-    class FailingClient:
-        async def stream_speech(self, _text):
+@pytest.mark.parametrize(("streaming", "text", "error", "category"), [
+    (False, "SYNTHETIC-TTS-WORKER-TEXT-SENTINEL", "SYNTHETIC-TTS-PROVIDER-ERROR-SENTINEL", "tts_error"),
+    (True, "SYNTHETIC-STREAMING-TTS-TEXT-SENTINEL", "SYNTHETIC-STREAMING-TTS-ERROR-SENTINEL", "tts_stream_error"),
+], ids=["speech", "stream"])
+def test_tts_worker_error_signals_and_logs_are_private(capsys, streaming, text, error, category):
+    if streaming:
+        async def stream(_text):
             if False:
                 yield b""
-            raise RuntimeError(raw_error)
+            raise RuntimeError(error)
 
-    errors = []
-    worker = StreamingTTSWorker(FailingClient(), text)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
-
-    combined = _combined_output(capsys)
-    assert text not in combined
-    assert raw_error not in combined
-    assert "Traceback" not in combined
-    assert "category=tts_stream_error" in combined
-    assert "exception_class=RuntimeError" in combined
-    assert errors == ["tts_stream_error"]
+        worker = StreamingTTSWorker(SimpleNamespace(stream_speech=stream), text)
+    else:
+        worker = TTSWorker(SimpleNamespace(generate_speech=AsyncMock(side_effect=RuntimeError(error))), text)
+    assert _error_signals(worker) == [(category,)]
+    assert_private(console_output(capsys), (text, error, "Traceback"),
+                   contains=(f"category={category}", "exception_class=RuntimeError"))
 
 
 def test_calendar_manager_logs_omit_schedule_content(capsys, tmp_path):
@@ -498,51 +266,26 @@ def test_calendar_manager_logs_omit_schedule_content(capsys, tmp_path):
 
     event = manager.add_event(event_date, event_title, event_description)
 
-    combined = _combined_output(capsys)
-    assert event.title == event_title
-    assert event.description == event_description
-    assert event_date not in combined
-    assert event_title not in combined
-    assert event_description not in combined
-    assert "category=event_added" in combined
+    assert (event.title, event.description) == (event_title, event_description)
+    assert_private(console_output(capsys), (event_date, event_title, event_description), contains=("category=event_added",))
+
+
+def _memory_context(manager, query, *, max_chunks):
+    settings = dict(ui_language="ko", memory_activation_enabled=False, max_raw_chunks_in_context=max_chunks,
+                    max_topic_memory_context=0)
+    return asyncio.run(build_memory_context(SimpleNamespace(settings=settings, memory_manager=manager), query))
 
 
 def test_memory_context_logs_omit_memory_and_provider_exception_content(capsys):
     memory_secret = "SYNTHETIC-MEMORY-CONTENT-SENTINEL"
     raw_error = "SYNTHETIC-MEMORY-PROVIDER-ERROR-SENTINEL"
+    query = "SYNTHETIC-MEMORY-QUERY-SENTINEL"
     memory = SimpleNamespace(summary=memory_secret, timestamp="2099-08-14T12:00:00")
-
-    class MemoryManager:
-        def get_important(self):
-            return [memory]
-
-        async def find_similar(self, *_args, **_kwargs):
-            raise RuntimeError(raw_error)
-
-        def get_recent(self, count=2):
-            return [memory]
-
-    client = SimpleNamespace(
-        settings={
-            "ui_language": "ko",
-            "memory_activation_enabled": False,
-            "max_raw_chunks_in_context": 0,
-            "max_topic_memory_context": 0,
-        },
-        memory_manager=MemoryManager(),
-    )
-
-    context = asyncio.run(build_memory_context(client, "SYNTHETIC-MEMORY-QUERY-SENTINEL"))
-
-    combined = _combined_output(capsys)
-    assert memory_secret in context
-    assert memory_secret not in combined
-    assert raw_error not in combined
-    assert "SYNTHETIC-MEMORY-QUERY-SENTINEL" not in combined
-    assert "2099-08-14" not in combined
-    assert "Traceback" not in combined
-    assert "category=memory_search_failed" in combined
-    assert "exception_class=RuntimeError" in combined
+    manager = SimpleNamespace(get_recent=lambda count=2: [memory], get_important=lambda: [memory],
+                              find_similar=AsyncMock(side_effect=RuntimeError(raw_error)))
+    assert memory_secret in _memory_context(manager, query, max_chunks=0)
+    assert_private(console_output(capsys), (memory_secret, raw_error, query, "2099-08-14", "Traceback"),
+                   contains=("category=memory_search_failed", "exception_class=RuntimeError"))
 
 
 def test_goal_logs_omit_goal_fields_and_exception_content(capsys):
@@ -551,55 +294,39 @@ def test_goal_logs_omit_goal_fields_and_exception_content(capsys):
     reason = "SYNTHETIC-GOAL-REASON-SENTINEL"
     raw_error = "SYNTHETIC-GOAL-ERROR-SENTINEL"
 
-    class FailingGoalManager:
-        def add_manual_goal(self, _goal_type, _title, _reason):
-            raise RuntimeError(raw_error)
-
-    class Signal:
-        def __init__(self):
-            self.emitted = []
-
-        def emit(self, *args):
-            self.emitted.append(args)
-
-    bridge = SimpleNamespace(goal_manager=FailingGoalManager(), goal_notice=Signal())
-
+    notice = Mock()
+    manager = SimpleNamespace(add_manual_goal=Mock(side_effect=RuntimeError(raw_error)))
+    bridge = SimpleNamespace(goal_manager=manager, goal_notice=notice)
     GoalBridgeMixin.add_manual_goal(bridge, goal_type, title, reason)
+    manager.add_manual_goal.assert_called_once_with(goal_type, title, reason)
+    assert_private(console_output(capsys), (title, reason, raw_error),
+                   contains=("category=goal_add_failed", "exception_class=RuntimeError"))
+    notice.emit.assert_called_once_with("목표 추가 중 오류가 발생했어요.", "error")
 
-    combined = _combined_output(capsys)
-    assert title not in combined
-    assert reason not in combined
-    assert raw_error not in combined
-    assert "category=goal_add_failed" in combined
-    assert "exception_class=RuntimeError" in combined
-    assert bridge.goal_notice.emitted == [("목표 추가 중 오류가 발생했어요.", "error")]
 
-def test_provider_exception_string_hook_is_never_invoked(capsys):
-    _ensure_qt_app()
-    secret = "SYNTHETIC-EXCEPTION-STRING-HOOK-SENTINEL"
-
+@pytest.mark.parametrize(("browser", "secret"), [
+    (False, "SYNTHETIC-EXCEPTION-STRING-HOOK-SENTINEL"), (True, "SYNTHETIC-BROWSER-TTS-EXCEPTION-HOOK-SENTINEL"),
+], ids=["ai-worker", "browser-tts"])
+def test_provider_exception_string_hook_is_never_invoked(capsys, browser, secret):
     class LeakyError(RuntimeError):
         def __str__(self):
             print(secret)
             return secret
 
-    class FailingClient:
-        def send_message(self, _message, *, mood_event_context=None):
-            raise LeakyError(secret)
-
-    errors = []
-    worker = AIWorker(FailingClient(), "safe input", use_memory=False)
-    worker.error_occurred.connect(errors.append)
-
-    worker.run()
-
-    combined = _combined_output(capsys)
-    assert secret not in combined
-    assert errors == ["provider_error"]
+    fail = Mock(side_effect=LeakyError(secret))
+    if browser:
+        callback = Mock()
+        bridge = SimpleNamespace(tts_client=SimpleNamespace(build_request=fail), _on_tts_error=callback)
+        TTSBridgeMixin._play_browser_tts(bridge, "safe tts input")
+        callback.assert_called_once_with("tts_error")
+    else:
+        worker = AIWorker(SimpleNamespace(send_message=fail), "safe input", use_memory=False)
+        assert _error_signals(worker) == [("provider_error",)]
+    fail.assert_called_once()
+    assert secret not in console_output(capsys)
 
 
 def test_response_metadata_logs_only_allowlisted_fixed_values(capsys):
-    _ensure_qt_app()
     mode_secret = "SYNTHETIC-METADATA-MODE-SENTINEL"
     schema_secret = "SYNTHETIC-METADATA-SCHEMA-SENTINEL"
     repair_secret = "SYNTHETIC-METADATA-REPAIR-SENTINEL"
@@ -616,26 +343,15 @@ def test_response_metadata_logs_only_allowlisted_fixed_values(capsys):
         repair_performed=LeakyRepairFlag(),
     )
 
-    class MetadataClient(_LoggingClient):
-        def get_last_response_delivery_metadata(self):
-            return metadata
-
     payload = ("safe reply", "normal", "", [], {}, [], "", {}, [], "")
-    worker = AIWorker(MetadataClient(payload), "safe input", use_memory=False)
-
+    worker = AIWorker(_logging_client(payload, metadata=metadata), "safe input", use_memory=False)
     worker.run()
 
-    combined = _combined_output(capsys)
-    assert mode_secret not in combined
-    assert schema_secret not in combined
-    assert repair_secret not in combined
-    assert "response_mode=unknown" in combined
-    assert "schema_version=none" in combined
-    assert "repair_performed=false" in combined
+    assert_private(console_output(capsys), (mode_secret, schema_secret, repair_secret),
+                   contains=("response_mode=unknown", "schema_version=none", "repair_performed=false"))
 
 
 def test_response_log_counts_do_not_invoke_custom_string_or_length_hooks(capsys):
-    _ensure_qt_app()
     secret = "SYNTHETIC-RESPONSE-LOG-HOOK-SENTINEL"
 
     class LeakyText(str):
@@ -660,44 +376,14 @@ def test_response_log_counts_do_not_invoke_custom_string_or_length_hooks(capsys)
         LeakyList([{"title": "safe proactive"}]),
         "",
     )
-    worker = AIWorker(_LoggingClient(payload), LeakyText("safe input"), use_memory=False)
+    worker = AIWorker(_logging_client(payload), LeakyText("safe input"), use_memory=False)
 
     worker.run()
 
-    combined = _combined_output(capsys)
-    assert secret not in combined
-    assert "message_chars=0" in combined
-    assert "reply_chars=0" in combined
-    assert "tts_chars=0" in combined
-    assert "thought_chars=0" in combined
-    assert "event_count=0" in combined
-    assert "promise_count=0" in combined
-    assert "proactive_count=0" in combined
-
-
-def test_browser_tts_error_does_not_invoke_exception_string_hook(capsys):
-    secret = "SYNTHETIC-BROWSER-TTS-EXCEPTION-HOOK-SENTINEL"
-
-    class LeakyError(RuntimeError):
-        def __str__(self):
-            print(secret)
-            return secret
-
-    class FailingClient:
-        def build_request(self, _text):
-            raise LeakyError(secret)
-
-    errors = []
-    bridge = SimpleNamespace(
-        tts_client=FailingClient(),
-        _on_tts_error=errors.append,
-    )
-
-    TTSBridgeMixin._play_browser_tts(bridge, "safe tts input")
-
-    combined = _combined_output(capsys)
-    assert secret not in combined
-    assert errors == ["tts_error"]
+    assert_private(console_output(capsys), (secret,), contains=(
+        "message_chars=0", "reply_chars=0", "tts_chars=0", "thought_chars=0",
+        "event_count=0", "promise_count=0", "proactive_count=0",
+    ))
 
 
 def test_memory_selection_logs_do_not_format_provider_scores(capsys):
@@ -710,123 +396,50 @@ def test_memory_selection_logs_do_not_format_provider_scores(capsys):
             print(memory_secret)
             return memory_secret
 
-    class MemoryManager:
-        def get_important(self):
-            return []
-
-        async def find_similar(self, *_args, **_kwargs):
-            return [(memory, LeakyScore())]
-
-        async def find_relevant_raw_chunks(self, *_args, **_kwargs):
-            return [
-                (
-                    chunk,
-                    LeakyScore(),
-                    {
-                        "primary_similarity": LeakyScore(),
-                        "support_similarity": LeakyScore(),
-                        "keyword_score": LeakyScore(),
-                    },
-                )
-            ]
-
-        def get_recent(self, count=2):
-            return []
-
-    client = SimpleNamespace(
-        settings={
-            "ui_language": "ko",
-            "memory_activation_enabled": False,
-            "max_raw_chunks_in_context": 1,
-            "max_topic_memory_context": 0,
-        },
-        memory_manager=MemoryManager(),
+    scores = {key: LeakyScore() for key in ("primary_similarity", "support_similarity", "keyword_score")}
+    manager = SimpleNamespace(
+        get_recent=lambda count=2: [], get_important=lambda: [],
+        find_similar=AsyncMock(return_value=[(memory, LeakyScore())]),
+        find_relevant_raw_chunks=AsyncMock(return_value=[(chunk, LeakyScore(), scores)]),
     )
-
-    context = asyncio.run(build_memory_context(client, "safe query"))
-
-    combined = _combined_output(capsys)
-    assert "safe memory" in context
-    assert "safe chunk" in context
-    assert memory_secret not in combined
-    assert "[LLM] similar_memory_selected" in combined
-    assert "[LLM] raw_chunk_selected index=1" in combined
+    context = _memory_context(manager, "safe query", max_chunks=1)
+    assert "safe memory" in context and "safe chunk" in context
+    assert_private(console_output(capsys), (memory_secret,),
+                   contains=("[LLM] similar_memory_selected", "[LLM] raw_chunk_selected index=1"))
 
 
 def test_token_usage_payload_rejects_bool_negative_and_unsafe_integer_counts():
     payload = ("safe reply", "normal", "", [], {}, [], "", {}, [], "")
 
-    class InvalidUsageClient(_LoggingClient):
-        def get_last_token_usage(self):
-            return {
-                "input_tokens": True,
-                "output_tokens": -1,
-                "total_tokens": 9_007_199_254_740_992,
-            }
-
+    invalid = {"input_tokens": True, "output_tokens": -1, "total_tokens": 9_007_199_254_740_992}
+    client = _logging_client(payload, usage=invalid)
     emitted = []
-    worker = AIWorker(InvalidUsageClient(payload), "safe input", use_memory=False)
+    worker = AIWorker(client, "safe input", use_memory=False)
     worker.response_ready.connect(lambda *args: emitted.append(args))
-
     worker.run()
 
-    assert json.loads(emitted[0][5]) == {
-        "input_tokens": None,
-        "output_tokens": None,
-        "total_tokens": None,
-    }
-
-    bridge = SimpleNamespace(llm_client=InvalidUsageClient(payload))
-    normalized = TTSBridgeMixin._resolve_token_usage_payload(
-        bridge,
-        '{"input_tokens": true, "output_tokens": -1, "total_tokens": 9007199254740992}',
-    )
-    assert json.loads(normalized) == {
-        "input_tokens": None,
-        "output_tokens": None,
-        "total_tokens": None,
-    }
+    assert json.loads(emitted[0][5]) == dict.fromkeys(invalid)
+    bridge = SimpleNamespace(llm_client=client)
+    assert json.loads(TTSBridgeMixin._resolve_token_usage_payload(bridge, json.dumps(invalid))) == dict.fromkeys(invalid)
 
 
-def test_checked_files_error_without_signature_does_not_schedule_refresh(capsys):
-    raw_error = "SYNTHETIC-CHECKED-FILES-CONSUMER-ERROR-SENTINEL"
-    refreshes = []
+@pytest.mark.parametrize(("error", "decoded", "current"), [
+    ("SYNTHETIC-CHECKED-FILES-CONSUMER-ERROR-SENTINEL", (), "private/safe.md"),
+    ("obsidian_checked_files_error", ("synthetic/old.md",), "synthetic/current.md"),
+], ids=["missing-signature", "stale-signature"])
+def test_checked_files_refresh_only_for_stale_signature(capsys, error, decoded, current):
+    refresh = Mock()
     bridge = SimpleNamespace(
-        _decode_checked_files_signature=lambda _payload: tuple(),
-        _get_checked_files_signature=lambda: ("private/safe.md",),
-        _schedule_checked_files_context_refresh=lambda **kwargs: refreshes.append(kwargs),
+        _decode_checked_files_signature=lambda _payload: decoded,
+        _get_checked_files_signature=lambda: (current,),
+        _schedule_checked_files_context_refresh=refresh,
     )
-
-    ObsidianBridgeMixin._on_checked_files_context_error(
-        bridge,
-        raw_error,
-        "",
-    )
-
-    combined = _combined_output(capsys)
-    assert raw_error not in combined
-    assert "private/safe.md" not in combined
-    assert refreshes == []
-
-
-def test_checked_files_error_with_stale_signature_keeps_force_refresh_behavior(capsys):
-    refreshes = []
-    bridge = SimpleNamespace(
-        _decode_checked_files_signature=lambda _payload: ("synthetic/old.md",),
-        _get_checked_files_signature=lambda: ("synthetic/current.md",),
-        _schedule_checked_files_context_refresh=lambda **kwargs: refreshes.append(kwargs),
-    )
-
-    ObsidianBridgeMixin._on_checked_files_context_error(
-        bridge,
-        "obsidian_checked_files_error",
-        '["synthetic/old.md"]',
-    )
-
-    combined = _combined_output(capsys)
-    assert "synthetic/old.md" not in combined
-    assert "synthetic/current.md" not in combined
-    assert refreshes == [{"force": True}]
+    ObsidianBridgeMixin._on_checked_files_context_error(bridge, error, json.dumps(decoded) if decoded else "")
+    if decoded:
+        refresh.assert_called_once_with(force=True)
+    else:
+        refresh.assert_not_called()
+    assert_private(console_output(capsys), (current, *decoded, "SYNTHETIC-CHECKED-FILES-CONSUMER-ERROR-SENTINEL"))
 
 
 def test_promises_authoritative_logical_check_does_not_invoke_custom_bool(capsys):
@@ -837,12 +450,7 @@ def test_promises_authoritative_logical_check_does_not_invoke_custom_bool(capsys
             print(secret)
             return True
 
-    metadata = ResponseDeliveryMetadata(
-        response_mode="json_schema",
-        schema_version="1",
-        promises_authoritative=LeakyBool(),
-        repair_performed=False,
-    )
+    metadata = replace(SAFE_METADATA, promises_authoritative=LeakyBool())
     bridge = build_promise_bridge_dummy(response_metadata=metadata)
     fallback_calls = []
     bridge._maybe_store_user_promise_candidates = (
@@ -868,396 +476,153 @@ def test_promises_authoritative_logical_check_does_not_invoke_custom_bool(capsys
         response_metadata=metadata,
     )
 
-    combined = _combined_output(capsys)
+    combined = console_output(capsys)
     assert secret not in combined
     assert fallback_calls == ["user", "assistant"]
 
 
-class _ObsidianPrivacySignal:
-    def __init__(self, *, fail=False):
-        self.emitted = []
-        self.fail = fail
-
-    def emit(self, *args):
-        if self.fail:
-            raise _ObsidianLeakyError("SYNTHETIC-OBSIDIAN-SIGNAL-SENTINEL")
-        self.emitted.append(args)
-
-
 class _ObsidianLeakyError(RuntimeError):
-    string_calls = 0
-    repr_calls = 0
+    def __init__(self, secret):
+        super().__init__(secret)
+        self.render_calls = []
 
     def __str__(self):
-        type(self).string_calls += 1
+        self.render_calls.append("str")
         print(self.args[0])
         return self.args[0]
 
     def __repr__(self):
-        type(self).repr_calls += 1
+        self.render_calls.append("repr")
         print(self.args[0])
         return self.args[0]
 
-
-@pytest.fixture(autouse=False)
-def reset_obsidian_leaky_error_hooks():
-    _ObsidianLeakyError.string_calls = 0
-    _ObsidianLeakyError.repr_calls = 0
+    def assert_hidden(self, capsys, *, secrets=(), contains=()):
+        assert_private(console_output(capsys), (self.args[0], *secrets), contains=contains)
+        assert self.render_calls == []
 
 
-def _assert_obsidian_exception_was_not_rendered(capsys, secret):
-    combined = _combined_output(capsys)
-    assert secret not in combined
-    assert _ObsidianLeakyError.string_calls == 0
-    assert _ObsidianLeakyError.repr_calls == 0
-    return combined
-
-
-def test_obsidian_cache_validation_error_does_not_render_exception(
-    capsys,
-    reset_obsidian_leaky_error_hooks,
-):
-    secret = "SYNTHETIC-OBSIDIAN-CACHE-ERROR-SENTINEL"
-
-    class FailingManager:
-        def build_tree(self, **_kwargs):
-            raise _ObsidianLeakyError(secret)
-
-    invalidations = []
+@pytest.mark.parametrize(("stage", "secret", "category"), [
+    ("validation", "SYNTHETIC-OBSIDIAN-CACHE-ERROR-SENTINEL", "obsidian_cache_validation_error"),
+    ("settings", "SYNTHETIC-OBSIDIAN-SETTINGS-ERROR-SENTINEL", "obsidian_checked_files_cleanup_error"),
+    ("signal", "SYNTHETIC-OBSIDIAN-SIGNAL-SENTINEL", "obsidian_tree_signal_error"),
+])
+def test_obsidian_cache_errors_never_render_exception(capsys, stage, secret, category):
+    error = _ObsidianLeakyError(secret)
+    build_tree = Mock(return_value={"ok": True, "checked_files": [], "nodes": []})
+    set_checked = Mock()
+    emit = Mock()
+    fail = {"validation": build_tree, "settings": set_checked, "signal": emit}[stage]
+    fail.side_effect = error
+    invalidate = Mock()
     bridge = SimpleNamespace(
-        obsidian_manager=FailingManager(),
-        _invalidate_checked_files_context_cache=lambda: invalidations.append(True),
+        obsidian_manager=SimpleNamespace(build_tree=build_tree), obs_settings=SimpleNamespace(set_checked_files=set_checked),
+        obs_tree_updated=SimpleNamespace(emit=emit), _cached_obs_tree_json="{}",
+        _invalidate_checked_files_context_cache=invalidate, _schedule_checked_files_context_refresh=Mock(),
     )
 
-    valid = ObsidianBridgeMixin._validate_cached_checked_files_context(
-        bridge,
-        ("synthetic/note.md",),
-    )
-
-    combined = _assert_obsidian_exception_was_not_rendered(capsys, secret)
-    assert valid is False
-    assert invalidations == [True]
-    assert "category=obsidian_cache_validation_error" in combined
+    assert ObsidianBridgeMixin._validate_cached_checked_files_context(bridge, ("synthetic/old.md",)) is False
+    error.assert_hidden(capsys, contains=(f"category={category}",))
+    fail.assert_called_once()
+    invalidate.assert_called_once_with()
 
 
-@pytest.mark.parametrize("failing_stage", ["settings", "signal"])
-def test_obsidian_cache_cleanup_errors_do_not_render_exceptions(
-    capsys,
-    reset_obsidian_leaky_error_hooks,
-    failing_stage,
-):
-    secret = f"SYNTHETIC-OBSIDIAN-{failing_stage.upper()}-ERROR-SENTINEL"
-
-    class Manager:
-        def build_tree(self, **_kwargs):
-            return {"ok": True, "checked_files": [], "nodes": []}
-
-    class Settings:
-        def set_checked_files(self, _files):
-            if failing_stage == "settings":
-                raise _ObsidianLeakyError(secret)
-
-    signal = _ObsidianPrivacySignal(fail=failing_stage == "signal")
-    if failing_stage == "signal":
-        secret = "SYNTHETIC-OBSIDIAN-SIGNAL-SENTINEL"
-    invalidations = []
+def _run_obs_command(command, payload, manager):
     bridge = SimpleNamespace(
-        obsidian_manager=Manager(),
-        obs_settings=Settings(),
-        obs_tree_updated=signal,
-        _cached_obs_tree_json="{}",
-        _invalidate_checked_files_context_cache=lambda: invalidations.append(True),
-        _schedule_checked_files_context_refresh=lambda **_kwargs: None,
+        mood_manager=None, obsidian_manager=manager, message_received=Mock(),
+        _cancel_pending_proactive_conversations_for_user_message=Mock(), _mark_user_activity=Mock(),
+        _activate_obsidian_integration=Mock(), _parse_obs_subcommand=lambda _body: (command, payload),
+        _build_obsidian_context_block=lambda **_kwargs: "safe context", _now_timestamp=lambda: "2099-01-01 00:00",
+        _prompt_language=lambda: "ko", _last_request_payload=None, _is_rerolling=False,
+        _invalidate_checked_files_context_cache=Mock(),
     )
-
-    valid = ObsidianBridgeMixin._validate_cached_checked_files_context(
-        bridge,
-        ("synthetic/old.md",),
-    )
-
-    combined = _assert_obsidian_exception_was_not_rendered(capsys, secret)
-    assert valid is False
-    assert invalidations == [True]
-    expected_category = {
-        "settings": "obsidian_checked_files_cleanup_error",
-        "signal": "obsidian_tree_signal_error",
-    }[failing_stage]
-    assert f"category={expected_category}" in combined
+    assert ObsidianBridgeMixin._handle_obs_command(bridge, f"/obs {command} {payload['path']}") is True
+    return bridge
 
 
-@pytest.mark.parametrize(
-    ("command", "expected_message"),
-    [
-        ("read", "파일을 읽는 중 오류가 발생했어요."),
-        ("summarize", "요약할 파일을 읽는 중 오류가 발생했어요."),
-    ],
-)
-def test_obsidian_read_errors_use_fixed_safe_user_messages(
-    capsys,
-    reset_obsidian_leaky_error_hooks,
-    command,
-    expected_message,
-):
-    secret = f"SYNTHETIC-OBSIDIAN-{command.upper()}-ERROR-SENTINEL"
-
-    class FailingManager:
-        def read_file(self, _path):
-            raise _ObsidianLeakyError(secret)
-
-    messages = _ObsidianPrivacySignal()
-    bridge = SimpleNamespace(
-        mood_manager=None,
-        obsidian_manager=FailingManager(),
-        message_received=messages,
-        _cancel_pending_proactive_conversations_for_user_message=lambda: None,
-        _mark_user_activity=lambda: None,
-        _activate_obsidian_integration=lambda: None,
-        _parse_obs_subcommand=lambda _body: (command, {"path": "synthetic/note.md"}),
-        _build_obsidian_context_block=lambda **_kwargs: "safe context",
-        _now_timestamp=lambda: "2099-01-01 00:00",
-        _prompt_language=lambda: "ko",
-        _last_request_payload=None,
-        _is_rerolling=False,
-    )
-
-    handled = ObsidianBridgeMixin._handle_obs_command(
-        bridge,
-        f"/obs {command} synthetic/note.md",
-    )
-
-    _assert_obsidian_exception_was_not_rendered(capsys, secret)
-    assert handled is True
-    assert messages.emitted == [(expected_message, "confused", "")]
+@pytest.mark.parametrize(("command", "expected"), [
+    ("read", "파일을 읽는 중 오류가 발생했어요."), ("summarize", "요약할 파일을 읽는 중 오류가 발생했어요."),
+])
+def test_obsidian_read_errors_use_fixed_safe_user_messages(capsys, command, expected):
+    error = _ObsidianLeakyError(f"SYNTHETIC-OBSIDIAN-{command.upper()}-ERROR-SENTINEL")
+    manager = SimpleNamespace(read_file=Mock(side_effect=error))
+    bridge = _run_obs_command(command, {"path": "synthetic/note.md"}, manager)
+    error.assert_hidden(capsys)
+    bridge.message_received.emit.assert_called_once_with(expected, "confused", "")
 
 
-def test_obsidian_checked_files_json_error_is_fixed_and_content_free(
-    capsys,
-    reset_obsidian_leaky_error_hooks,
-):
-    secret = "SYNTHETIC-OBSIDIAN-CHECKED-JSON-ERROR-SENTINEL"
-
-    class FailingSettings:
-        def get_checked_files(self):
-            raise _ObsidianLeakyError(secret)
-
-    bridge = SimpleNamespace(obs_settings=FailingSettings())
-
-    payload = ObsidianBridgeMixin.get_obs_checked_files_json(bridge)
-
-    _assert_obsidian_exception_was_not_rendered(capsys, secret)
-    assert json.loads(payload) == {
-        "checked_files": [],
-        "error": "체크 파일 목록을 불러오지 못했어요.",
-    }
+def test_obsidian_checked_files_json_error_is_fixed_and_content_free(capsys):
+    error = _ObsidianLeakyError("SYNTHETIC-OBSIDIAN-CHECKED-JSON-ERROR-SENTINEL")
+    bridge = SimpleNamespace(obs_settings=SimpleNamespace(get_checked_files=Mock(side_effect=error)))
+    result = ObsidianBridgeMixin.get_obs_checked_files_json(bridge)
+    error.assert_hidden(capsys)
+    assert json.loads(result) == {"checked_files": [], "error": "체크 파일 목록을 불러오지 못했어요."}
 
 
-def test_obsidian_checked_state_error_log_does_not_render_exception(
-    capsys,
-    reset_obsidian_leaky_error_hooks,
-):
-    secret = "SYNTHETIC-OBSIDIAN-CHECKED-STATE-ERROR-SENTINEL"
-
-    class FailingSettings:
-        def set_file_checked(self, _path, _checked):
-            raise _ObsidianLeakyError(secret)
-
-    bridge = SimpleNamespace(obs_settings=FailingSettings())
-
-    ObsidianBridgeMixin.set_obs_file_checked(bridge, "synthetic/private.md", True)
-
-    combined = _assert_obsidian_exception_was_not_rendered(capsys, secret)
-    assert "synthetic/private.md" not in combined
-    assert "category=obsidian_checked_state_error" in combined
+@pytest.mark.parametrize(("stage", "category"), [
+    ("CHECKED-STATE", "obsidian_checked_state_error"), ("PANEL", "obsidian_panel_error"),
+])
+def test_obsidian_settings_and_panel_errors_never_render_exceptions(capsys, stage, category):
+    error = _ObsidianLeakyError(f"SYNTHETIC-OBSIDIAN-{stage}-ERROR-SENTINEL")
+    fail = Mock(side_effect=error)
+    if stage == "PANEL":
+        bridge = SimpleNamespace(obs_panel_window=SimpleNamespace(isVisible=fail))
+        ObsidianBridgeMixin.toggle_obs_panel(bridge)
+    else:
+        bridge = SimpleNamespace(obs_settings=SimpleNamespace(set_file_checked=fail))
+        ObsidianBridgeMixin.set_obs_file_checked(bridge, "synthetic/private.md", True)
+    fail.assert_called_once()
+    error.assert_hidden(capsys, secrets=("synthetic/private.md",), contains=(f"category={category}",))
 
 
-def test_obsidian_panel_error_log_does_not_render_exception(
-    capsys,
-    reset_obsidian_leaky_error_hooks,
-):
-    secret = "SYNTHETIC-OBSIDIAN-PANEL-ERROR-SENTINEL"
-
-    class FailingPanel:
-        def isVisible(self):
-            raise _ObsidianLeakyError(secret)
-
-    bridge = SimpleNamespace(obs_panel_window=FailingPanel())
-
-    ObsidianBridgeMixin.toggle_obs_panel(bridge)
-
-    combined = _assert_obsidian_exception_was_not_rendered(capsys, secret)
-    assert "category=obsidian_panel_error" in combined
-
-
-def test_obsidian_tree_error_signal_uses_fixed_safe_message(capsys):
-    secret = "SYNTHETIC-OBSIDIAN-TREE-CONSUMER-ERROR-SENTINEL"
-    signal = _ObsidianPrivacySignal()
-    retries = []
-    bridge = SimpleNamespace(
-        _cached_obs_tree_json="{}",
-        obs_tree_updated=signal,
-        _schedule_obs_tree_retry_if_needed=lambda: retries.append(True),
-    )
-
-    ObsidianBridgeMixin._on_obs_tree_error(bridge, secret)
-
-    combined = _combined_output(capsys)
-    assert secret not in combined
-    assert secret not in str(signal.emitted)
-    assert json.loads(signal.emitted[0][0]) == {
-        "ok": False,
-        "error": "Obsidian 트리를 불러오지 못했어요.",
-        "nodes": [],
-    }
-    assert retries == [True]
-
-
-@pytest.mark.parametrize(
-    ("command", "ok", "expected_message"),
-    [
-        ("append", True, "추가 완료"),
-        ("append", False, "추가 실패"),
-        ("replace", True, "교체 완료"),
-        ("replace", False, "교체 실패"),
-    ],
-)
-def test_obsidian_operation_results_do_not_emit_raw_message_or_path(
-    capsys,
-    command,
-    ok,
-    expected_message,
-):
+@pytest.mark.parametrize(("command", "label"), [("append", "추가"), ("replace", "교체")])
+@pytest.mark.parametrize(("ok", "safe"), [(True, False), (False, False), (True, True)],
+                         ids=["hide-absolute-path", "hide-failed-path", "keep-relative-path"])
+def test_obsidian_operation_exposes_only_safe_result(capsys, command, label, ok, safe):
+    relative_path = "synthetic/folder/note.md" if safe else "synthetic/note.md"
+    result_path = relative_path if safe else f"C:/private/{command}-path-sentinel.md"
     secret = f"SYNTHETIC-OBSIDIAN-{command.upper()}-MESSAGE-SENTINEL"
-    unsafe_path = f"C:/private/{command}-path-sentinel.md"
-    result = SimpleNamespace(ok=ok, message=secret, path=unsafe_path)
+    if safe:
+        secret = "SYNTHETIC-OBSIDIAN-SUCCESS-MESSAGE-SENTINEL"
+    write = Mock(return_value=SimpleNamespace(ok=ok, message=secret, path=result_path))
+    method = "append_file" if command == "append" else "replace_in_file"
+    payload = dict(path=relative_path, content="synthetic content", before="synthetic before", after="synthetic after")
+    bridge = _run_obs_command(command, payload, SimpleNamespace(**{method: write}))
 
-    class Manager:
-        def append_file(self, *_args, **_kwargs):
-            return result
+    message = f"{label} 완료" if ok else f"{label} 실패"
+    if safe:
+        message += f": {relative_path}"
+    signal = bridge.message_received.emit
+    signal.assert_called_once_with(message, "smile" if ok else "confused", "")
+    assert_private(console_output(capsys) + str(signal.call_args), (secret,) if safe else (secret, result_path))
+    assert bridge._invalidate_checked_files_context_cache.call_count == int(ok)
+    write.assert_called_once()
 
-        def replace_in_file(self, *_args, **_kwargs):
-            return result
 
-    payload = {
-        "path": "synthetic/note.md",
-        "content": "synthetic content",
-        "before": "synthetic before",
-        "after": "synthetic after",
-    }
-    messages = _ObsidianPrivacySignal()
-    invalidations = []
+@pytest.mark.parametrize(("stage", "secret"), [
+    ("error", "SYNTHETIC-OBSIDIAN-TREE-CONSUMER-ERROR-SENTINEL"),
+    ("ready", "SYNTHETIC-OBSIDIAN-TREE-PAYLOAD-SENTINEL"),
+    ("cached", "SYNTHETIC-OBSIDIAN-CACHED-TREE-ERROR-SENTINEL"),
+])
+def test_obsidian_tree_failures_sanitize_signal_and_cache(capsys, stage, secret):
+    failed = json.dumps({"ok": False, "error": secret, "nodes": []})
+    retry = Mock()
+    emit = Mock()
     bridge = SimpleNamespace(
-        mood_manager=None,
-        obsidian_manager=Manager(),
-        message_received=messages,
-        _cancel_pending_proactive_conversations_for_user_message=lambda: None,
-        _mark_user_activity=lambda: None,
-        _activate_obsidian_integration=lambda: None,
-        _parse_obs_subcommand=lambda _body: (command, payload),
-        _invalidate_checked_files_context_cache=lambda: invalidations.append(True),
-        _last_request_payload=None,
-        _is_rerolling=False,
+        _cached_obs_tree_json=failed if stage == "cached" else "{}", obs_tree_updated=SimpleNamespace(emit=emit),
+        _schedule_obs_tree_retry_if_needed=retry, obs_settings=SimpleNamespace(get_checked_files=lambda: ["synthetic/note.md"]),
     )
+    if stage == "error":
+        ObsidianBridgeMixin._on_obs_tree_error(bridge, secret)
+    elif stage == "ready":
+        ObsidianBridgeMixin._on_obs_tree_ready(bridge, failed)
+    else:
+        ObsidianBridgeMixin._emit_obs_tree_with_updated_checked_files(bridge)
 
-    handled = ObsidianBridgeMixin._handle_obs_command(
-        bridge,
-        f"/obs {command} synthetic/note.md",
-    )
-
-    combined = _combined_output(capsys)
-    assert handled is True
-    assert secret not in combined
-    assert unsafe_path not in combined
-    assert secret not in str(messages.emitted)
-    assert unsafe_path not in str(messages.emitted)
-    assert messages.emitted == [(expected_message, "smile" if ok else "confused", "")]
-    assert invalidations == ([True] if ok else [])
-
-
-@pytest.mark.parametrize(
-    ("command", "label"),
-    [
-        ("append", "추가 완료"),
-        ("replace", "교체 완료"),
-    ],
-)
-def test_obsidian_success_result_keeps_safe_relative_path(command, label):
-    safe_path = "synthetic/folder/note.md"
-    result = SimpleNamespace(
-        ok=True,
-        message="SYNTHETIC-OBSIDIAN-SUCCESS-MESSAGE-SENTINEL",
-        path=safe_path,
-    )
-
-    class Manager:
-        def append_file(self, *_args, **_kwargs):
-            return result
-
-        def replace_in_file(self, *_args, **_kwargs):
-            return result
-
-    payload = {
-        "path": safe_path,
-        "content": "synthetic content",
-        "before": "synthetic before",
-        "after": "synthetic after",
-    }
-    messages = _ObsidianPrivacySignal()
-    bridge = SimpleNamespace(
-        mood_manager=None,
-        obsidian_manager=Manager(),
-        message_received=messages,
-        _cancel_pending_proactive_conversations_for_user_message=lambda: None,
-        _mark_user_activity=lambda: None,
-        _activate_obsidian_integration=lambda: None,
-        _parse_obs_subcommand=lambda _body: (command, payload),
-        _invalidate_checked_files_context_cache=lambda: None,
-        _last_request_payload=None,
-        _is_rerolling=False,
-    )
-
-    handled = ObsidianBridgeMixin._handle_obs_command(
-        bridge,
-        f"/obs {command} {safe_path}",
-    )
-
-    assert handled is True
-    assert messages.emitted == [(f"{label}: {safe_path}", "smile", "")]
-
-
-def test_obsidian_failed_tree_payload_is_sanitized_before_signal(capsys):
-    secret = "SYNTHETIC-OBSIDIAN-TREE-PAYLOAD-SENTINEL"
-    signal = _ObsidianPrivacySignal()
-    retries = []
-    bridge = SimpleNamespace(
-        _cached_obs_tree_json="{}",
-        obs_tree_updated=signal,
-        _schedule_obs_tree_retry_if_needed=lambda: retries.append(True),
-    )
-
-    ObsidianBridgeMixin._on_obs_tree_ready(
-        bridge,
-        json.dumps({"ok": False, "error": secret, "nodes": []}),
-    )
-
-    combined = _combined_output(capsys)
-    assert secret not in combined
-    assert secret not in bridge._cached_obs_tree_json
-    assert secret not in str(signal.emitted)
-    assert json.loads(signal.emitted[0][0])["error"] == "Obsidian 트리를 불러오지 못했어요."
-    assert retries == [True]
-
-
-def test_obsidian_cached_tree_error_is_sanitized_before_checked_files_signal():
-    secret = "SYNTHETIC-OBSIDIAN-CACHED-TREE-ERROR-SENTINEL"
-    signal = _ObsidianPrivacySignal()
-    bridge = SimpleNamespace(
-        _cached_obs_tree_json=json.dumps({"ok": False, "error": secret, "nodes": []}),
-        obs_settings=SimpleNamespace(get_checked_files=lambda: ["synthetic/note.md"]),
-        obs_tree_updated=signal,
-    )
-
-    ObsidianBridgeMixin._emit_obs_tree_with_updated_checked_files(bridge)
-
-    assert secret not in bridge._cached_obs_tree_json
-    assert secret not in str(signal.emitted)
-    assert json.loads(signal.emitted[0][0])["error"] == "Obsidian 트리를 불러오지 못했어요."
+    expected = {"ok": False, "error": "Obsidian 트리를 불러오지 못했어요.", "nodes": []}
+    if stage == "cached":
+        expected["checked_files"] = ["synthetic/note.md"]
+    emit.assert_called_once()
+    assert json.loads(emit.call_args.args[0]) == expected
+    assert json.loads(bridge._cached_obs_tree_json) == expected
+    assert_private(console_output(capsys) + str(emit.call_args) + bridge._cached_obs_tree_json, (secret,))
+    assert retry.call_count == int(stage != "cached")

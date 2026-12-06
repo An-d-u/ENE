@@ -1,591 +1,285 @@
-from dataclasses import FrozenInstanceError, replace
-import json
+from dataclasses import FrozenInstanceError, fields, replace
 
 import pytest
 import requests
 
 import src.ai.response_pipeline as response_pipeline
-from src.ai.response_pipeline import (
-    FinalResponseResult,
-    ResponseAttempt,
-    execute_final_response,
-)
+from src.ai.response_pipeline import FinalResponseResult, ResponseAttempt
 from src.ai.response_protocol import (
     InvalidFinalResponseError,
     ProviderRefusalError,
-    ProviderResponse,
     RESPONSE_ENVELOPE_SCHEMA_VERSION,
     ResponseMode,
     ResponseStatus,
     StructuredOutputUnsupported,
 )
+from tests.structured_mood_fixtures import mood_analysis
 from tests.structured_response_fixtures import (
+    RecordingRequester,
     all_enabled_requirements,
+    envelope_response,
     make_requirements,
-    make_valid_envelope,
-    no_repair_requirements,
+    provider_response,
+    repair_json,
+    repair_response,
     thought_and_tts_requirements,
     valid_envelope_json,
 )
 
 
-class RecordingRequester:
-    def __init__(self, outcomes):
-        self.outcomes = list(outcomes)
-        self.attempts = []
-        self.marked_unsupported_modes = []
-
-    def __call__(self, attempt):
-        self.attempts.append(attempt)
-        outcome = self.outcomes.pop(0)
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome
-
-    def mark_unsupported(self, mode):
-        self.marked_unsupported_modes.append(mode)
+NATIVE = ResponseMode.JSON_SCHEMA
+LEGACY = ResponseMode.LEGACY_TAGS
+REPLY = "모의 도형을 세었습니다."
 
 
-def provider_response(
-    carrier,
-    *,
-    mode=ResponseMode.JSON_SCHEMA,
-    status=ResponseStatus.COMPLETE,
-    finish_reason="",
-):
-    return ProviderResponse(
-        carrier=carrier,
-        status=status,
-        mode=mode,
-        finish_reason=finish_reason,
-    )
+def legacy_response(carrier):
+    return provider_response(carrier, mode=LEGACY)
 
 
-def structured_unsupported(mode=ResponseMode.JSON_SCHEMA):
+def structured_unsupported(mode=NATIVE):
     return StructuredOutputUnsupported(mode, provider="synthetic_provider")
 
 
-def http_error(status_code):
+def http_error(status):
     response = requests.Response()
-    response.status_code = status_code
+    response.status_code = status
     return requests.HTTPError("synthetic_http_error", response=response)
 
 
-def test_response_attempt_is_immutable_and_hides_preserved_reply_from_repr():
-    preserved_reply = "synthetic-preserved-reply"
-    attempt = ResponseAttempt(
-        phase="repair",
-        mode=ResponseMode.JSON_SCHEMA,
-        repair_fields=("thought",),
-        preserved_reply=preserved_reply,
-    )
+def incomplete(reason, carrier="synthetic-truncated"):
+    return provider_response(carrier, status=ResponseStatus.INCOMPLETE, finish_reason=reason)
 
-    assert preserved_reply not in repr(attempt)
+
+def test_response_attempt_is_immutable_and_excludes_conversation_context():
+    attempt = ResponseAttempt(phase="repair", mode=NATIVE, repair_fields=("thought",), preserved_reply=REPLY)
+
+    assert REPLY not in repr(attempt)
+    assert {field.name for field in fields(ResponseAttempt)} == {
+        "phase",
+        "mode",
+        "repair_fields",
+        "preserved_reply",
+        "expand_output_budget",
+        "policy_error_code",
+    }
     with pytest.raises(FrozenInstanceError):
         attempt.phase = "primary"
 
 
 @pytest.mark.parametrize(
-    "invalid_response",
+    ("first", "expanded"),
     [
-        provider_response("synthetic-not-json"),
-        provider_response(json.dumps({"emotion": "normal"})),
-        provider_response("", status=ResponseStatus.EMPTY),
-        provider_response(
-            "synthetic-incomplete-carrier",
-            status=ResponseStatus.INCOMPLETE,
-            finish_reason="stop",
+        pytest.param(provider_response("not-json"), False, id="invalid-json"),
+        pytest.param(provider_response('{"emotion":"normal"}'), False, id="missing-reply"),
+        pytest.param(
+            envelope_response(reply="[subconscious]표시할 수 없음[/subconscious]"), False, id="hidden-only"
         ),
+        pytest.param(provider_response("", status=ResponseStatus.EMPTY), False, id="empty"),
+        pytest.param(
+            provider_response(valid_envelope_json(), status=ResponseStatus.EMPTY),
+            False,
+            id="empty-valid-json",
+        ),
+        pytest.param(incomplete("stop", valid_envelope_json()), False, id="incomplete-valid-json"),
+        pytest.param(incomplete("length"), True, id="length"),
+        pytest.param(incomplete("max_tokens"), True, id="max-tokens"),
+        pytest.param(incomplete("max_output_tokens"), True, id="max-output-tokens"),
+        pytest.param(incomplete("stop"), False, id="stop"),
+        pytest.param(incomplete(""), False, id="unspecified-reason"),
+        pytest.param(provider_response("not-json", finish_reason="length"), False, id="complete-with-length"),
     ],
-    ids=("invalid-root", "missing-reply", "empty", "incomplete"),
 )
-def test_invalid_primary_retries_once_in_the_same_native_mode(invalid_response):
-    requester = RecordingRequester(
-        [
-            invalid_response,
-            provider_response(valid_envelope_json(reply="재생성된 합성 답변")),
-        ]
-    )
+def test_invalid_primary_regenerates_in_same_mode_with_bounded_budget(first, expanded):
+    request = RecordingRequester(first, envelope_response(reply=REPLY))
+    result = request.run()
 
-    result = execute_final_response(
-        requester,
-        requirements=no_repair_requirements(),
-        initial_mode=ResponseMode.JSON_SCHEMA,
-        mark_unsupported=requester.mark_unsupported,
-    )
-
-    assert [attempt.phase for attempt in requester.attempts] == [
-        "primary",
-        "regenerate",
-    ]
-    assert [attempt.mode for attempt in requester.attempts] == [
-        ResponseMode.JSON_SCHEMA,
-        ResponseMode.JSON_SCHEMA,
-    ]
-    assert result.payload[0] == "재생성된 합성 답변"
-    assert result.attempts == tuple(requester.attempts)
-    assert requester.marked_unsupported_modes == []
+    assert result.payload[0] == REPLY
+    assert request.phases == ["primary", "regenerate"]
+    assert [a.mode for a in result.attempts] == [NATIVE, NATIVE]
+    assert [a.expand_output_budget for a in result.attempts] == [False, expanded]
+    assert request.marked_unsupported_modes == []
 
 
 @pytest.mark.parametrize(
-    "second_response",
+    "second",
     [
-        provider_response("synthetic-second-invalid-json"),
+        provider_response("synthetic-second-invalid"),
         provider_response("", status=ResponseStatus.EMPTY),
-        provider_response(
-            "synthetic-second-incomplete",
-            status=ResponseStatus.INCOMPLETE,
-            finish_reason="length",
-        ),
+        incomplete("length"),
     ],
-    ids=("invalid-root", "empty", "incomplete"),
+    ids=["invalid-root", "empty", "incomplete"],
 )
-def test_second_invalid_response_raises_content_free_terminal_error(second_response):
-    first_carrier = "synthetic-first-invalid-json"
-    requester = RecordingRequester([provider_response(first_carrier), second_response])
-
+def test_second_invalid_response_raises_content_free_terminal_error(second):
+    first = provider_response("synthetic-first-invalid")
+    request = RecordingRequester(first, second)
     with pytest.raises(InvalidFinalResponseError) as caught:
-        execute_final_response(
-            requester,
-            requirements=no_repair_requirements(),
-            mark_unsupported=requester.mark_unsupported,
-        )
+        request.run()
 
     error = caught.value
-    rendered = repr(error)
     assert str(error) == "invalid_final_response"
-    assert first_carrier not in rendered
-    if second_response.carrier:
-        assert second_response.carrier not in rendered
-    assert not hasattr(error, "carrier")
-    assert not hasattr(error, "reply")
-    assert len(requester.attempts) == 2
-    assert requester.marked_unsupported_modes == []
+    assert first.carrier not in repr(error)
+    assert not second.carrier or second.carrier not in repr(error)
+    assert not hasattr(error, "carrier") and not hasattr(error, "reply")
+    assert request.phases == ["primary", "regenerate"]
+    assert request.marked_unsupported_modes == []
     with pytest.raises(TypeError):
         InvalidFinalResponseError("synthetic-raw-content")
 
 
 @pytest.mark.parametrize(
-    ("finish_reason", "expected_expansion"),
+    ("prefix", "phases", "modes", "budgets"),
     [
-        ("length", True),
-        ("max_tokens", True),
-        ("max_output_tokens", True),
-        ("stop", False),
-        ("", False),
+        ([structured_unsupported()], ["primary", "primary"], [NATIVE, LEGACY], [False, False]),
+        (
+            [provider_response("not-json"), structured_unsupported()],
+            ["primary", "regenerate", "regenerate"],
+            [NATIVE, NATIVE, LEGACY],
+            [False, False, False],
+        ),
+        (
+            [structured_unsupported(), legacy_response("")],
+            ["primary", "primary", "regenerate"],
+            [NATIVE, LEGACY, LEGACY],
+            [False, False, False],
+        ),
+        (
+            [incomplete("max_output_tokens"), structured_unsupported()],
+            ["primary", "regenerate", "regenerate"],
+            [NATIVE, NATIVE, LEGACY],
+            [False, True, True],
+        ),
     ],
+    ids=["downgrade", "retry-then-downgrade", "downgrade-then-retry", "truncated-then-downgrade"],
 )
-def test_incomplete_sets_expanded_budget_only_for_length_reasons(
-    finish_reason,
-    expected_expansion,
+def test_explicit_unsupported_downgrades_once_without_resetting_phase_or_budget(
+    prefix, phases, modes, budgets
 ):
-    requester = RecordingRequester(
-        [
-            provider_response(
-                "synthetic-incomplete-carrier",
-                status=ResponseStatus.INCOMPLETE,
-                finish_reason=finish_reason,
-            ),
-            provider_response(valid_envelope_json()),
-        ]
-    )
+    request = RecordingRequester(*prefix, legacy_response(f"{REPLY} [normal]"))
+    result = request.run()
 
-    result = execute_final_response(
-        requester,
-        requirements=no_repair_requirements(),
-    )
-
-    assert [attempt.expand_output_budget for attempt in requester.attempts] == [
-        False,
-        expected_expansion,
-    ]
-    assert result.attempts == tuple(requester.attempts)
-
-
-@pytest.mark.parametrize(
-    ("status", "finish_reason"),
-    [
-        (ResponseStatus.EMPTY, ""),
-        (ResponseStatus.INCOMPLETE, "stop"),
-    ],
-    ids=("empty", "incomplete"),
-)
-def test_noncomplete_status_takes_precedence_over_valid_carrier(
-    status,
-    finish_reason,
-):
-    skipped_reply = "채택하면 안 되는 합성 답변"
-    final_reply = "재생성된 최종 합성 답변"
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(reply=skipped_reply),
-                status=status,
-                finish_reason=finish_reason,
-            ),
-            provider_response(valid_envelope_json(reply=final_reply)),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=no_repair_requirements(),
-    )
-
-    assert result.payload[0] == final_reply
-    assert [attempt.phase for attempt in result.attempts] == ["primary", "regenerate"]
-
-
-def test_complete_malformed_carrier_does_not_expand_regeneration_budget():
-    requester = RecordingRequester(
-        [
-            provider_response("synthetic-malformed-carrier", finish_reason="length"),
-            provider_response(valid_envelope_json()),
-        ]
-    )
-
-    execute_final_response(requester, requirements=no_repair_requirements())
-
-    assert [attempt.expand_output_budget for attempt in requester.attempts] == [
-        False,
-        False,
-    ]
-
-
-def test_explicit_unsupported_mode_downgrades_once_then_uses_legacy():
-    requester = RecordingRequester(
-        [
-            structured_unsupported(),
-            provider_response(
-                "레거시 합성 답변 [normal]",
-                mode=ResponseMode.LEGACY_TAGS,
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=no_repair_requirements(),
-        initial_mode=ResponseMode.JSON_SCHEMA,
-        mark_unsupported=requester.mark_unsupported,
-    )
-
-    assert [attempt.phase for attempt in requester.attempts] == ["primary", "primary"]
-    assert [attempt.mode for attempt in requester.attempts] == [
-        ResponseMode.JSON_SCHEMA,
-        ResponseMode.LEGACY_TAGS,
-    ]
-    assert requester.marked_unsupported_modes == [ResponseMode.JSON_SCHEMA]
+    assert request.phases == phases
+    assert [a.mode for a in result.attempts] == modes
+    assert [a.expand_output_budget for a in result.attempts] == budgets
+    assert request.marked_unsupported_modes == [NATIVE]
+    assert result.payload[0] == REPLY
     assert result.metadata.response_mode == "legacy_tags"
-    assert result.attempts == tuple(requester.attempts)
 
 
-def test_native_invalid_then_regeneration_unsupported_uses_legacy_regeneration():
-    requester = RecordingRequester(
-        [
-            provider_response("synthetic-invalid-primary"),
-            structured_unsupported(),
-            provider_response(
-                "레거시 재생성 합성 답변 [normal]",
-                mode=ResponseMode.LEGACY_TAGS,
-            ),
-        ]
+def test_downgrade_during_regeneration_does_not_grant_another_regeneration():
+    unused = legacy_response(f"{REPLY} [normal]")
+    request = RecordingRequester(
+        provider_response("not-json"), structured_unsupported(), legacy_response(""), unused
     )
+    with pytest.raises(InvalidFinalResponseError):
+        request.run()
 
-    result = execute_final_response(
-        requester,
-        requirements=no_repair_requirements(),
-        mark_unsupported=requester.mark_unsupported,
-    )
-
-    assert [(item.phase, item.mode) for item in requester.attempts] == [
-        ("primary", ResponseMode.JSON_SCHEMA),
-        ("regenerate", ResponseMode.JSON_SCHEMA),
-        ("regenerate", ResponseMode.LEGACY_TAGS),
-    ]
-    assert result.payload[0] == "레거시 재생성 합성 답변"
-    assert result.attempts == tuple(requester.attempts)
-    assert requester.marked_unsupported_modes == [ResponseMode.JSON_SCHEMA]
-
-
-def test_native_unsupported_then_invalid_legacy_regenerates_legacy_once():
-    requester = RecordingRequester(
-        [
-            structured_unsupported(),
-            provider_response("", mode=ResponseMode.LEGACY_TAGS),
-            provider_response(
-                "레거시 최종 합성 답변 [normal]",
-                mode=ResponseMode.LEGACY_TAGS,
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=no_repair_requirements(),
-        mark_unsupported=requester.mark_unsupported,
-    )
-
-    assert [(item.phase, item.mode) for item in requester.attempts] == [
-        ("primary", ResponseMode.JSON_SCHEMA),
-        ("primary", ResponseMode.LEGACY_TAGS),
-        ("regenerate", ResponseMode.LEGACY_TAGS),
-    ]
-    assert result.payload[0] == "레거시 최종 합성 답변"
-    assert result.attempts == tuple(requester.attempts)
-    assert requester.marked_unsupported_modes == [ResponseMode.JSON_SCHEMA]
-
-
-def test_length_regeneration_keeps_expanded_budget_when_downgraded():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                "synthetic-truncated-primary",
-                status=ResponseStatus.INCOMPLETE,
-                finish_reason="max_output_tokens",
-            ),
-            structured_unsupported(),
-            provider_response(
-                "레거시 확장 합성 답변 [normal]",
-                mode=ResponseMode.LEGACY_TAGS,
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=no_repair_requirements(),
-        mark_unsupported=requester.mark_unsupported,
-    )
-
-    assert [attempt.expand_output_budget for attempt in requester.attempts] == [
-        False,
-        True,
-        True,
-    ]
-    assert result.attempts == tuple(requester.attempts)
+    assert request.phases == ["primary", "regenerate", "regenerate"]
+    assert [a.mode for a in request.attempts] == [NATIVE, NATIVE, LEGACY]
+    assert request.outcomes == [unused]
+    assert request.marked_unsupported_modes == [NATIVE]
 
 
 def test_initial_legacy_unsupported_is_propagated_without_cache_change():
-    unsupported = structured_unsupported(ResponseMode.LEGACY_TAGS)
-    requester = RecordingRequester([unsupported])
-
+    error = structured_unsupported(LEGACY)
+    request = RecordingRequester(error)
     with pytest.raises(StructuredOutputUnsupported) as caught:
-        execute_final_response(
-            requester,
-            requirements=no_repair_requirements(),
-            initial_mode=ResponseMode.LEGACY_TAGS,
-            mark_unsupported=requester.mark_unsupported,
-        )
+        request.run(initial_mode=LEGACY)
 
-    assert caught.value is unsupported
-    assert requester.marked_unsupported_modes == []
-    assert len(requester.attempts) == 1
-
-
-def test_callback_response_mode_mismatch_stops_without_retry_or_downgrade():
-    carrier = "synthetic-mode-mismatch-carrier"
-    requester = RecordingRequester(
-        [provider_response(carrier, mode=ResponseMode.LEGACY_TAGS)]
-    )
-
-    with pytest.raises(InvalidFinalResponseError) as caught:
-        execute_final_response(
-            requester,
-            requirements=no_repair_requirements(),
-            initial_mode=ResponseMode.JSON_SCHEMA,
-            mark_unsupported=requester.mark_unsupported,
-        )
-
-    assert carrier not in repr(caught.value)
-    assert len(requester.attempts) == 1
-    assert requester.marked_unsupported_modes == []
-
-
-def test_refusal_carrier_is_not_parsed_or_downgraded(monkeypatch):
-    carrier = "synthetic-refusal-carrier"
-    requester = RecordingRequester(
-        [provider_response(carrier, status=ResponseStatus.REFUSAL)]
-    )
-
-    def fail_if_parsed(*_args, **_kwargs):
-        pytest.fail("거절 carrier를 파싱하면 안 됩니다.")
-
-    monkeypatch.setattr(response_pipeline, "decode_response_envelope", fail_if_parsed)
-    monkeypatch.setattr(response_pipeline, "parse_llm_response", fail_if_parsed)
-
-    with pytest.raises(ProviderRefusalError) as caught:
-        execute_final_response(
-            requester,
-            requirements=no_repair_requirements(),
-            mark_unsupported=requester.mark_unsupported,
-        )
-
-    assert carrier not in repr(caught.value)
-    assert len(requester.attempts) == 1
-    assert requester.marked_unsupported_modes == []
-
-
-@pytest.mark.parametrize("finish_reason", ("content_filter", " CONTENT_FILTER "))
-def test_incomplete_content_filter_is_terminal_without_parsing_or_downgrade(
-    finish_reason,
-    monkeypatch,
-):
-    carrier = valid_envelope_json(reply="파싱하면 안 되는 합성 답변")
-    requester = RecordingRequester(
-        [
-            provider_response(
-                carrier,
-                status=ResponseStatus.INCOMPLETE,
-                finish_reason=finish_reason,
-            )
-        ]
-    )
-
-    def fail_if_parsed(*_args, **_kwargs):
-        pytest.fail("콘텐츠 필터 carrier를 파싱하면 안 됩니다.")
-
-    monkeypatch.setattr(response_pipeline, "decode_response_envelope", fail_if_parsed)
-    monkeypatch.setattr(response_pipeline, "parse_llm_response", fail_if_parsed)
-
-    with pytest.raises(ProviderRefusalError):
-        execute_final_response(
-            requester,
-            requirements=no_repair_requirements(),
-            mark_unsupported=requester.mark_unsupported,
-        )
-
-    assert len(requester.attempts) == 1
-    assert requester.marked_unsupported_modes == []
+    assert caught.value is error
+    assert request.phases == ["primary"]
+    assert request.marked_unsupported_modes == []
 
 
 @pytest.mark.parametrize(
     "outcome",
     [
-        requests.Timeout("synthetic_timeout"),
-        http_error(429),
-        http_error(503),
+        legacy_response(REPLY),
+        REPLY,
+        structured_unsupported(ResponseMode.JSON_OBJECT),
     ],
-    ids=("timeout", "429", "5xx"),
+    ids=["response-mode", "non-response", "unsupported-mode"],
 )
-def test_transient_errors_do_not_downgrade_or_regenerate(outcome):
-    requester = RecordingRequester([outcome])
+def test_callback_contract_mismatch_stops_without_retry_or_downgrade(outcome):
+    request = RecordingRequester(outcome)
+    with pytest.raises(InvalidFinalResponseError) as caught:
+        request.run()
+    assert REPLY not in repr(caught.value)
+    assert request.phases == ["primary"]
+    assert request.marked_unsupported_modes == []
 
+
+@pytest.mark.parametrize(
+    "filtered",
+    [
+        provider_response(valid_envelope_json(), status=ResponseStatus.REFUSAL),
+        incomplete("content_filter", valid_envelope_json()),
+        incomplete(" CONTENT_FILTER ", valid_envelope_json()),
+    ],
+    ids=["refusal", "content-filter", "normalized-content-filter"],
+)
+@pytest.mark.parametrize("during_retry", [False, True], ids=["primary", "regeneration"])
+def test_refusal_is_terminal_without_parsing_or_downgrade(filtered, during_retry, monkeypatch):
+    # 첫 시도를 EMPTY로 두면 두 단계 모두에서 디코더를 호출하면 안 된다.
+    prefix = [provider_response("", status=ResponseStatus.EMPTY)] if during_retry else []
+    request = RecordingRequester(*prefix, filtered)
+
+    def unexpected_decode(*args, **kwargs):
+        pytest.fail("거절된 응답 본문은 파싱하면 안 됩니다.")
+
+    monkeypatch.setattr(response_pipeline, "decode_response_envelope", unexpected_decode)
+    monkeypatch.setattr(response_pipeline, "parse_llm_response", unexpected_decode)
+    with pytest.raises(ProviderRefusalError) as caught:
+        request.run()
+    assert filtered.carrier not in repr(caught.value)
+    assert request.phases == (["primary", "regenerate"] if during_retry else ["primary"])
+    assert request.marked_unsupported_modes == []
+
+
+@pytest.mark.parametrize(
+    "outcome", [requests.Timeout(), http_error(429), http_error(503)], ids=["timeout", "429", "5xx"]
+)
+@pytest.mark.parametrize("during_retry", [False, True], ids=["primary", "regeneration"])
+def test_transport_error_propagates_without_downgrade(outcome, during_retry):
+    prefix = [provider_response("not-json")] if during_retry else []
+    request = RecordingRequester(*prefix, outcome)
     with pytest.raises(type(outcome)) as caught:
-        execute_final_response(
-            requester,
-            requirements=no_repair_requirements(),
-            mark_unsupported=requester.mark_unsupported,
-        )
-
+        request.run()
     assert caught.value is outcome
-    assert len(requester.attempts) == 1
-    assert requester.marked_unsupported_modes == []
+    assert request.phases == (["primary", "regenerate"] if during_retry else ["primary"])
+    assert request.marked_unsupported_modes == []
 
 
-def test_malformed_output_never_marks_capability_legacy():
-    requester = RecordingRequester(
-        [
-            provider_response("synthetic-malformed-primary"),
-            provider_response("synthetic-malformed-regeneration"),
-        ]
-    )
+INVALID_PROMISE = {"trigger_at": "", "title": "모의 약속", "source": "user", "source_excerpt": ""}
+EVENT = {"date": "2099-01-02", "title": "모의 측정", "description": "표본 기록"}
 
-    with pytest.raises(InvalidFinalResponseError):
-        execute_final_response(
-            requester,
-            requirements=no_repair_requirements(),
-            mark_unsupported=requester.mark_unsupported,
+
+def test_invalid_side_effects_do_not_invalidate_an_otherwise_complete_response():
+    request = RecordingRequester(
+        envelope_response(
+            reply=REPLY,
+            thought="표본을 셌다.",
+            events=[{"title": "모의 일정"}],
+            promises=[INVALID_PROMISE],
         )
-
-    assert requester.marked_unsupported_modes == []
-
-
-def test_structured_valid_reply_with_invalid_optional_fields_succeeds_without_retry():
-    envelope = make_valid_envelope(
-        reply="선택 필드 오류와 무관한 합성 답변",
-        thought="합성 내면 반응",
-        events=[{"date": "2026-08-01", "title": "합성 일정"}],
-        promises=[
-            {
-                "trigger_at": "",
-                "title": "폐기할 합성 약속",
-                "source": "user",
-                "source_excerpt": "",
-            }
-        ],
     )
-    requester = RecordingRequester(
-        [provider_response(json.dumps(envelope, ensure_ascii=False))]
-    )
+    result = request.run(all_enabled_requirements())
 
-    result = execute_final_response(
-        requester,
-        requirements=all_enabled_requirements(),
-    )
-
-    assert result.payload[0] == "선택 필드 오류와 무관한 합성 답변"
-    assert result.payload[3] == []
-    assert result.payload[5] == []
-    assert len(requester.attempts) == 1
+    assert request.phases == ["primary"]
+    assert (result.payload[0], result.payload[3], result.payload[5]) == (REPLY, [], [])
     assert result.metadata.repair_performed is False
 
 
 def test_side_effects_from_failed_attempt_are_not_exposed():
-    invalid_envelope = make_valid_envelope(
-        reply="",
-        events=[
-            {
-                "date": "2026-08-01",
-                "title": "폐기할 합성 일정",
-                "description": "",
-            }
-        ],
-    )
-    requester = RecordingRequester(
-        [
-            provider_response(json.dumps(invalid_envelope, ensure_ascii=False)),
-            provider_response(valid_envelope_json(reply="최종 합성 답변")),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=make_requirements(enable_events=True),
-    )
-
-    assert result.payload[0] == "최종 합성 답변"
+    request = RecordingRequester(envelope_response(reply="", events=[EVENT]), envelope_response(reply=REPLY))
+    result = request.run(make_requirements(enable_events=True))
+    assert result.payload[0] == REPLY
     assert result.payload[3] == []
 
 
-@pytest.mark.parametrize(
-    "mode",
-    (
-        ResponseMode.JSON_SCHEMA,
-        ResponseMode.STRICT_TOOL,
-        ResponseMode.JSON_OBJECT,
-    ),
-)
+@pytest.mark.parametrize("mode", [NATIVE, ResponseMode.STRICT_TOOL, ResponseMode.JSON_OBJECT])
 def test_structured_modes_mark_discarded_promises_authoritative(mode):
-    envelope = make_valid_envelope(
-        promises=[
-            {
-                "trigger_at": "",
-                "title": "폐기할 합성 약속",
-                "source": "user",
-                "source_excerpt": "",
-            }
-        ]
-    )
-    requester = RecordingRequester(
-        [provider_response(json.dumps(envelope, ensure_ascii=False), mode=mode)]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=make_requirements(enable_promises=True),
-        initial_mode=mode,
-    )
+    request = RecordingRequester(envelope_response(mode=mode, promises=[INVALID_PROMISE]))
+    result = request.run(make_requirements(enable_promises=True), initial_mode=mode)
 
     assert result.payload[5] == []
     assert result.metadata.promises_authoritative is True
@@ -594,31 +288,30 @@ def test_structured_modes_mark_discarded_promises_authoritative(mode):
 
 
 def test_legacy_mode_marks_empty_promises_non_authoritative():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                "레거시 합성 답변 [normal]",
-                mode=ResponseMode.LEGACY_TAGS,
-            )
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=make_requirements(enable_promises=True),
-        initial_mode=ResponseMode.LEGACY_TAGS,
-        schema_version="synthetic-schema-version",
+    request = RecordingRequester(legacy_response(f"{REPLY} [normal]"))
+    result = request.run(
+        make_requirements(enable_promises=True), initial_mode=LEGACY, schema_version="synthetic-version"
     )
 
     assert isinstance(result, FinalResponseResult)
     assert result.payload[5] == []
     assert result.metadata.promises_authoritative is False
     assert result.metadata.response_mode == "legacy_tags"
-    assert result.metadata.schema_version == "synthetic-schema-version"
+    assert result.metadata.schema_version == "synthetic-version"
     assert result.metadata.repair_performed is False
 
 
 def test_legacy_pipeline_uses_only_supplied_requirements_snapshot(monkeypatch):
+    def unexpected_settings_read(*args, **kwargs):
+        pytest.fail("전달된 요구사항을 다시 읽으면 안 됩니다.")
+
+    monkeypatch.setattr("src.ai.response_parser.build_response_requirements", unexpected_settings_read)
+    request = RecordingRequester(
+        legacy_response(
+            f"{REPLY} [event:2099-01-02|모의 측정|표본 기록]\n"
+            "[약속:2099-01-02T12:00:00+09:00|모의 약속|user|표본] [joy]\nこれは合成音声です。"
+        )
+    )
     requirements = make_requirements(
         response_language="ko",
         tts_language="ja",
@@ -627,319 +320,133 @@ def test_legacy_pipeline_uses_only_supplied_requirements_snapshot(monkeypatch):
         enable_promises=True,
         allowed_emotions=("normal", "joy"),
     )
+    result = request.run(requirements, initial_mode=LEGACY)
 
-    def fail_if_requirements_are_rebuilt(*_args, **_kwargs):
-        pytest.fail("파이프라인이 전달한 요구사항 스냅샷을 다시 만들면 안 됩니다.")
-
-    monkeypatch.setattr(
-        "src.ai.response_parser.build_response_requirements",
-        fail_if_requirements_are_rebuilt,
-    )
-    requester = RecordingRequester(
-        [
-            provider_response(
-                """레거시 합성 표시 답변 [event:2026-08-02|합성 일정|중립 설명]
-[약속:2026-08-02T12:00:00+09:00|합성 약속|user|중립 근거] [joy]
-これは合成音声です。""",
-                mode=ResponseMode.LEGACY_TAGS,
-            )
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=requirements,
-        initial_mode=ResponseMode.LEGACY_TAGS,
-    )
-
-    assert result.payload[0] == "레거시 합성 표시 답변"
-    assert result.payload[1] == "joy"
-    assert result.payload[2] == "これは合成音声です。"
-    assert result.payload[3] == [
-        {
-            "date": "2026-08-02",
-            "title": "합성 일정",
-            "description": "중립 설명",
-        }
-    ]
+    assert result.payload[:3] == (REPLY, "joy", "これは合成音声です。")
+    assert result.payload[3] == [EVENT]
     assert result.payload[5] == [
         {
-            "trigger_at": "2026-08-02T12:00:00+09:00",
-            "title": "합성 약속",
+            "trigger_at": "2099-01-02T12:00:00+09:00",
+            "title": "모의 약속",
             "source": "user",
-            "source_excerpt": "중립 근거",
+            "source_excerpt": "표본",
         }
     ]
 
 
-def test_regeneration_refusal_remains_terminal_without_downgrade():
-    requester = RecordingRequester(
-        [
-            provider_response("synthetic-invalid-primary"),
-            provider_response(
-                valid_envelope_json(reply="채택하면 안 되는 거절 carrier"),
-                status=ResponseStatus.REFUSAL,
-            ),
-        ]
+def test_repair_preserves_visible_reply_bytes_and_requests_both_missing_fields_once():
+    original = "  모의 삼각형을  세었습니다.  "
+    request = RecordingRequester(
+        envelope_response(reply=original), repair_response(thought="세 꼭짓점", tts_text="Triangle")
     )
+    result = request.run(thought_and_tts_requirements())
 
-    with pytest.raises(ProviderRefusalError):
-        execute_final_response(
-            requester,
-            requirements=no_repair_requirements(),
-            mark_unsupported=requester.mark_unsupported,
-        )
+    assert result.payload[0].encode("utf-8") == original.strip().encode("utf-8")
+    assert (result.payload[2], result.payload[6]) == ("Triangle", "세 꼭짓점")
+    assert request.phases == ["primary", "repair"]
+    assert [a.mode for a in result.attempts] == [NATIVE, NATIVE]
+    repair = result.attempts[1]
+    assert repair.repair_fields == ("thought", "tts_text")
+    assert repair.preserved_reply == original.strip()
+    assert repair.expand_output_budget is False
+    assert result.metadata.repair_performed is True
 
-    assert [attempt.phase for attempt in requester.attempts] == [
-        "primary",
-        "regenerate",
-    ]
-    assert requester.marked_unsupported_modes == []
+
+@pytest.mark.parametrize(
+    ("requirements", "primary", "returned", "fields", "tts", "thought"),
+    [
+        (
+            make_requirements(require_thought=True),
+            {},
+            {"thought": "복구", "tts_text": "무시"},
+            ("thought",),
+            REPLY,
+            "복구",
+        ),
+        (
+            make_requirements(tts_language="ja", require_tts_text=True),
+            {},
+            {"thought": "무시", "tts_text": "音声"},
+            ("tts_text",),
+            "音声",
+            "",
+        ),
+        (
+            thought_and_tts_requirements(),
+            {"thought": "기존"},
+            {"thought": "교체 금지", "tts_text": "音声"},
+            ("tts_text",),
+            "音声",
+            "기존",
+        ),
+        (
+            thought_and_tts_requirements(),
+            {},
+            {"thought": "  복구  ", "tts_text": 123},
+            ("thought", "tts_text"),
+            None,
+            "복구",
+        ),
+        (
+            thought_and_tts_requirements(),
+            {"thought": "<think>비공개</think>", "tts_text": "[tts]音声[/tts]"},
+            {"thought": "[subconscious]복구[/subconscious]"},
+            ("thought",),
+            "音声",
+            "복구",
+        ),
+        (
+            thought_and_tts_requirements(),
+            {"thought": "[thought]기존[/thought]", "tts_text": "<think>비공개</think>"},
+            {"tts_text": "[tts]音声[/tts]"},
+            ("tts_text",),
+            "音声",
+            "기존",
+        ),
+    ],
+    ids=["thought-only", "tts-only", "keep-existing", "partial-repair", "hidden-thought", "hidden-tts"],
+)
+def test_repair_merges_only_valid_requested_fields(requirements, primary, returned, fields, tts, thought):
+    request = RecordingRequester(envelope_response(reply=REPLY, **primary), repair_response(**returned))
+    result = request.run(requirements)
+
+    assert request.phases == ["primary", "repair"]
+    assert result.attempts[1].repair_fields == fields
+    assert result.attempts[1].preserved_reply == REPLY
+    assert (result.payload[0], result.payload[2], result.payload[6]) == (REPLY, tts, thought)
+    assert result.metadata.repair_performed is True
+
+
+@pytest.mark.parametrize(
+    ("requirements", "primary"),
+    [
+        (make_requirements(), {}),
+        (make_requirements(require_tts_text=True), {}),
+        (thought_and_tts_requirements(), {"thought": "모의 관찰", "tts_text": "音声"}),
+    ],
+    ids=["disabled", "same-language-tts", "already-present"],
+)
+def test_repair_is_skipped_when_no_required_field_is_missing(requirements, primary):
+    request = RecordingRequester(envelope_response(**primary))
+    result = request.run(requirements)
+    assert request.phases == ["primary"]
+    assert result.metadata.repair_performed is False
 
 
 @pytest.mark.parametrize(
     "outcome",
     [
-        requests.Timeout("synthetic_regeneration_timeout"),
-        http_error(429),
-        http_error(503),
-    ],
-    ids=("timeout", "429", "5xx"),
-)
-def test_regeneration_transport_errors_propagate_without_downgrade(outcome):
-    requester = RecordingRequester(
-        [
-            provider_response("synthetic-invalid-primary"),
-            outcome,
-        ]
-    )
-
-    with pytest.raises(type(outcome)) as caught:
-        execute_final_response(
-            requester,
-            requirements=no_repair_requirements(),
-            mark_unsupported=requester.mark_unsupported,
-        )
-
-    assert caught.value is outcome
-    assert [attempt.phase for attempt in requester.attempts] == [
-        "primary",
-        "regenerate",
-    ]
-    assert requester.marked_unsupported_modes == []
-
-
-def test_downgrade_during_regeneration_does_not_reset_global_budget():
-    unused_fourth_response = provider_response(
-        "사용하면 안 되는 네 번째 합성 답변 [normal]",
-        mode=ResponseMode.LEGACY_TAGS,
-    )
-    requester = RecordingRequester(
-        [
-            provider_response("synthetic-invalid-primary"),
-            structured_unsupported(),
-            provider_response("", mode=ResponseMode.LEGACY_TAGS),
-            unused_fourth_response,
-        ]
-    )
-
-    with pytest.raises(InvalidFinalResponseError):
-        execute_final_response(
-            requester,
-            requirements=no_repair_requirements(),
-            mark_unsupported=requester.mark_unsupported,
-        )
-
-    assert [(attempt.phase, attempt.mode) for attempt in requester.attempts] == [
-        ("primary", ResponseMode.JSON_SCHEMA),
-        ("regenerate", ResponseMode.JSON_SCHEMA),
-        ("regenerate", ResponseMode.LEGACY_TAGS),
-    ]
-    assert requester.outcomes == [unused_fourth_response]
-    assert requester.marked_unsupported_modes == [ResponseMode.JSON_SCHEMA]
-
-def test_missing_thought_and_tts_use_one_repair_and_preserve_reply_bytes():
-    original = "  내부 공백과 합성 문자를  보존하는 답변  "
-    normalized_original = original.strip()
-    requester = RecordingRequester(
-        [
-            provider_response(valid_envelope_json(reply=original)),
-            provider_response(
-                json.dumps(
-                    {
-                        "thought": "짧은 합성 내면 반응",
-                        "tts_text": "Synthetic translated speech",
-                    },
-                    ensure_ascii=False,
-                )
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=thought_and_tts_requirements(),
-    )
-
-    assert result.payload[0].encode("utf-8") == normalized_original.encode("utf-8")
-    assert result.payload[2] == "Synthetic translated speech"
-    assert result.payload[6] == "짧은 합성 내면 반응"
-    assert [(item.phase, item.mode) for item in requester.attempts] == [
-        ("primary", ResponseMode.JSON_SCHEMA),
-        ("repair", ResponseMode.JSON_SCHEMA),
-    ]
-    repair_attempt = requester.attempts[1]
-    assert repair_attempt.repair_fields == ("thought", "tts_text")
-    assert repair_attempt.preserved_reply == normalized_original
-    assert repair_attempt.expand_output_budget is False
-    assert result.attempts == tuple(requester.attempts)
-    assert result.metadata.repair_performed is True
-
-
-@pytest.mark.parametrize(
-    ("requirements", "repair_payload", "expected_fields", "expected_tts", "expected_thought"),
-    [
-        (
-            make_requirements(require_thought=True),
-            {"thought": "회수할 합성 생각", "tts_text": "무시할 합성 음성"},
-            ("thought",),
-            "중립 합성 답변",
-            "회수할 합성 생각",
-        ),
-        (
-            make_requirements(tts_language="ja", require_tts_text=True),
-            {"thought": "무시할 합성 생각", "tts_text": "Recovered speech"},
-            ("tts_text",),
-            "Recovered speech",
-            "",
-        ),
-    ],
-    ids=("thought-only", "tts-only"),
-)
-def test_repair_requests_and_merges_only_missing_fields(
-    requirements,
-    repair_payload,
-    expected_fields,
-    expected_tts,
-    expected_thought,
-):
-    requester = RecordingRequester(
-        [
-            provider_response(valid_envelope_json()),
-            provider_response(json.dumps(repair_payload, ensure_ascii=False)),
-        ]
-    )
-
-    result = execute_final_response(requester, requirements=requirements)
-
-    assert requester.attempts[1].repair_fields == expected_fields
-    assert result.payload[2] == expected_tts
-    assert result.payload[6] == expected_thought
-
-
-@pytest.mark.parametrize(
-    ("requirements", "primary_overrides"),
-    [
-        (make_requirements(), {}),
-        (make_requirements(require_tts_text=True), {}),
-        (
-            thought_and_tts_requirements(),
-            {"thought": "이미 있는 합성 생각", "tts_text": "Existing speech"},
-        ),
-    ],
-    ids=("disabled", "same-language-tts", "already-present"),
-)
-def test_repair_is_not_requested_when_optional_fields_are_not_missing(
-    requirements,
-    primary_overrides,
-):
-    unused = RuntimeError("synthetic-unused-repair")
-    requester = RecordingRequester(
-        [provider_response(valid_envelope_json(**primary_overrides)), unused]
-    )
-
-    result = execute_final_response(requester, requirements=requirements)
-
-    assert len(requester.attempts) == 1
-    assert requester.outcomes == [unused]
-    assert result.metadata.repair_performed is False
-
-
-def test_repair_cannot_overwrite_an_existing_optional_field():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(thought="보존할 합성 생각", tts_text="")
-            ),
-            provider_response(
-                json.dumps(
-                    {
-                        "thought": "무시할 대체 생각",
-                        "tts_text": "Recovered speech",
-                    },
-                    ensure_ascii=False,
-                )
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=thought_and_tts_requirements(),
-    )
-
-    assert requester.attempts[1].repair_fields == ("tts_text",)
-    assert result.payload[2] == "Recovered speech"
-    assert result.payload[6] == "보존할 합성 생각"
-
-
-def test_repair_salvages_only_each_valid_requested_field():
-    requester = RecordingRequester(
-        [
-            provider_response(valid_envelope_json()),
-            provider_response(
-                json.dumps(
-                    {"thought": "  회수할 합성 생각  ", "tts_text": 123},
-                    ensure_ascii=False,
-                )
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=thought_and_tts_requirements(),
-    )
-
-    assert result.payload[2] is None
-    assert result.payload[6] == "회수할 합성 생각"
-    assert result.metadata.repair_performed is True
-
-
-@pytest.mark.parametrize(
-    "repair_outcome",
-    [
-        requests.Timeout("synthetic_repair_timeout"),
-        provider_response(
-            json.dumps({"thought": "채택하면 안 되는 합성 생각"}),
-            status=ResponseStatus.REFUSAL,
-        ),
-        provider_response(
-            json.dumps({"thought": "채택하면 안 되는 합성 생각"}),
-            status=ResponseStatus.INCOMPLETE,
-            finish_reason="content_filter",
-        ),
+        requests.Timeout(),
+        provider_response(repair_json(thought="무시"), status=ResponseStatus.REFUSAL),
+        incomplete("content_filter", repair_json(thought="무시")),
         provider_response("", status=ResponseStatus.EMPTY),
-        provider_response("synthetic-malformed-repair"),
-        provider_response(
-            "[subconscious]잘못된 모드[/subconscious]",
-            mode=ResponseMode.LEGACY_TAGS,
-        ),
+        provider_response("not-json"),
+        legacy_response("[subconscious]무시[/subconscious]"),
         structured_unsupported(),
         http_error(503),
         RuntimeError("synthetic_repair_error"),
     ],
-    ids=(
+    ids=[
         "timeout",
         "refusal",
         "content-filter",
@@ -949,72 +456,44 @@ def test_repair_salvages_only_each_valid_requested_field():
         "unsupported",
         "http-error",
         "exception",
-    ),
+    ],
 )
-def test_invalid_repair_returns_primary_without_retry_downgrade_or_cache_mark(
-    repair_outcome,
-):
-    original = "복구 오류에도 유지할 합성 답변"
-    unused = provider_response(json.dumps({"thought": "사용 금지 합성 생각"}))
-    requester = RecordingRequester(
-        [provider_response(valid_envelope_json(reply=original)), repair_outcome, unused]
-    )
+def test_failed_repair_preserves_primary_and_side_effects_without_retry_or_downgrade(outcome):
+    unused = repair_response(thought="추가 호출 금지")
+    request = RecordingRequester(envelope_response(reply=REPLY, events=[EVENT]), outcome, unused)
+    result = request.run(replace(thought_and_tts_requirements(), enable_events=True))
 
-    result = execute_final_response(
-        requester,
-        requirements=thought_and_tts_requirements(),
-        mark_unsupported=requester.mark_unsupported,
-    )
-
-    assert result.payload[0] == original
-    assert result.payload[2] is None
-    assert result.payload[6] == ""
-    assert [item.phase for item in requester.attempts] == ["primary", "repair"]
+    assert (result.payload[0], result.payload[2], result.payload[6]) == (REPLY, None, "")
+    assert result.payload[3] == [EVENT]
+    assert request.phases == ["primary", "repair"]
     assert result.metadata.repair_performed is True
-    assert requester.marked_unsupported_modes == []
-    assert requester.outcomes == [unused]
+    assert request.marked_unsupported_modes == []
+    assert request.outcomes == [unused]
 
 
 @pytest.mark.parametrize(
     "outcome",
     [KeyboardInterrupt(), SystemExit(), GeneratorExit(), MemoryError()],
-    ids=("keyboard-interrupt", "system-exit", "generator-exit", "memory-error"),
+    ids=["keyboard-interrupt", "system-exit", "generator-exit", "memory-error"],
 )
 def test_repair_does_not_swallow_process_control_or_memory_errors(outcome):
-    requester = RecordingRequester(
-        [provider_response(valid_envelope_json()), outcome]
-    )
-
+    request = RecordingRequester(envelope_response(), outcome)
     with pytest.raises(type(outcome)) as caught:
-        execute_final_response(
-            requester,
-            requirements=thought_and_tts_requirements(),
-        )
-
+        request.run(thought_and_tts_requirements())
     assert caught.value is outcome
-    assert [item.phase for item in requester.attempts] == ["primary", "repair"]
+    assert request.phases == ["primary", "repair"]
 
 
 def test_repair_decoder_programming_errors_are_not_hidden(monkeypatch):
-    requester = RecordingRequester(
-        [
-            provider_response(valid_envelope_json()),
-            provider_response(json.dumps({"thought": "합성 생각"})),
-        ]
-    )
-    error = RuntimeError("synthetic-decoder-programming-error")
+    error = RuntimeError("synthetic-decoder-error")
 
-    def raise_error(*_args, **_kwargs):
+    def raise_error(*args, **kwargs):
         raise error
 
     monkeypatch.setattr(response_pipeline, "decode_response_repair", raise_error)
-
+    request = RecordingRequester(envelope_response(), repair_response(thought="복구"))
     with pytest.raises(RuntimeError) as caught:
-        execute_final_response(
-            requester,
-            requirements=thought_and_tts_requirements(),
-        )
-
+        request.run(thought_and_tts_requirements())
     assert caught.value is error
 
 
@@ -1024,672 +503,283 @@ def test_repair_ignores_reply_and_all_state_changing_fields():
         tts_language="ja",
         require_tts_text=True,
         allowed_emotions=("normal", "smile"),
-    )
-    original = "상태를 보존할 합성 답변"
-    repair = json.dumps(
-        {
-            "reply": "무시할 대체 답변",
-            "emotion": "smile",
-            "tts_text": "Adopted synthetic speech",
-            "events": ["무시할 합성 일정"],
-            "analysis": {"user_intent": "무시할 합성 분석"},
-            "promises": ["무시할 합성 약속"],
-            "thought": "채택할 합성 생각",
-            "goal_update": {"action": "create"},
-            "proactive_conversations": ["무시할 합성 후속"],
-            "gesture": "nod",
-        },
-        ensure_ascii=False,
-    )
-    requester = RecordingRequester(
-        [
-            provider_response(valid_envelope_json(reply=original)),
-            provider_response(repair),
-        ]
-    )
-
-    result = execute_final_response(requester, requirements=requirements)
-
-    assert result.payload == (
-        original,
-        "normal",
-        "Adopted synthetic speech",
-        [],
-        {},
-        [],
-        "채택할 합성 생각",
-        {},
-        [],
-        "",
-        None,
-    )
-
-
-def test_failed_repair_preserves_primary_side_effects():
-    event = {
-        "date": "2099-01-02",
-        "title": "보존할 합성 일정",
-        "description": "중립 설명",
-    }
-    requester = RecordingRequester(
-        [
-            provider_response(valid_envelope_json(events=[event])),
-            requests.Timeout("synthetic_repair_timeout_with_state"),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=make_requirements(require_thought=True, enable_events=True),
-    )
-
-    assert result.payload[3] == [event]
-    assert result.payload[6] == ""
-    assert result.metadata.repair_performed is True
-
-
-def test_successful_regeneration_repairs_once_in_the_successful_mode():
-    requester = RecordingRequester(
-        [
-            provider_response("synthetic-invalid-primary"),
-            provider_response(valid_envelope_json(reply="재생성된 합성 답변")),
-            provider_response(
-                json.dumps(
-                    {"thought": "재생성 뒤 합성 생각", "tts_text": "Regenerated speech"},
-                    ensure_ascii=False,
-                )
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=thought_and_tts_requirements(),
-    )
-
-    assert [(item.phase, item.mode) for item in requester.attempts] == [
-        ("primary", ResponseMode.JSON_SCHEMA),
-        ("regenerate", ResponseMode.JSON_SCHEMA),
-        ("repair", ResponseMode.JSON_SCHEMA),
-    ]
-    assert result.payload[0] == "재생성된 합성 답변"
-    assert result.payload[6] == "재생성 뒤 합성 생각"
-
-
-def test_successful_legacy_downgrade_repairs_once_in_legacy_mode():
-    requester = RecordingRequester(
-        [
-            structured_unsupported(),
-            provider_response(
-                "레거시 합성 답변 [normal]",
-                mode=ResponseMode.LEGACY_TAGS,
-            ),
-            provider_response(
-                """[subconscious]레거시 합성 생각[/subconscious]
-[tts]Legacy synthetic speech[/tts]""",
-                mode=ResponseMode.LEGACY_TAGS,
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=thought_and_tts_requirements(),
-        mark_unsupported=requester.mark_unsupported,
-    )
-
-    assert [(item.phase, item.mode) for item in requester.attempts] == [
-        ("primary", ResponseMode.JSON_SCHEMA),
-        ("primary", ResponseMode.LEGACY_TAGS),
-        ("repair", ResponseMode.LEGACY_TAGS),
-    ]
-    assert result.payload[0] == "레거시 합성 답변"
-    assert result.payload[2] == "Legacy synthetic speech"
-    assert result.payload[6] == "레거시 합성 생각"
-    assert result.metadata.response_mode == "legacy_tags"
-    assert requester.marked_unsupported_modes == [ResponseMode.JSON_SCHEMA]
-
-
-def test_response_attempt_has_no_conversation_context_payload_fields():
-    assert set(ResponseAttempt.__dataclass_fields__) == {
-        "phase",
-        "mode",
-        "repair_fields",
-        "preserved_reply",
-        "expand_output_budget",
-        "policy_error_code",
-    }
-
-
-def _mood_analysis(*, risk="none", stance="cooperative", relation_category="none"):
-    return {
-        "event": {
-            "kind": "neutral",
-            "target_scope": "unknown",
-            "relation_category": relation_category,
-            "intensity": 0,
-            "clarity": "ambiguous",
-            "certainty": "low",
-            "controllability": "low",
-            "repair_signal": "none",
-        },
-        "risk_class": risk,
-        "proposed_stance": stance,
-    }
-
-
-def _mood_requirements(**overrides):
-    return make_requirements(
-        enable_analysis=True,
-        enable_mood=True,
         enable_mood_analysis=True,
-        **overrides,
     )
-
-
-def test_null_mood_analysis_skips_snapshot_and_preview_callbacks():
-    requester = RecordingRequester(
-        [provider_response(valid_envelope_json(reply="Synthetic neutral reply."))]
+    promise = {**INVALID_PROMISE, "trigger_at": "2099-01-02T12:00:00+09:00"}
+    goal = {
+        "action": "create",
+        "type": "short_term",
+        "id": "",
+        "title": "표본",
+        "reason": "검토",
+        "completion_reason": "",
+    }
+    follow_up = {
+        "trigger_at": promise["trigger_at"],
+        "title": "점검",
+        "generation_prompt": "표본을 센다.",
+        "source_excerpt": "합성 근거",
+        "reason": "검토",
+        "cooldown_key": "synthetic",
+    }
+    repair = repair_response(
+        reply="교체 금지",
+        emotion="smile",
+        tts_text="音声",
+        thought="복구",
+        events=[EVENT],
+        analysis={"user_intent": "교체 금지"},
+        promises=[promise],
+        goal_update=goal,
+        proactive_conversations=[follow_up],
+        gesture="nod",
+        mood_analysis=mood_analysis(),
     )
-    calls = []
+    result = RecordingRequester(envelope_response(reply=REPLY), repair).run(requirements)
 
-    result = execute_final_response(
-        requester,
-        requirements=no_repair_requirements(),
-        mood_snapshot_provider=lambda: calls.append("snapshot") or {},
-        mood_preview=lambda analysis: calls.append(("preview", analysis)) or {},
+    assert result.payload == (REPLY, "normal", "音声", [], {}, [], "복구", {}, [], "", None)
+
+
+@pytest.mark.parametrize(
+    ("first", "primary", "repair", "mode", "phase", "marks"),
+    [
+        (
+            provider_response("not-json"),
+            envelope_response(reply=REPLY),
+            repair_response(thought="복구", tts_text="音声"),
+            NATIVE,
+            "regenerate",
+            [],
+        ),
+        (
+            structured_unsupported(),
+            legacy_response(f"{REPLY} [normal]"),
+            legacy_response("[subconscious]복구[/subconscious]\n[tts]音声[/tts]"),
+            LEGACY,
+            "primary",
+            [NATIVE],
+        ),
+    ],
+    ids=["regeneration", "legacy-downgrade"],
+)
+def test_successful_regeneration_or_downgrade_repairs_once_in_the_successful_mode(
+    first, primary, repair, mode, phase, marks
+):
+    request = RecordingRequester(first, primary, repair)
+    result = request.run(thought_and_tts_requirements())
+
+    assert request.phases == ["primary", phase, "repair"]
+    assert [a.mode for a in result.attempts] == [NATIVE, mode, mode]
+    assert (result.payload[0], result.payload[2], result.payload[6]) == (REPLY, "音声", "복구")
+    assert result.metadata.response_mode == mode.value
+    assert request.marked_unsupported_modes == marks
+
+
+def mood_requirements(**overrides):
+    return make_requirements(enable_analysis=True, enable_mood=True, enable_mood_analysis=True, **overrides)
+
+
+def mood_response(risk, stance, **fields):
+    return envelope_response(mood_analysis=mood_analysis(risk=risk, stance=stance), **fields)
+
+
+def test_null_mood_analysis_skips_preview_and_snapshot():
+    def unexpected(*args):
+        pytest.fail("감정 분석이 없는 응답에 감정 상태를 조회했습니다.")
+
+    request = RecordingRequester(envelope_response(reply=REPLY))
+    result = request.run(mood_preview=unexpected, mood_snapshot_provider=unexpected)
+    assert request.phases == ["primary"]
+    assert result.payload[0] == REPLY
+
+
+@pytest.mark.parametrize(
+    "analysis",
+    [
+        mood_analysis(risk="none", stance="distance"),
+        mood_analysis(risk="concern", stance="distance"),
+        {"event": {}},
+    ],
+    ids=["none", "concern", "invalid"],
+)
+def test_nonurgent_policy_preserves_first_visible_reply_and_accessory_fields(analysis):
+    request = RecordingRequester(
+        envelope_response(reply=REPLY, mood_analysis=analysis, tts_text="Triangle", thought="표본"),
+        mood_response(
+            "none", "cooperative", reply="두 번째 모의 응답", tts_text="Square", thought="다른 표본"
+        ),
     )
+    result = request.run(mood_requirements(tts_language="en", require_tts_text=True, require_thought=True))
 
-    assert result.payload[0] == "Synthetic neutral reply."
-    assert calls == []
-    assert [attempt.phase for attempt in result.attempts] == ["primary"]
-
-
-@pytest.mark.parametrize("analysis", [
-    _mood_analysis(risk="none", stance="distance"),
-    _mood_analysis(risk="concern", stance="distance"),
-    {"event": {}},
-], ids=["none", "concern", "invalid"])
-def test_mood_metadata_preserves_complete_first_response_in_one_call(analysis):
-    fields = {"tts_text": "Three squares.", "thought": "도형을 세었다."}
-    requester = RecordingRequester(
-        [
-            provider_response(valid_envelope_json(reply="네모 세 개입니다.", mood_analysis=analysis, **fields)),
-            provider_response(valid_envelope_json(reply="다른 모의 답변입니다.", mood_analysis=_mood_analysis(), **fields)),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=_mood_requirements(tts_language="en", require_tts_text=True, require_thought=True),
-    )
-
-    assert [attempt.phase for attempt in requester.attempts] == ["primary"]
-    assert result.payload[0] == "네모 세 개입니다."
-    assert (result.payload[2], result.payload[6]) == (fields["tts_text"], fields["thought"])
+    assert request.phases == ["primary"]
+    assert (result.payload[0], result.payload[2], result.payload[6]) == (REPLY, "Triangle", "표본")
     expected = {**analysis, "proposed_stance": "cooperative"} if "risk_class" in analysis else None
     assert result.payload[10] == expected
     assert result.metadata.repair_performed is False
 
 
-def test_preview_takes_precedence_and_allows_boundary_for_new_rupture():
-    analysis = _mood_analysis(stance="boundary", relation_category="boundary_violation")
-    requester = RecordingRequester(
-        [provider_response(valid_envelope_json(mood_analysis=analysis))]
-    )
+RUPTURE = {
+    "background": {"energy": 0.0},
+    "ruptures": [{"repair_stage": "open", "severity": 0.7, "heat": 0.1}],
+}
+
+
+@pytest.mark.parametrize(
+    ("preview_result", "reads_snapshot", "expected_stance"),
+    [
+        (RUPTURE, False, "boundary"),
+        ({}, False, "cooperative"),
+        (RuntimeError("synthetic"), True, "boundary"),
+        ([], True, "boundary"),
+    ],
+    ids=["new-rupture", "valid-empty", "preview-error", "wrong-type"],
+)
+def test_policy_prefers_preview_and_reads_current_snapshot_only_if_preview_fails(
+    preview_result,
+    reads_snapshot,
+    expected_stance,
+):
+    analysis = mood_analysis(stance="boundary", relation="boundary_violation")
+    request = RecordingRequester(envelope_response(mood_analysis=analysis))
     calls = []
 
-    result = execute_final_response(
-        requester,
-        requirements=_mood_requirements(),
-        mood_snapshot_provider=lambda: calls.append("snapshot") or {},
-        mood_preview=lambda value: calls.append(value) or {
-            "background": {"energy": 0.0},
-            "ruptures": [
-                {"repair_stage": "open", "severity": 0.6, "heat": 0.2}
+    def preview(value):
+        calls.append(value)
+        if isinstance(preview_result, BaseException):
+            raise preview_result
+        return preview_result
+
+    def snapshot():
+        calls.append("snapshot")
+        return RUPTURE
+
+    result = request.run(mood_requirements(), mood_preview=preview, mood_snapshot_provider=snapshot)
+    assert result.payload[10]["proposed_stance"] == expected_stance
+    assert calls == ([analysis, "snapshot"] if reads_snapshot else [analysis])
+    assert request.phases == ["primary"]
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "phases", "budgets", "expect_footer"),
+    [
+        (
+            [
+                provider_response("not-json"),
+                mood_response("urgent", "distance"),
+                mood_response("urgent", "cooperative", reply=REPLY),
             ],
-        },
-    )
+            ["primary", "regenerate", "policy_regenerate"],
+            [False, False, False],
+            True,
+        ),
+        (
+            [
+                mood_response("urgent", "distance"),
+                provider_response("not-json"),
+                mood_response("concern", "distance", reply=REPLY),
+            ],
+            ["primary", "policy_regenerate", "regenerate"],
+            [False, False, False],
+            False,
+        ),
+        (
+            [
+                incomplete("max_tokens"),
+                mood_response("urgent", "distance"),
+                mood_response("urgent", "cooperative", reply=REPLY),
+            ],
+            ["primary", "regenerate", "policy_regenerate"],
+            [False, True, True],
+            True,
+        ),
+        (
+            [mood_response("urgent", "distance"), mood_response("urgent", "cooperative", reply=REPLY)],
+            ["primary", "policy_regenerate"],
+            [False, False],
+            True,
+        ),
+        (
+            [
+                mood_response("urgent", "distance"),
+                incomplete("max_tokens"),
+                mood_response("urgent", "cooperative", reply=REPLY),
+            ],
+            ["primary", "policy_regenerate", "regenerate"],
+            [False, False, True],
+            True,
+        ),
+    ],
+    ids=[
+        "schema-then-policy",
+        "policy-then-schema",
+        "length-then-policy",
+        "policy-only",
+        "policy-then-length",
+    ],
+)
+def test_schema_and_urgent_policy_have_independent_retry_budgets(outcomes, phases, budgets, expect_footer):
+    request = RecordingRequester(*outcomes)
+    result = request.run(mood_requirements(response_language="en"), mood_snapshot_provider=lambda: {})
 
-    assert result.payload[10]["proposed_stance"] == "boundary"
-    assert calls == [analysis]
-    assert [attempt.phase for attempt in result.attempts] == ["primary"]
-
-
-def test_empty_mapping_preview_is_valid_and_does_not_read_current_snapshot():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(stance="cooperative"))
-            )
-        ]
-    )
-    calls = []
-
-    execute_final_response(
-        requester,
-        requirements=_mood_requirements(),
-        mood_snapshot_provider=lambda: calls.append("snapshot") or {},
-        mood_preview=lambda _analysis: calls.append("preview") or {},
-    )
-
-    assert calls == ["preview"]
-
-
-@pytest.mark.parametrize("bad_preview", [RuntimeError("synthetic"), []])
-def test_invalid_preview_falls_back_to_current_snapshot(bad_preview):
-    requester = RecordingRequester(
-        [provider_response(valid_envelope_json(mood_analysis=_mood_analysis(stance="boundary")))]
-    )
-    snapshot = {
-        "background": {"energy": 0.0},
-        "ruptures": [{"repair_stage": "open", "severity": 0.7, "heat": 0.1}],
-    }
-    calls = []
-
-    def preview(_analysis):
-        calls.append("preview")
-        if isinstance(bad_preview, BaseException):
-            raise bad_preview
-        return bad_preview
-
-    result = execute_final_response(
-        requester,
-        requirements=_mood_requirements(),
-        mood_snapshot_provider=lambda: calls.append("snapshot") or snapshot,
-        mood_preview=preview,
-    )
-
-    assert result.payload[10]["proposed_stance"] == "boundary"
-    assert calls == ["preview", "snapshot"]
-
-
-def test_schema_and_policy_regeneration_budgets_are_independent():
-    requester = RecordingRequester(
-        [
-            provider_response("not-json"),
-            provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="distance"))
-            ),
-            provider_response(
-                valid_envelope_json(
-                    reply="Synthetic policy retry reply.",
-                    mood_analysis=_mood_analysis(risk="urgent", stance="cooperative"),
-                )
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=_mood_requirements(),
-        mood_snapshot_provider=lambda: {},
-    )
-
-    assert [attempt.phase for attempt in result.attempts] == [
-        "primary",
-        "regenerate",
-        "policy_regenerate",
+    assert request.phases == phases
+    assert [a.expand_output_budget for a in result.attempts] == budgets
+    assert [a.policy_error_code for a in result.attempts] == [
+        "mood_stance_safety_not_allowed" if phase == "policy_regenerate" else "" for phase in phases
     ]
-    assert result.payload[0].startswith("Synthetic policy retry reply.")
-
-
-def test_policy_retry_schema_failure_can_use_remaining_schema_budget_once():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="distance"))
-            ),
-            provider_response("not-json"),
-            provider_response(
-                valid_envelope_json(
-                    reply="Synthetic schema recovery reply.",
-                    mood_analysis=_mood_analysis(risk="concern", stance="distance"),
-                )
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=_mood_requirements(),
-        mood_snapshot_provider=lambda: {},
-    )
-
-    assert [attempt.phase for attempt in result.attempts] == [
-        "primary",
-        "policy_regenerate",
-        "regenerate",
-    ]
-    assert [attempt.policy_error_code for attempt in result.attempts] == [
-        "",
-        "mood_stance_safety_not_allowed",
-        "",
-    ]
-    assert result.payload[0] == "Synthetic schema recovery reply."
     assert result.payload[10]["proposed_stance"] == "cooperative"
+    if expect_footer:
+        assert result.payload[0].startswith(REPLY)
+        assert "currently safe" in result.payload[0]
+    else:
+        assert result.payload[0] == REPLY
 
 
-def test_urgent_footer_survives_missing_field_repair():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(
-                    reply="Synthetic urgent reply.",
-                    thought="",
-                    mood_analysis=_mood_analysis(risk="urgent", stance="cooperative"),
-                )
-            ),
-            provider_response(json.dumps({"thought": "Synthetic public reaction."})),
-        ]
+@pytest.mark.parametrize(
+    "same_language_tts", [False, True], ids=["no-translation-requested", "same-language-speech"]
+)
+def test_urgent_footer_and_synchronized_tts_survive_thought_repair(same_language_tts):
+    request = RecordingRequester(
+        mood_response("urgent", "cooperative", reply=REPLY, tts_text="synthetic-stale"),
+        repair_response(thought="표본"),
     )
-
-    result = execute_final_response(
-        requester,
-        requirements=_mood_requirements(
+    result = request.run(
+        mood_requirements(
+            response_language="en",
+            tts_language="en" if same_language_tts else "ko",
+            require_tts_text=same_language_tts,
             require_thought=True,
-            response_language="en",
-        ),
-        mood_snapshot_provider=lambda: {},
+        )
     )
 
-    assert [attempt.phase for attempt in result.attempts] == ["primary", "repair"]
-    assert "Synthetic urgent reply." in result.payload[0]
+    assert request.phases == ["primary", "repair"]
+    assert result.payload[0].startswith(REPLY)
     assert "currently safe" in result.payload[0]
-    assert result.payload[6] == "Synthetic public reaction."
+    assert result.payload[2] == (result.payload[0] if same_language_tts else None)
+    assert "synthetic-stale" not in result.payload
+    assert result.payload[6] == "표본"
 
 
-def test_same_language_urgent_reply_keeps_tts_exactly_synchronized_through_thought_repair():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(
-                    reply="Synthetic urgent source reply.",
-                    tts_text="Synthetic stale speech.",
-                    thought="",
-                    mood_analysis=_mood_analysis(risk="urgent", stance="cooperative"),
-                )
-            ),
-            provider_response(json.dumps({"thought": "Synthetic repaired reaction."})),
-        ]
+@pytest.mark.parametrize(
+    ("stance", "repair", "expected_tts"),
+    [
+        ("decline", repair_response(tts_text="安全な音声"), "安全な音声"),
+        ("distance", RuntimeError("synthetic repair failure"), None),
+    ],
+    ids=["repaired", "failed-repair"],
+)
+def test_urgent_fallback_repairs_translation_only_for_the_new_visible_reply(stance, repair, expected_tts):
+    stale = "synthetic discarded translation"
+    request = RecordingRequester(
+        mood_response("urgent", stance, reply="synthetic first draft", tts_text=stale),
+        mood_response("urgent", stance, reply="synthetic second draft", tts_text=stale),
+        repair,
     )
+    result = request.run(mood_requirements(response_language="en", tts_language="ja", require_tts_text=True))
 
-    result = execute_final_response(
-        requester,
-        requirements=_mood_requirements(
-            response_language="en",
-            tts_language="en",
-            require_tts_text=True,
-            require_thought=True,
-        ),
-        mood_snapshot_provider=lambda: {},
-    )
-
-    assert [attempt.phase for attempt in result.attempts] == ["primary", "repair"]
-    assert result.payload[2] == result.payload[0]
-    assert "currently safe" in result.payload[2]
-    assert "Synthetic stale speech." not in result.payload[2]
-    assert result.payload[6] == "Synthetic repaired reaction."
-
-
-def test_cross_language_urgent_fallback_repairs_only_the_new_safety_reply():
-    stale_tts = "Synthetic stale unsafe translation."
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(
-                    reply="First unsafe reply.",
-                    tts_text=stale_tts,
-                    mood_analysis=_mood_analysis(risk="urgent", stance="decline"),
-                )
-            ),
-            provider_response(
-                valid_envelope_json(
-                    reply="Second unsafe reply.",
-                    tts_text=stale_tts,
-                    mood_analysis=_mood_analysis(risk="urgent", stance="decline"),
-                )
-            ),
-            provider_response(json.dumps({"tts_text": "Synthetic safe translated speech."})),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=_mood_requirements(
-            response_language="en",
-            tts_language="ja",
-            require_tts_text=True,
-        ),
-        mood_snapshot_provider=lambda: {},
-    )
-
-    assert [attempt.phase for attempt in result.attempts] == [
-        "primary",
-        "policy_regenerate",
-        "repair",
-    ]
-    assert result.payload[0] != "Second unsafe reply."
+    assert request.phases == ["primary", "policy_regenerate", "repair"]
+    assert result.attempts[-1].repair_fields == ("tts_text",)
+    assert result.attempts[-1].preserved_reply == result.payload[0]
+    assert "synthetic second draft" not in result.payload[0]
     assert "currently safe" in result.payload[0]
-    assert result.payload[2] == "Synthetic safe translated speech."
-    assert stale_tts not in result.payload
-
-
-def test_cross_language_urgent_fallback_never_keeps_stale_tts_when_repair_fails():
-    stale_tts = "Synthetic stale unsafe translation."
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(
-                    tts_text=stale_tts,
-                    mood_analysis=_mood_analysis(risk="urgent", stance="distance"),
-                )
-            ),
-            provider_response(
-                valid_envelope_json(
-                    tts_text=stale_tts,
-                    mood_analysis=_mood_analysis(risk="urgent", stance="distance"),
-                )
-            ),
-            RuntimeError("synthetic repair failure"),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=_mood_requirements(
-            response_language="en",
-            tts_language="ja",
-            require_tts_text=True,
-        ),
-        mood_snapshot_provider=lambda: {},
-    )
-
-    assert result.payload[2] is None
-    assert stale_tts not in result.payload
-
-
-def test_expanded_schema_budget_is_preserved_for_following_policy_regeneration():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                "truncated",
-                status=ResponseStatus.INCOMPLETE,
-                finish_reason="max_tokens",
-            ),
-            provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="distance"))
-            ),
-            provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="cooperative"))
-            ),
-        ]
-    )
-
-    execute_final_response(
-        requester,
-        requirements=_mood_requirements(),
-        mood_snapshot_provider=lambda: {},
-    )
-
-    assert [attempt.phase for attempt in requester.attempts] == [
-        "primary",
-        "regenerate",
-        "policy_regenerate",
-    ]
-    assert [attempt.expand_output_budget for attempt in requester.attempts] == [
-        False,
-        True,
-        True,
-    ]
-
-
-def test_primary_policy_regeneration_does_not_expand_output_budget():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="distance"))
-            ),
-            provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="cooperative"))
-            ),
-        ]
-    )
-
-    execute_final_response(
-        requester,
-        requirements=_mood_requirements(),
-        mood_snapshot_provider=lambda: {},
-    )
-
-    assert [attempt.expand_output_budget for attempt in requester.attempts] == [
-        False,
-        False,
-    ]
-
-
-def test_policy_retry_length_failure_expands_following_schema_regeneration():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="distance"))
-            ),
-            provider_response(
-                "truncated",
-                status=ResponseStatus.INCOMPLETE,
-                finish_reason="max_tokens",
-            ),
-            provider_response(
-                valid_envelope_json(mood_analysis=_mood_analysis(risk="urgent", stance="cooperative"))
-            ),
-        ]
-    )
-
-    execute_final_response(
-        requester,
-        requirements=_mood_requirements(),
-        mood_snapshot_provider=lambda: {},
-    )
-
-    assert [attempt.phase for attempt in requester.attempts] == [
-        "primary",
-        "policy_regenerate",
-        "regenerate",
-    ]
-    assert [attempt.expand_output_budget for attempt in requester.attempts] == [
-        False,
-        False,
-        True,
-    ]
-
-
-def test_control_only_native_reply_uses_the_single_regeneration_budget():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(
-                    reply="[subconscious]Hidden synthetic reaction[/subconscious]"
-                )
-            ),
-            provider_response(
-                valid_envelope_json(reply="Visible regenerated synthetic reply")
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=no_repair_requirements(),
-    )
-
-    assert [attempt.phase for attempt in requester.attempts] == [
-        "primary",
-        "regenerate",
-    ]
-    assert result.payload[0] == "Visible regenerated synthetic reply"
-
-
-def test_sanitized_empty_thought_repairs_once_and_strips_repair_wrapper():
-    reply = "Preserved synthetic reply"
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(
-                    reply=reply,
-                    thought="<think>Hidden synthetic reasoning</think>",
-                    tts_text="[tts]Synthetic translated speech[/tts]",
-                )
-            ),
-            provider_response(
-                json.dumps(
-                    {
-                        "thought": (
-                            "[subconscious]Recovered public synthetic reaction"
-                            "[/subconscious]"
-                        )
-                    }
-                )
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=thought_and_tts_requirements(),
-    )
-
-    assert [attempt.phase for attempt in requester.attempts] == ["primary", "repair"]
-    assert requester.attempts[1].repair_fields == ("thought",)
-    assert requester.attempts[1].preserved_reply == reply
-    assert result.payload[0] == reply
-    assert result.payload[2] == "Synthetic translated speech"
-    assert result.payload[6] == "Recovered public synthetic reaction"
-
-
-def test_sanitized_empty_tts_repairs_once_and_never_keeps_wrapper_tags():
-    requester = RecordingRequester(
-        [
-            provider_response(
-                valid_envelope_json(
-                    thought="[thought]Existing public synthetic reaction[/thought]",
-                    tts_text="<think>Hidden synthetic reasoning</think>",
-                )
-            ),
-            provider_response(
-                json.dumps(
-                    {"tts_text": "[tts]Recovered synthetic speech[/tts]"}
-                )
-            ),
-        ]
-    )
-
-    result = execute_final_response(
-        requester,
-        requirements=thought_and_tts_requirements(),
-    )
-
-    assert [attempt.phase for attempt in requester.attempts] == ["primary", "repair"]
-    assert requester.attempts[1].repair_fields == ("tts_text",)
-    assert result.payload[2] == "Recovered synthetic speech"
-    assert "[tts]" not in result.payload[2]
-    assert result.payload[6] == "Existing public synthetic reaction"
+    assert result.payload[2] == expected_tts
+    assert stale not in result.payload

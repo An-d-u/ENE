@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 
 import requests
 
-from tests.structured_response_fixtures import valid_envelope_json
+from tests.structured_response_fixtures import structured_settings as structured_settings, valid_envelope_json
 
 
 class DummyHTTPResponse:
@@ -24,22 +25,20 @@ class DummyHTTPResponse:
             )
 
 
-def structured_settings(**overrides) -> dict:
-    values = {
-        "ui_language": "ko",
-        "prompt_language": "ko",
-        "tts_language": "ko",
-        "structured_response_mode": "auto",
-        "enable_response_analysis": False,
-        "enable_schedule_recognition": False,
-        "enable_conversation_promises": False,
-        "enable_ene_goals": False,
-        "enable_ene_thoughts": False,
-        "enable_proactive_conversation": False,
-        "enable_synthetic_gestures": False,
-    }
-    values.update(overrides)
-    return values
+def capture_http_posts(monkeypatch, *responses):
+    """전송 당시의 요청을 보관하고 준비한 HTTP 본문, 응답 객체 또는 예외를 순서대로 돌려준다."""
+    requests_sent = []
+    outcomes = iter(responses)
+
+    def post(url, *, headers=None, json=None, timeout=None):
+        requests_sent.append(deepcopy({"url": url, "headers": headers, "json": json, "timeout": timeout}))
+        outcome = next(outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return DummyHTTPResponse(outcome) if isinstance(outcome, dict) else outcome
+
+    monkeypatch.setattr(requests, "post", post)
+    return requests_sent
 
 
 def native_final_reply(reply: str = "검증된 합성 표시 답변") -> str:

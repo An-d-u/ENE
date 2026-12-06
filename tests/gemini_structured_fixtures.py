@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 from src.ai.llm_client import GeminiClient
-from tests.structured_response_fixtures import valid_envelope_json
+from tests.structured_response_fixtures import structured_settings, valid_envelope_json
 
 
 @dataclass
@@ -172,25 +172,11 @@ class GeminiHarness:
             "src.ai.llm_client.genai.Client",
             lambda **_kwargs: self.sdk,
         )
-        values = {
-            "ui_language": "ko",
-            "prompt_language": "ko",
-            "tts_language": "ko",
-            "structured_response_mode": "auto",
-            "enable_response_analysis": False,
-            "enable_schedule_recognition": False,
-            "enable_conversation_promises": False,
-            "enable_ene_goals": False,
-            "enable_ene_thoughts": False,
-            "enable_proactive_conversation": False,
-            "enable_synthetic_gestures": False,
-        }
-        values.update(settings or {})
         client = GeminiClient(
             "synthetic-key",
             model_name="gemini-synthetic",
             generation_params={"max_tokens": max_tokens},
-            settings=values,
+            settings=structured_settings(**(settings or {})),
         )
         if history is not None:
             client.chat = client._create_chat_session(history=deepcopy(history))
