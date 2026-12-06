@@ -45,6 +45,7 @@ _INACTIVE_SOURCES = frozenset(
         "heartbeat_recovery",
         "summary_graceful_exit",
         "summary_heartbeat_recovery",
+        "conversation_idle",
     }
 )
 _JSON_FENCE = re.compile(r"\A```(?:json)?\s*\n(?P<body>.*)\n```\s*\Z", re.DOTALL)

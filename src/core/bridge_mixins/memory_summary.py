@@ -1406,6 +1406,9 @@ class MemorySummaryBridgeMixin:
         self._is_rerolling = False
         self._get_attachment_session().clear()
         self._sync_attachment_session_aliases()
+        life_state = getattr(self, "life_record_state", None)
+        if life_state is not None:
+            life_state.last_chat_activity_at = None
         self.last_user_message_at = None
         self.user_message_count = 0
         self.away_already_triggered_since_last_user_msg = False

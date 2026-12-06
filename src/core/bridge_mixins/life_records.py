@@ -1,4 +1,4 @@
-"""첫 일반 채팅 앞에서 생활 기록 생성을 한 번만 판정한다."""
+"""새 실행과 대화 중 부재 구간의 복귀 요청에서 생활 기록 생성을 판정한다."""
 
 from __future__ import annotations
 
@@ -181,8 +181,22 @@ class LifeRecordBridgeMixin:
         return state
 
     def _close_life_gate(self) -> None:
-        """현재 process의 생활 기록 gate를 닫고 다시 열지 않는다."""
+        """새 실행의 첫 일반 대화 기회만 닫고 현재 대화의 활동 시각은 보존한다."""
         self._get_life_record_state().life_gate_open = False
+
+    def _note_life_activity(self, received_at: datetime, *, existing_chat_only: bool = False) -> None:
+        """일반 대화가 확정되면 시작하고 수락된 도구 명령은 기존 시각만 갱신한다."""
+        state = getattr(self, "life_record_state", None)
+        if not isinstance(state, LifeRecordBridgeState):
+            return
+        previous = state.last_chat_activity_at
+        if existing_chat_only and previous is None:
+            return
+        state.life_gate_open = False
+        if previous is None or (
+            received_at.astimezone(timezone.utc) > previous.astimezone(timezone.utc)
+        ):
+            state.last_chat_activity_at = received_at
 
     def begin_shutdown(self) -> int:
         """모든 bridge 요청을 차단하고 현재 생활 기록 작업을 무효화한다."""
@@ -301,25 +315,28 @@ class LifeRecordBridgeMixin:
         candidate: InactiveStartCandidate,
         prepared_request: PreparedChatRequest,
     ) -> bool:
-        """생성 worker보다 먼저 현재 summary anchor의 영속 claim을 획득한다."""
+        """생활 기록을 생성하기 전에 해당 부재 구간을 세션 파일에 예약한다."""
         state = self._get_life_record_state()
         state.generation_claim = None
         state.generation_claim_operation_id = None
+        is_idle = candidate.source == "conversation_idle"
         if not hasattr(self, "life_session_tracker"):
-            # 앱 lifecycle 밖에서 mixin만 사용하는 기존 호출은 legacy 경로를 유지한다.
-            return True
+            # 기존 종료 후보만 앱 수명 관리 밖에서 동작하던 호출 방식을 유지한다.
+            return not is_idle
 
         tracker = getattr(self, "life_session_tracker", None)
         summary_id = str(candidate.summary_id or "").strip()
         claim = None
-        if tracker is not None and summary_id:
+        if tracker is not None:
             try:
-                claim = tracker.claim_life_generation(
-                    summary_id,
-                    prepared_request.received_at,
-                )
-            except Exception as error:
-                print(f"[Bridge] Life record claim failed: {error}")
+                if is_idle:
+                    claim = tracker.claim_conversation_idle(
+                        candidate.started_at, prepared_request.received_at
+                    )
+                elif summary_id:
+                    claim = tracker.claim_life_generation(summary_id, prepared_request.received_at)
+            except Exception:
+                print("[Bridge] life_record_claim_failed")
 
         returned_at = getattr(claim, "returned_at", None)
         expected_record_id = str(
@@ -333,6 +350,13 @@ class LifeRecordBridgeMixin:
             and returned_at.utcoffset() is not None
             and bool(expected_record_id)
         )
+        if is_idle and valid_claim:
+            valid_claim = (
+                getattr(claim, "idle_started_at", None) == candidate.started_at
+                and expected_record_id == stable_life_record_id(
+                    candidate.started_at, prepared_request.received_at
+                )
+            )
         if valid_claim:
             state.generation_claim = claim
             return True
@@ -376,7 +400,7 @@ class LifeRecordBridgeMixin:
             except Exception as error:
                 print(f"[Bridge] Life record claim finalization failed: {error}")
         if succeeded:
-            if consume_anchor:
+            if consume_anchor and getattr(claim, "idle_started_at", None) is None:
                 state.candidate = None
             return True
 
@@ -444,7 +468,7 @@ class LifeRecordBridgeMixin:
             except Exception:
                 state.finish_operation(operation_id)
                 raise
-            self._close_life_gate()
+            state.life_gate_open = False
             worker = getattr(self, "worker", None)
             is_running = getattr(worker, "isRunning", None)
             if state.matches_operation(operation_id, "normal_reply") and not (
@@ -453,23 +477,15 @@ class LifeRecordBridgeMixin:
                 state.finish_operation(operation_id)
             return True
 
-        if not state.life_gate_open:
-            return commit_normal_reply()
-
         if not state.life_records_writable:
             return commit_normal_reply()
         if self._life_setting("enable_life_records", False) is not True:
             return commit_normal_reply()
         threshold = self._normalized_life_inactive_minutes()
-        candidate = state.candidate
+        candidate = state.candidate if state.life_gate_open else None
+        if not state.life_gate_open and state.last_chat_activity_at is not None:
+            candidate = InactiveStartCandidate(state.last_chat_activity_at, "conversation_idle")
         if not isinstance(candidate, InactiveStartCandidate):
-            return commit_normal_reply()
-        try:
-            world = self._load_life_world_for_gate()
-        except Exception:
-            return commit_normal_reply()
-        if not isinstance(world, str) or not world.strip():
-            self._emit_life_record_notice("world_empty")
             return commit_normal_reply()
         context = state.time_context
         try:
@@ -481,7 +497,24 @@ class LifeRecordBridgeMixin:
         if elapsed <= timedelta(0) or elapsed < timedelta(minutes=threshold):
             return commit_normal_reply()
 
-        if not self._claim_life_generation(candidate, prepared_request):
+        if candidate.source == "conversation_idle":
+            # 답변 재개가 실패한 뒤 시계가 역행해도 저장된 구간을 다시 만들지 않는다.
+            try:
+                manager = self._life_record_manager()
+                latest = manager.latest() if manager is not None else None
+                overlaps = latest is not None and context.elapsed_between(
+                    latest.returned_at, candidate.started_at
+                ) < timedelta(0)
+            except Exception:
+                return commit_normal_reply()
+            if overlaps:
+                return commit_normal_reply()
+        try:
+            world = self._load_life_world_for_gate()
+        except Exception:
+            return commit_normal_reply()
+        if not isinstance(world, str) or not world.strip():
+            self._emit_life_record_notice("world_empty")
             return commit_normal_reply()
 
         operation_id = state.try_begin_operation(
@@ -490,6 +523,9 @@ class LifeRecordBridgeMixin:
         )
         if operation_id is None:
             return False
+        if not self._claim_life_generation(candidate, prepared_request):
+            state.finish_operation(operation_id)
+            return commit_normal_reply()
         if state.generation_claim is not None:
             state.generation_claim_operation_id = operation_id
         begin_companion = getattr(self, "_companion_begin_request", None)
@@ -502,7 +538,8 @@ class LifeRecordBridgeMixin:
         self._emit_life_record_pending(True)
         starter = getattr(self, "_start_auto_life_record_generation", None)
         if callable(starter):
-            self._close_life_gate()
+            state.life_gate_open = False
+            state.last_chat_activity_at = None
             starter(operation_id)
         return True
 
@@ -513,8 +550,8 @@ class LifeRecordBridgeMixin:
         if not state.matches_operation(operation_id, "auto_generating"):
             return
         prepared = state.pending_request
-        candidate = state.candidate
         claim = state.generation_claim
+        candidate = self._claimed_life_candidate(state)
         if not isinstance(prepared, PreparedChatRequest) or not isinstance(
             candidate, InactiveStartCandidate
         ):
@@ -1070,10 +1107,17 @@ class LifeRecordBridgeMixin:
                 recorded = True
         return accumulator.snapshot() if recorded else None
 
+    @staticmethod
+    def _claimed_life_candidate(state: LifeRecordBridgeState) -> InactiveStartCandidate | None:
+        idle_start = getattr(state.generation_claim, "idle_started_at", None)
+        if idle_start is not None:
+            return InactiveStartCandidate(idle_start, "conversation_idle")
+        return state.candidate
+
     def _save_generated_life_record(self, result: LifeRecordWorkerResult):
         state = self._get_life_record_state()
         prepared = state.pending_request
-        candidate = state.candidate
+        candidate = self._claimed_life_candidate(state)
         claim = state.generation_claim
         manager = self._life_record_manager()
         if (

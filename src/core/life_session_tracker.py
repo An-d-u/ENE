@@ -6,13 +6,13 @@ import logging
 import re
 import socket
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal
 from uuid import UUID, RFC_4122, uuid4
 
-from PyQt6.QtCore import QLockFile
+from PyQt6.QtCore import QLockFile, QSysInfo
 
 from .app_paths import load_json_data, save_json_data
 from .local_time import (
@@ -54,6 +54,7 @@ _ANCHOR_KEYS = frozenset(
     }
 )
 _CLAIM_KEYS = frozenset({"summary_id", "returned_at", "expected_record_id"})
+_IDLE_CLAIM_KEYS = frozenset({"idle_started_at", "returned_at", "expected_record_id"})
 _RECORD_ID_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _LOGGER = logging.getLogger(__name__)
 _LOCK_FAILED_ERROR = QLockFile.LockError.LockFailedError
@@ -63,7 +64,7 @@ _LOCK_UNKNOWN_ERROR = QLockFile.LockError.UnknownError
 
 @dataclass(frozen=True)
 class InactiveStartCandidate:
-    """이전 실행이 끝난 시각에서 시작할 비활성 기록 후보다."""
+    """세션 종료 또는 현재 실행에서 마지막 대화를 확정한 시각이다."""
 
     started_at: datetime
     source: Literal[
@@ -71,6 +72,7 @@ class InactiveStartCandidate:
         "heartbeat_recovery",
         "summary_graceful_exit",
         "summary_heartbeat_recovery",
+        "conversation_idle",
     ]
     summary_id: str | None = None
 
@@ -110,13 +112,18 @@ class ActiveLifeAnchor:
 
 @dataclass(frozen=True)
 class LifeGenerationClaim:
-    summary_id: str
+    summary_id: str | None
     returned_at: datetime
     expected_record_id: str
+    idle_started_at: datetime | None = None
 
     def to_payload(self) -> dict[str, object]:
+        owner = (
+            {"idle_started_at": self.idle_started_at.isoformat()}
+            if self.idle_started_at is not None else {"summary_id": self.summary_id}
+        )
         return {
-            "summary_id": self.summary_id,
+            **owner,
             "returned_at": self.returned_at.isoformat(),
             "expected_record_id": self.expected_record_id,
         }
@@ -236,10 +243,14 @@ def _parse_active_anchor(value: object) -> ActiveLifeAnchor:
 
 
 def _parse_generation_claim(value: object) -> LifeGenerationClaim:
-    if not isinstance(value, dict) or set(value) != _CLAIM_KEYS:
+    if not isinstance(value, dict) or value.keys() not in (_CLAIM_KEYS, _IDLE_CLAIM_KEYS):
         raise ValueError("claim_envelope_invalid")
     return LifeGenerationClaim(
-        summary_id=_parse_summary_id(value["summary_id"]),
+        summary_id=_parse_summary_id(value["summary_id"]) if "summary_id" in value else None,
+        idle_started_at=(
+            _parse_aware_timestamp(value["idle_started_at"], require_integer_seconds=True)
+            if "idle_started_at" in value else None
+        ),
         returned_at=_parse_aware_timestamp(
             value["returned_at"],
             require_integer_seconds=True,
@@ -270,13 +281,13 @@ def _local_hostname() -> str:
     return socket.gethostname()
 
 
-def _known_lock_owner(lock_file: QLockFile) -> tuple[bool, str]:
+def _lock_owner(lock_file: QLockFile) -> tuple[int, str, str] | None:
     try:
         info = lock_file.getLockInfo()
     except Exception:
-        return False, ""
+        return None
     if not isinstance(info, tuple) or len(info) != 4:
-        return False, ""
+        return None
     available, process_id, host_name, app_name = info
     known = (
         available is True
@@ -286,7 +297,72 @@ def _known_lock_owner(lock_file: QLockFile) -> tuple[bool, str]:
         and bool(host_name)
         and isinstance(app_name, str)
     )
-    return known, host_name if isinstance(host_name, str) else ""
+    return (process_id, host_name, app_name) if known else None
+
+
+def _windows_process_has_exited(pid: int) -> bool:
+    """프로세스에 신호를 보내지 않고 종료 여부만 확인한다."""
+    import _winapi
+
+    try:
+        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+    except OSError as error:
+        # 유효 범위의 PID가 존재하지 않을 때만 ERROR_INVALID_PARAMETER가 반환된다.
+        return error.winerror == 87
+    try:
+        return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def _recover_windows_local_lock(path: Path, lock_file: QLockFile) -> bool:
+    """Qt가 호스트 이름 차이로 놓친 로컬 잠금만 동일 파일 핸들로 회수한다."""
+    owner = _lock_owner(lock_file)
+    if owner is None:
+        return False
+    pid, host, app = owner
+    try:
+        if not app or pid > 0xFFFFFFFF or host.lower() != _local_hostname().lower():
+            return False
+        import _winapi
+        import ctypes
+
+        # 원격 공유·매핑 드라이브에는 같은 이름을 쓰는 다른 장치가 있을 수 있다.
+        # Windows 드라이브 종류에서 이동식(2), 고정식(3), RAM 디스크(6)만 로컬 쓰기 대상이다.
+        root = ctypes.c_wchar_p(path.resolve().anchor)
+        if ctypes.windll.kernel32.GetDriveTypeW(root) not in (2, 3, 6):
+            return False
+        # DELETE 권한과 공유 금지로 연다. 살아 있는 Qt 소유자가 있으면 열 수 없다.
+        # 재분석 지점 자체를 열어 심볼릭 링크의 대상을 따라가지 않는다.
+        delete_access = 0x00010000
+        open_reparse_point = 0x00200000
+        handle = _winapi.CreateFile(
+            str(path), _winapi.GENERIC_READ | delete_access, 0, 0,
+            _winapi.OPEN_EXISTING, open_reparse_point, 0,
+        )
+        try:
+            raw, error = _winapi.ReadFile(handle, 4097)
+            fields = raw.splitlines()
+            if (
+                error or len(raw) > 4096 or not raw.endswith(b"\n")
+                or len(fields) not in (3, 5)
+                or fields[:3] != [str(pid).encode(), app.encode(), host.encode()]
+            ):
+                return False
+            if len(fields) == 5 and fields[3] and fields[3] != bytes(QSysInfo.machineUniqueId()):
+                return False
+            if not _windows_process_has_exited(pid):
+                return False
+            # 경로를 다시 열면 교체된 잠금을 지울 수 있다. 검사한 핸들에만 삭제를 예약한다.
+            file_disposition_info = 4
+            delete = ctypes.c_ubyte(1)
+            return bool(ctypes.windll.kernel32.SetFileInformationByHandle(
+                ctypes.c_void_p(handle), file_disposition_info, ctypes.byref(delete), ctypes.sizeof(delete),
+            ))
+        finally:
+            _winapi.CloseHandle(handle)
+    except (ImportError, OSError, OverflowError, UnicodeError):
+        return False
 
 
 def _lease_failure_diagnostic(lock_file: QLockFile) -> str:
@@ -294,7 +370,7 @@ def _lease_failure_diagnostic(lock_file: QLockFile) -> str:
         lock_error = lock_file.error()
     except Exception:
         lock_error = _LOCK_UNKNOWN_ERROR
-    known_owner, owner_host = _known_lock_owner(lock_file)
+    owner = _lock_owner(lock_file)
 
     if lock_error == _LOCK_PERMISSION_ERROR:
         return "session_lease_permission_denied"
@@ -310,10 +386,10 @@ def _lease_failure_diagnostic(lock_file: QLockFile) -> str:
             and not local_host.isascii()
         )
         if nonascii_windows_host and (
-            not known_owner or owner_host != local_host
+            owner is None or owner[1].lower() != local_host.lower()
         ):
             return "session_lease_manual_recovery_required"
-        if known_owner:
+        if owner is not None:
             return "session_lease_locked"
         return "session_lease_owner_info_unavailable"
     return "session_lease_unknown_error"
@@ -383,25 +459,26 @@ def _parse_session_state(payload: object) -> _SessionState:
 
         if payload["generation_claim"] is not None:
             generation_claim = _parse_generation_claim(payload["generation_claim"])
-            if active_anchor is None:
-                raise ValueError("claim_anchor_missing")
-            if generation_claim.summary_id != active_anchor.summary_id:
-                raise ValueError("claim_summary_mismatch")
-            lower_bound = max(
-                _as_utc(active_anchor.saved_at),
-                _as_utc(active_anchor.origin_session_ended_at),
-                _as_utc(started_at),
-            )
-            if not (
-                lower_bound
-                <= _as_utc(generation_claim.returned_at)
-                <= _as_utc(last_seen_at)
-            ):
-                raise ValueError("claim_order_invalid")
-            if generation_claim.expected_record_id not in _valid_claim_record_ids(
-                active_anchor,
-                generation_claim.returned_at,
-            ):
+            returned = _as_utc(generation_claim.returned_at)
+            if generation_claim.idle_started_at is not None:
+                from src.ai.life_record_types import stable_life_record_id
+
+                idle_start = _as_utc(generation_claim.idle_started_at)
+                if not _as_utc(started_at) <= idle_start < returned <= _as_utc(last_seen_at):
+                    raise ValueError("claim_order_invalid")
+                valid_ids = {stable_life_record_id(idle_start, returned)}
+            else:
+                if active_anchor is None:
+                    raise ValueError("claim_anchor_missing")
+                if generation_claim.summary_id != active_anchor.summary_id:
+                    raise ValueError("claim_summary_mismatch")
+                lower_bound = max(
+                    _as_utc(active_anchor.origin_session_ended_at), _as_utc(started_at)
+                )
+                if not lower_bound <= returned <= _as_utc(last_seen_at):
+                    raise ValueError("claim_order_invalid")
+                valid_ids = _valid_claim_record_ids(active_anchor, generation_claim.returned_at)
+            if generation_claim.expected_record_id not in valid_ids:
                 raise ValueError("claim_record_id_mismatch")
 
     return _SessionState(
@@ -504,6 +581,12 @@ class AppSessionTracker:
         lock_file.setStaleLockTime(0)
         try:
             acquired = lock_file.tryLock(0)
+            if (
+                not acquired and _is_windows_platform()
+                and lock_file.error() == _LOCK_FAILED_ERROR
+                and _recover_windows_local_lock(self._lock_path, lock_file)
+            ):
+                acquired = lock_file.tryLock(0)
         except Exception:
             self._lock_file = lock_file
             self._set_degraded(
@@ -674,7 +757,10 @@ class AppSessionTracker:
                 status=previous.status,
                 stopped_at=previous.stopped_at,
                 current_summary=previous.current_summary,
-                active_anchor=None if record_exists else previous.active_anchor,
+                active_anchor=(
+                    None if record_exists and claim.idle_started_at is None
+                    else previous.active_anchor
+                ),
                 generation_claim=None,
             )
         previous = self._promote_previous_summary(previous)
@@ -828,7 +914,9 @@ class AppSessionTracker:
             return None
         existing = authoritative.generation_claim
         if existing is not None:
-            return existing if existing.summary_id == summary_id else None
+            if existing.idle_started_at is None and existing.summary_id == summary_id:
+                return existing
+            return None
         anchor = authoritative.active_anchor
         if anchor is None or anchor.summary_id != summary_id:
             return None
@@ -861,16 +949,35 @@ class AppSessionTracker:
             returned_at=returned_at,
             expected_record_id=expected_record_id,
         )
-        updated = _SessionState(
-            session_id=authoritative.session_id,
-            started_at=authoritative.started_at,
-            last_seen_at=returned_at,
-            status="running",
-            stopped_at=None,
-            current_summary=authoritative.current_summary,
-            active_anchor=anchor,
-            generation_claim=claim,
-        )
+        return self._persist_generation_claim(authoritative, claim)
+
+    def claim_conversation_idle(
+        self, started_at: datetime, requested_returned_at: datetime
+    ) -> LifeGenerationClaim | None:
+        """이번 실행의 대화 공백을 예약하고 다른 세션의 요약 기준점은 보존한다."""
+        if not self._lease_acquired or not self.life_records_writable or self._stopped:
+            return None
+        authoritative = self._load_current_owner()
+        if authoritative is None:
+            return None
+        assert self._time_context is not None
+        from src.ai.life_record_types import stable_life_record_id
+
+        start = self._time_context.canonicalize_endpoint(started_at)
+        end = self._time_context.canonicalize_endpoint(requested_returned_at)
+        if not _as_utc(authoritative.started_at) <= _as_utc(start) < _as_utc(end):
+            return None
+        claim = LifeGenerationClaim(None, end, stable_life_record_id(start, end), start)
+        if authoritative.generation_claim is not None:
+            return claim if authoritative.generation_claim == claim else None
+        if _as_utc(end) < _as_utc(authoritative.last_seen_at):
+            return None
+        return self._persist_generation_claim(authoritative, claim)
+
+    def _persist_generation_claim(
+        self, authoritative: _SessionState, claim: LifeGenerationClaim
+    ) -> LifeGenerationClaim | None:
+        updated = replace(authoritative, last_seen_at=claim.returned_at, generation_claim=claim)
         if not self._commit(updated):
             self._set_degraded(
                 SESSION_TRACKER_DEGRADED,
@@ -882,7 +989,7 @@ class AppSessionTracker:
 
     def _finish_generation_claim(
         self,
-        summary_id: str,
+        summary_id: str | None,
         expected_record_id: str,
         *,
         consume_anchor: bool,
@@ -900,21 +1007,17 @@ class AppSessionTracker:
         anchor = authoritative.active_anchor
         if (
             claim is None
-            or anchor is None
             or claim.summary_id != summary_id
             or claim.expected_record_id != expected_record_id
-            or anchor.summary_id != summary_id
+            or (
+                claim.idle_started_at is None
+                and (anchor is None or anchor.summary_id != summary_id)
+            )
         ):
             return False
-        updated = _SessionState(
-            session_id=authoritative.session_id,
-            started_at=authoritative.started_at,
-            last_seen_at=authoritative.last_seen_at,
-            status="running",
-            stopped_at=None,
-            current_summary=authoritative.current_summary,
-            active_anchor=None if consume_anchor else anchor,
-            generation_claim=None,
+        consume_anchor = consume_anchor and claim.idle_started_at is None
+        updated = replace(
+            authoritative, active_anchor=None if consume_anchor else anchor, generation_claim=None
         )
         if not self._commit(updated):
             self._set_degraded(
@@ -929,7 +1032,7 @@ class AppSessionTracker:
 
     def release_life_generation_claim(
         self,
-        summary_id: str,
+        summary_id: str | None,
         expected_record_id: str,
     ) -> bool:
         return self._finish_generation_claim(
@@ -940,7 +1043,7 @@ class AppSessionTracker:
 
     def complete_life_generation_claim(
         self,
-        summary_id: str,
+        summary_id: str | None,
         expected_record_id: str,
     ) -> bool:
         return self._finish_generation_claim(

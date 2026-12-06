@@ -843,13 +843,13 @@ class ChatFlowBridgeMixin:
             self.message_received.emit("AI가 초기화되지 않았어요.", "sad", "")
             return
 
-        if self._handle_note_command(message):
-            return
-
-        if self._handle_obs_command(message):
-            return
-
-        if self._handle_diary_command(message):
+        if (
+            self._handle_note_command(message)
+            or self._handle_obs_command(message)
+            or self._handle_diary_command(message)
+        ):
+            if len(message.split(maxsplit=1)) == 2:
+                LifeRecordBridgeMixin._note_life_activity(self, received_at, existing_chat_only=True)
             return
 
         submit = getattr(self, "submit_chat_request", None)
@@ -952,6 +952,7 @@ class ChatFlowBridgeMixin:
         print(f"[Bridge] prompt_built prompt_chars={_safe_text_length(message_with_time)}")
 
         self._append_conversation("user", request.message, timestamp)
+        LifeRecordBridgeMixin._note_life_activity(self, request.received_at)
         publish_user = getattr(self, "_publish_companion_user", None)
         if callable(publish_user):
             publish_user(request)

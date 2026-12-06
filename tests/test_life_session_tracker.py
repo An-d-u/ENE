@@ -6,6 +6,8 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from datetime import datetime, timezone
 from unittest.mock import Mock
 from uuid import UUID
@@ -738,3 +740,110 @@ def test_failure_diagnostics_never_expose_json_exception_or_absolute_path(sessio
     assert "path_kind=session_state" in caplog.text
     for private in (raw, detail, os.fspath(session.path.parent.resolve())):
         assert private not in caplog.text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 호스트 이름 대소문자 호환")
+@pytest.mark.parametrize("drive_type", [2, 3, 6], ids=["removable", "fixed", "ramdisk"])
+def test_local_legacy_lock_recovery_requires_a_dead_owner(session, monkeypatch, drive_type):
+    import ctypes
+
+    monkeypatch.setattr(ctypes.windll.kernel32, "GetDriveTypeW", lambda _: drive_type)
+    # 구형 Qt는 장치 ID 없이 호스트 이름을 기록한다. 대소문자 차이만으로도 Qt의 판정이 달라진다.
+    lock_path = session.path.with_suffix(".lock")
+    local_name = "가상-PC"
+    monkeypatch.setattr(life_session_tracker, "_local_hostname", lambda: local_name)
+    monkeypatch.setenv("COMPUTERNAME", local_name)
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    try:
+        contents = f"{child.pid}\npython\n{local_name.lower()}\n".encode()
+        lock_path.write_bytes(contents)
+        contender = session.start()
+        _assert_read_only(contender, LEASE_UNAVAILABLE)
+        assert lock_path.read_bytes() == contents
+    finally:
+        child.communicate(timeout=10)
+    probe = QLockFile(str(lock_path))
+    probe.setStaleLockTime(0)
+    assert probe.tryLock(0) is False
+
+    contenders = (session.tracker(), session.tracker())
+    barrier = Barrier(2)
+
+    def race(tracker):
+        barrier.wait(timeout=10)
+        tracker.start_session()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(race, contenders))
+    owner, = (tracker for tracker in contenders if tracker.life_records_writable)
+    assert session.read()["session_id"] == owner.session_id
+    assert owner.heartbeat()
+    _assert_read_only(session.start(), LEASE_UNAVAILABLE)
+
+
+@pytest.mark.parametrize("record_exists", [True, False])
+def test_crashed_idle_claim_keeps_the_restart_anchor(session, anchored, record_exists):
+    claim = anchored.claim_conversation_idle(_at(10), _at(15))
+    assert claim is not None
+    assert claim.expected_record_id == stable_life_record_id(_at(10), _at(15))
+    assert anchored.claim_conversation_idle(_at(10), _at(15)) == claim
+    assert anchored.claim_conversation_idle(_at(11), _at(15)) is None
+    assert anchored.claim_life_generation(SUMMARY_ID, _at(15)) is None
+    pending = session.read()
+    assert pending["active_anchor"] == _anchor()
+    assert pending["generation_claim"]["idle_started_at"] == _at(10).isoformat()
+    anchored.release_lease()
+
+    session.now = _at(20)
+    resumed = session.tracker()
+    ids = frozenset([claim.expected_record_id]) if record_exists else frozenset()
+    candidate = resumed.start_session(persisted_record_ids=ids, record_store_healthy=True)
+    assert candidate == InactiveStartCandidate(_at(5), GRACEFUL, SUMMARY_ID)
+    assert session.read()["generation_claim"] is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 잠금 소유권 검사")
+@pytest.mark.parametrize("uncertain", ["host", "device", "pid_permission", "replaced", "remote_volume"])
+def test_recovery_preserves_uncertain_lock_and_state(session, monkeypatch, uncertain):
+    import _winapi
+    import ctypes
+
+    local_name = "가상-LOCAL"
+    local_pid = os.getpid()
+    lock_path = session.path.with_suffix(".lock")
+    monkeypatch.setenv("COMPUTERNAME", local_name)
+    monkeypatch.setattr(life_session_tracker, "_local_hostname", lambda: local_name)
+    host = "가상-REMOTE" if uncertain == "host" else local_name.lower()
+    contents = f"{local_pid}\npython\n{host}\n".encode()
+    if uncertain == "device":
+        contents += b"synthetic-foreign-machine\n\n"
+    lock_path.write_bytes(contents)
+    old = time.time() - 86400 * 7
+    os.utime(lock_path, (old, old))
+    if uncertain == "pid_permission":
+        monkeypatch.setattr(_winapi, "OpenProcess", Mock(side_effect=ctypes.WinError(5)))
+    else:
+        monkeypatch.setattr(life_session_tracker, "_windows_process_has_exited", lambda _pid: True)
+    if uncertain == "replaced":
+        monkeypatch.setattr(life_session_tracker, "_lock_owner", lambda _lock: (local_pid + 1, host, "python"))
+    if uncertain == "remote_volume":
+        monkeypatch.setattr(ctypes.windll.kernel32, "GetDriveTypeW", lambda _: 4)
+    previous = _stopped(active_anchor=_anchor())
+    tracker = session.start(previous)
+    _assert_read_only(tracker, LEASE_UNAVAILABLE)
+    assert lock_path.read_bytes() == contents
+    assert session.read() == previous
+
+
+def test_windows_lock_diagnostics_survive_unavailable_host_api(session, monkeypatch):
+    lock = Mock(spec=QLockFile)
+    lock.tryLock.return_value = False
+    lock.error.return_value = LOCK_ERROR.LockFailedError
+    lock.getLockInfo.return_value = (True, 20_991_234, LOCAL_KO, APP_NAME)
+    monkeypatch.setattr(life_session_tracker, "QLockFile", lambda _: lock)
+    monkeypatch.setattr(life_session_tracker, "_is_windows_platform", lambda: True)
+    monkeypatch.setattr(life_session_tracker, "_local_hostname", lambda: LOCAL_KO)
+    monkeypatch.setitem(sys.modules, "_winapi", None)
+    tracker = session.start()
+    _assert_read_only(tracker, LEASE_UNAVAILABLE)
+    assert "session_lease_locked" in tracker.diagnostics

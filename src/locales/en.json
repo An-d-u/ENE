@@ -1345,10 +1345,10 @@
         "title": "Life records",
         "enable": "Enable life records",
         "min_inactive": {
-          "label": "Minimum time after session end:",
+          "label": "Minimum inactive time:",
           "suffix": " min"
         },
-        "hint": "After this time has elapsed from the end of a session with an approved, saved summary, a life record is created on the first normal message of the next run that starts with an empty chat."
+        "hint": "While ENE stays open, a new message can create a life record once this much time has passed since your last chat message or a later chat command. After a restart with an empty chat, the first normal message checks the time since the end of the session with an approved, saved summary."
       }
     },
     "memory": {

@@ -40,6 +40,7 @@ _INACTIVE_START_SOURCES = frozenset(
         "heartbeat_recovery",
         "summary_graceful_exit",
         "summary_heartbeat_recovery",
+        "conversation_idle",
     }
 )
 _PROFILE_FACT_CATEGORIES = frozenset(

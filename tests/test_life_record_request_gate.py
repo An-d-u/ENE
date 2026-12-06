@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,12 +18,13 @@ from src.core.bridge_mixins.life_records import (
 from src.core.bridge_mixins.promise import PromiseBridgeMixin
 from src.core.bridge_mixins.proactive import ProactiveBridgeMixin
 from src.core.bridge import WebBridge
-from src.ai.life_record_types import stable_life_record_id
+from src.ai.life_record_manager import LifeRecordManager
+from src.ai.life_record_types import parse_and_validate_life_record_output, stable_life_record_id
 from src.core.bridge_state import LifeRecordBridgeState
-from src.core.life_session_tracker import InactiveStartCandidate
+from src.core.life_session_tracker import AppSessionTracker, InactiveStartCandidate
 from src.core.local_time import LocalTimeContext
 from tests.bridge_fixtures import FakeWorker
-from tests.life_record_runtime_fixtures import Signal
+from tests.life_record_runtime_fixtures import LifeWorker, Signal, valid_output, worker_result
 
 
 NOW = datetime(2026, 8, 7, 10, 0, tzinfo=timezone.utc)
@@ -700,3 +702,173 @@ def test_busy_away_check_cannot_start_screen_capture():
     AwayNudgeBridgeMixin._check_away_nudge_condition(away)
 
     away._start_away_capture_pipeline.assert_not_called()
+
+
+@pytest.fixture
+def runtime_idle_chat(bridge, tmp_path, request, monkeypatch):
+    start = datetime(2099, 8, 7, 10, tzinfo=timezone.utc)
+    clock = Mock(return_value=start)
+    context = LocalTimeContext("UTC", ZoneInfo("UTC"), clock)
+    path = tmp_path / "life_session_state.json"
+    tracker = AppSessionTracker(path, time_context=context)
+    request.addfinalizer(tracker.release_lease)
+    tracker.start_session()
+    bridge.life_session_tracker = tracker
+    bridge.life_record_manager = LifeRecordManager(tmp_path / "life_records.json", time_context=context)
+    bridge.settings = {"enable_life_records": True, "life_record_min_inactive_minutes": 60}
+    bridge.life_record_state.time_context = context
+    bridge.life_record_state.life_records_writable = True
+    bridge._load_life_world_for_gate = lambda: "가상의 공방과 정원이 있다."
+    bridge._start_ai_worker = Mock(return_value=True)
+    bridge._defer_life_record_worker_finalization = lambda callback: callback()
+    monkeypatch.setattr(LifeWorker, "instances", [])
+    monkeypatch.setattr("src.core.bridge_mixins.life_records.LifeRecordWorker", LifeWorker)
+
+    def send(minutes, *, attachments=False):
+        clock.return_value = start + timedelta(minutes=minutes)
+        if attachments:
+            bridge.send_to_ai_with_attachments("가상의 도형을 배치한다.", "[]")
+        else:
+            bridge.send_to_ai("가상의 표본을 살펴본다.")
+
+    return bridge, start, send, clock, lambda: json.loads(path.read_text(encoding="utf-8"))
+
+
+def _finish_idle_worker(worker, *, succeed=True):
+    request = worker.request
+    if succeed:
+        start, end = request.inactive_started_at, request.returned_at
+        output = parse_and_validate_life_record_output(
+            valid_output(start=start, end=end), inactive_started_at=start, returned_at=end,
+            timezone_name=request.timezone,
+        )
+        worker.result_ready.emit(request.operation_id, worker_result(request.operation_id, output))
+    else:
+        worker.error_occurred.emit(request.operation_id, "generation_failed")
+    worker.finished.emit()
+
+
+@pytest.mark.parametrize("succeed", [True, False], ids=["저장", "생성실패"])
+def test_running_chat_rearms_after_a_distinct_idle_interval(runtime_idle_chat, succeed):
+    bridge, start, send, clock, saved = runtime_idle_chat
+    send(0)
+    send(59, attachments=True)
+    send(58)
+    send(118)
+    assert LifeWorker.instances == []
+    assert saved()["generation_claim"] is None
+    before_count = len(bridge.conversation_buffer)
+    send(178)
+    assert len(LifeWorker.instances) == 1
+    worker, = LifeWorker.instances
+    beginning, end = start + timedelta(minutes=118), start + timedelta(minutes=178)
+    op = bridge.life_record_state.operation_id
+    assert worker.request.inactive_started_at == beginning
+    assert worker.request.returned_at == end
+    assert saved()["generation_claim"]["expected_record_id"] == stable_life_record_id(beginning, end)
+    assert len(bridge.conversation_buffer) == before_count
+    send(190)
+    assert len(LifeWorker.instances) == 1
+    _finish_idle_worker(worker, succeed=succeed)
+    worker.finished.emit()
+    assert len(bridge.conversation_buffer) == before_count + 1
+    assert saved()["generation_claim"] is None
+    latest = bridge.life_record_manager.latest()
+    assert (latest.inactive_start_source if latest else None) == ("conversation_idle" if succeed else None)
+    bridge.life_record_state.finish_operation(op)
+    send(179)
+    assert len(LifeWorker.instances) == 1
+    send(239)
+    assert len(LifeWorker.instances) == 2
+    assert LifeWorker.instances[-1].request.inactive_started_at == start + timedelta(minutes=179)
+    # 시작과 슬롯 진입 외에 복귀 판정이나 비동기 완료가 시계를 재조회하지 않는다.
+    assert clock.call_count == 9
+
+
+def test_clear_and_uncommitted_requests_do_not_supply_an_idle_start(runtime_idle_chat):
+    bridge, _start, send, _clock, saved = runtime_idle_chat
+    send(0)
+    bridge.clear_conversation()
+    send(75)
+    assert not LifeWorker.instances
+    bridge._commit_prepared_chat_request = Mock(side_effect=RuntimeError("synthetic"))
+    send(90)
+    del bridge._commit_prepared_chat_request
+    send(135)
+    assert len(LifeWorker.instances) == 1
+    assert saved()["generation_claim"] is not None
+
+
+def test_idle_record_does_not_overlap_after_reply_failure_and_clock_rollback(runtime_idle_chat):
+    bridge, start, send, _clock, _saved = runtime_idle_chat
+    send(0)
+    send(120)
+    worker, = LifeWorker.instances
+    end = start + timedelta(minutes=120)
+    bridge._commit_prepared_chat_request = Mock(side_effect=RuntimeError("synthetic"))
+    _finish_idle_worker(worker)
+    del bridge._commit_prepared_chat_request
+    assert bridge.life_record_state.phase == "idle"
+    assert bridge.life_record_manager.latest().returned_at == end
+    assert len(bridge.conversation_buffer) == 1
+
+    send(10)
+    failed = Mock(side_effect=RuntimeError("synthetic"))
+    bridge._commit_prepared_chat_request = failed
+    send(121)
+    failed.assert_called_once()
+    del bridge._commit_prepared_chat_request
+    send(121)
+    assert len(LifeWorker.instances) == 1
+    send(181)
+    assert len(LifeWorker.instances) == 2
+
+
+@pytest.mark.parametrize("pc_protocol", [True, False], ids=["pc", "legacy"])
+def test_file_commands_only_refresh_an_already_started_chat(runtime_idle_chat, pc_protocol):
+    bridge, start, send, clock, _saved = runtime_idle_chat
+    bridge._activate_obsidian_integration = lambda: None
+    bridge.obsidian_manager = SimpleNamespace(read_file=lambda _: "가상 도형")
+
+    def command(minutes):
+        clock.return_value = start + timedelta(minutes=minutes)
+        text = "/obs read sample.md"
+        if pc_protocol:
+            ref = bridge._new_companion_request_ref()
+            result = json.loads(bridge.submit_pc_chat(json.dumps({
+                "server_epoch": ref.server_epoch, "conversation_id": ref.conversation_id,
+                "request_id": ref.request_id, "text": text,
+            })))
+            assert result["state"] in {"accepted", "completed"}
+        else:
+            bridge.send_to_ai(text)
+
+    command(0)
+    assert bridge.life_record_state.last_chat_activity_at is None
+    assert bridge.life_record_state.life_gate_open
+    send(60)
+    command(120)
+    send(179)
+    assert not LifeWorker.instances
+    send(239)
+    worker, = LifeWorker.instances
+    assert worker.request.inactive_started_at == start + timedelta(minutes=179)
+    assert clock.call_count == 6
+
+
+@pytest.mark.parametrize("auto_review", [True, False], ids=["auto", "manual"])
+def test_summary_review_preserves_last_user_activity(runtime_idle_chat, auto_review):
+    bridge, start, send, _clock, _saved = runtime_idle_chat
+    send(0)
+    bridge.memory_manager = object()
+    bridge._start_summary_review_worker = Mock()
+    if auto_review:
+        bridge.next_auto_summary_count = 1
+        bridge._check_auto_summarize()
+    else:
+        bridge.summarize_now()
+    bridge._start_summary_review_worker.assert_called_once()
+
+    send(60)
+    worker, = LifeWorker.instances
+    assert worker.request.inactive_started_at == start

@@ -324,6 +324,7 @@ class AttachmentBridgeMixin:
                 language=request.language,
             )
         self._append_conversation("user", history_message, timestamp)
+        LifeRecordBridgeMixin._note_life_activity(self, request.received_at)
         publish_user = getattr(self, "_publish_companion_user", None)
         if callable(publish_user):
             public_message_id = publish_user(request)
