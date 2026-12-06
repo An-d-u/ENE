@@ -191,13 +191,6 @@ prompts/life_world.md
 
 태그나 공개 archive를 만들기 전에는 변경분만이 아니라 전체 tracked tree, 전체 Git history, 태그 대상 commit, archive 파일 목록과 압축 내부를 검사한다. 민감 데이터가 발견되면 공개 작업을 중단하고 history rewrite 필요 여부를 먼저 판단한다. 세부 운영 기준은 [docs/life_records.md](docs/life_records.md)를 참고한다.
 
-## 기존 실행 파일 호환
-
-- `python test_memory.py`
-- `python test_summarization.py`
-
-위 파일들은 기존 실행 습관 유지를 위한 래퍼이며, 내부적으로 pytest를 호출한다.
-
 ## 수동 확인 권장 항목
 
 - `gpt_sovits_http` 스트리밍 ON에서 메시지와 오디오가 동시에 시작되는지 확인
