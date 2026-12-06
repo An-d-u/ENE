@@ -39,11 +39,13 @@ def upload(store, generation, data):
 
 def test_camera_needs_current_opt_in_and_cannot_be_claimed_as_photo():
     store = UploadStore(SCOPE)
-    data = picture()
+    data = picture(size=(720, 1280))
     with pytest.raises(InputError):
         reserve(store, 1, data)
     store.configure_camera(SCOPE, 1, question=True, observe=False)
     store.camera_availability(SCOPE, 1, available=True, observe_allowed=False)
+    with pytest.raises(InputError, match="invalid_request"):
+        store.reserve(SCOPE, sample_id(504), "camera", 1024**2 + 1, "a" * 64, generation=1)
     frame = upload(store, 1, data)
     assert store.camera_current(SCOPE, 1, "question")
     assert not store.camera_current(SCOPE, 1, "observe")
@@ -84,7 +86,7 @@ def test_switch_turnoff_disconnect_and_reset_invalidate_frames():
     assert not store.camera_current(SCOPE, 1, "observe")
 
 
-@pytest.mark.parametrize("fmt,size", [("PNG", (8, 12)), ("JPEG", (1281, 10)), ("JPEG", (721, 721))])
+@pytest.mark.parametrize("fmt,size", [("PNG", (8, 12)), ("WEBP", (8, 12)), ("JPEG", (1281, 10)), ("JPEG", (721, 721))])
 def test_camera_rejects_other_formats_and_oversize_frames(fmt, size):
     store = UploadStore(SCOPE)
     store.configure_camera(SCOPE, 1, question=True, observe=False)

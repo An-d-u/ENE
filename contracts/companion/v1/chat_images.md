@@ -10,7 +10,7 @@
 
 | 방향 | type | 추가 필수 필드 |
 | --- | --- | --- |
-| 폰→PC | input_reserve | command_id(UUID), purpose=image, byte_length(1..4194304), sha256 |
+| 폰→PC | input_reserve | command_id(UUID), purpose=image, byte_length(1..10485760), sha256 |
 | PC→폰 | input_reserved | command_id, purpose=image, upload_id(UUID) |
 | 폰→PC | input_cancel | command_id, purpose=image, upload_id |
 | 폰→PC | chat_images_send | request_id(UUID), text(빈 문자열 허용), images(1..4) |
@@ -20,8 +20,8 @@
 | PC→폰 | chat_images_state | query_id, message_id, conversation_revision, attachment_revision(0 이상), images(0..4) |
 | PC→폰 | chat_images_invalidated | message_id, attachment_revision |
 
-전송 images 원소: upload_id, sha256, byte_length(1..4194304), mime(image/png 또는 image/jpeg). 순서를 유지하며 같은 upload_id를 중복 참조하지 않는다.
-상태 images 원소: id(UUID), width/height(1..2048), mime(image/png 또는 image/jpeg). 중복 id 금지.
+전송 images 원소: upload_id, sha256, byte_length(1..10485760), mime(image/png, image/jpeg, image/webp). 순서를 유지하며 같은 upload_id를 중복 참조하지 않는다.
+상태 images 원소: id(UUID), width/height(1..4096), mime(image/png, image/jpeg, image/webp). 중복 id 금지.
 allowed=true는 reason=ready와 동치다. 알려진 비지원 모델·busy·AI 미초기화 사유를 고정 코드로 제공한다.
 명령 실패는 기존 extension_error(feature=chat_images_v1, code, 해당 command_id 또는 query_id)로 알린다. 조회 응답 5초, 예약 응답 5초를 넘기면 자동 반복하지 않고 오류를 표시한다.
 
@@ -29,9 +29,9 @@ allowed=true는 reason=ready와 동치다. 알려진 비지원 모델·busy·AI 
 
 PUT /companion/v1/input/{upload_id}. 기존 PC CA·고정 TLS 이름을 검증하고 리다이렉트/자동 재시도를 금지한다. Authorization: Bearer 등록 토큰, X-ENE-Connection: 현재 WSS 연결 UUID, Content-Type: application/octet-stream, 명시 Content-Length가 필수다. 쿼리·Origin·Range·Transfer-Encoding·Content-Encoding·인코딩된 임의 경로를 거절한다. URL에 토큰을 넣지 않는다.
 
-인증된 현재 WSS에서 발급된 동일 연결 예약만 사용한다. 선언 길이를 읽기 전에 검사하고 증분 수신 때도 검사한다. 원문은 메모리의 유한 버퍼만 사용한다. SHA·길이·실제 정지 JPEG/PNG·픽셀 디코드·긴 변2048 제한을 확인한 뒤에만 ready. 성공 200, JSON {"status":"ready"}, Cache-Control:no-store. 실패는 기존 고정 code JSON 및 400/401/404/408/409/429. 서버 예외/파일경로/입력 본문은 응답·로그에 넣지 않는다.
+인증된 현재 WSS에서 발급된 동일 연결 예약만 사용한다. 선언 길이를 읽기 전에 검사하고 증분 수신 때도 검사한다. 원문은 메모리의 유한 버퍼만 사용한다. SHA·길이·단일 프레임 JPEG·PNG·WebP의 실제 픽셀 디코드·한 변 4096px 제한을 확인한 뒤에만 ready. 성공 200, JSON {"status":"ready"}, Cache-Control:no-store. 실패는 기존 고정 code JSON 및 400/401/404/408/409/429. 서버 예외/파일경로/입력 본문은 응답·로그에 넣지 않는다.
 
-한 연결 동시 업로드1개, 보류 이미지4개/16MiB, PCM과 합산 17737216바이트(16777216+960000) 예약 한도다. 이전 연결 검증 worker가 남아도 공유 총예산에 포함한다. 예약 TTL120초, HTTP 유휴10초/총60초. 업로드 HTTP rate는 별도 초당2·burst8, 썸네일은 별도 제한을 쓴다. 단절·취소·등록/대화 교체·실패·만료는 미수락 자료를 폐기한다. 완료 시 현재 세대를 재검사한다.
+한 연결 동시 업로드1개, 보류 이미지는 4장·40MiB, 전체 입력 예약은 42,903,040바이트(40MiB + PCM 960,000바이트)까지다. 업로드와 썸네일이 동시에 디코드하는 픽셀은 총 16,777,216개까지다. 이전 연결 검증 worker가 남아도 공유 총예산에 포함한다. 예약 TTL120초, HTTP 유휴10초/총60초. 업로드 HTTP rate는 별도 초당2·burst8, 썸네일은 별도 제한을 쓴다. 단절·취소·등록/대화 교체·실패·만료는 미수락 자료를 폐기한다. 완료 시 현재 세대를 재검사한다.
 
 ## 수락·중복·복구
 

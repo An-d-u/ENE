@@ -248,13 +248,20 @@ class AttachmentBridgeMixin:
         is_current = getattr(self, "_companion_request_is_current", None)
         if request_ref is not None and callable(is_current) and not is_current(request_ref):
             return
-        if request_ref is not None and request_ref.source == "mobile" and getattr(self.llm_client, "supports_image_input", None) is False:
+        mobile = request_ref is not None and request_ref.source == "mobile"
+        if mobile and getattr(self.llm_client, "supports_image_input", None) is False:
             raise ValueError("image_input_unsupported")
         legacy_direct_mixin = not hasattr(self, "life_record_state")
         attachments_data = request.attachment_copies()
-        prepared_attachments = self._resolve_prepared_attachments(attachments_data)
+        verified_sizes = getattr(request, "verified_image_sizes", ()) if mobile else ()
+        if verified_sizes:
+            prepared_attachments = self._get_attachment_session().resolve_prepared_attachments(
+                attachments_data, self._prepare_attachment_payload, verified_image_sizes=verified_sizes
+            )
+        else:
+            prepared_attachments = self._resolve_prepared_attachments(attachments_data)
         runtime_attachments = self._normalize_attachment_runtime_state(prepared_attachments)
-        if request_ref is not None and request_ref.source == "mobile" and (
+        if mobile and (
             len(runtime_attachments) != len(attachments_data)
             or any(item.get("status") != "ready" or item.get("category") != "image" for item in runtime_attachments)
         ):

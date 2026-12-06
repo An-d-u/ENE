@@ -183,13 +183,12 @@ def _estimate_text_tokens(text: str, model_name: str = "") -> int:
         return max(1, math.ceil(len(content) / 4))
 
 
-def _estimate_image_tokens(payload: bytes) -> tuple[int, int, int]:
-    image = Image.open(io.BytesIO(payload))
-    width, height = image.size
-    tile_x = max(1, math.ceil(width / 512))
-    tile_y = max(1, math.ceil(height / 512))
-    token_estimate = max(256, tile_x * tile_y * 256)
-    return token_estimate, width, height
+def prepare_image_attachment(attachment: dict, size: tuple[int, int]) -> dict:
+    """실제 이미지에서 확인한 크기로 전송 메타데이터와 예상 토큰을 계산한다."""
+    width, height = size
+    tiles = max(1, math.ceil(width / 512)) * max(1, math.ceil(height / 512))
+    return {**attachment, "category": "image", "width": width, "height": height,
+            "tokenEstimate": tiles * 256, "status": "ready", "error": "", "extractedText": ""}
 
 
 def _extract_document_text(name: str, mime_type: str, payload: bytes) -> str:
@@ -241,10 +240,8 @@ def prepare_attachments(raw_attachments: Iterable[dict], model_name: str = "") -
 
         try:
             if category == "image":
-                token_estimate, width, height = _estimate_image_tokens(payload)
-                base_info["tokenEstimate"] = token_estimate
-                base_info["width"] = width
-                base_info["height"] = height
+                with Image.open(io.BytesIO(payload)) as image:
+                    base_info = prepare_image_attachment(base_info, image.size)
             elif category == "document":
                 extracted_text = _extract_document_text(name, mime_type, payload)
                 base_info["extractedText"] = extracted_text

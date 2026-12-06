@@ -1,5 +1,6 @@
 """현재 연결이 예약한 입력만 보관한다. 검증된 입력은 Qt에서 한 번 원자 이전한다."""
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
@@ -10,13 +11,14 @@ from uuid import uuid4
 
 from PIL import Image
 
-from .input_protocol import UPLOAD_LIMITS
+from .input_protocol import IMAGE_MIME_BY_FORMAT, MAX_IMAGE_COUNT, MAX_IMAGE_EDGE, UPLOAD_LIMITS
 from .protocol import ProtocolError, uuid_value
 
 
 IMAGE_BYTES = UPLOAD_LIMITS["image"]
 PCM_BYTES = UPLOAD_LIMITS["pcm"]
-TOTAL_BYTES = 4 * IMAGE_BYTES + PCM_BYTES
+TOTAL_BYTES = MAX_IMAGE_COUNT * IMAGE_BYTES + PCM_BYTES
+TOTAL_DECODE_PIXELS = MAX_IMAGE_EDGE ** 2
 UPLOAD_TTL = 120
 
 
@@ -39,29 +41,58 @@ class VerifiedInput:
         return len(self.body)
 
 
-def verify_input(body, purpose, expected_hash):
+def _webp_canvas_size(body):
+    """WebP 디코더가 캔버스를 할당하기 전에 세 가지 표준 헤더에서 크기만 읽는다."""
+    chunk = body[12:16]
+    if chunk == b"VP8X" and len(body) >= 30:
+        return int.from_bytes(body[24:27], "little") + 1, int.from_bytes(body[27:30], "little") + 1
+    if chunk == b"VP8L" and len(body) >= 25 and body[20] == 0x2F:
+        bits = int.from_bytes(body[21:25], "little")
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    if chunk == b"VP8 " and len(body) >= 30 and body[23:26] == bytes.fromhex("9d012a"):
+        return int.from_bytes(body[26:28], "little") & 0x3FFF, int.from_bytes(body[28:30], "little") & 0x3FFF
+    raise ValueError()
+
+
+@contextmanager
+def open_still_image(body, purpose, budget):
+    if not 0 < len(body) <= UPLOAD_LIMITS[purpose]:
+        raise ValueError()
+    with ExitStack() as resources:
+        header = None
+        if purpose == "image" and body[:4] == b"RIFF" and body[8:12] == b"WEBP":
+            fmt, size = "WEBP", _webp_canvas_size(body)
+        else:
+            formats = ("JPEG",) if purpose == "camera" else ("JPEG", "PNG")
+            header = resources.enter_context(Image.open(BytesIO(body), formats=formats))
+            if header.format not in formats or getattr(header, "n_frames", 1) != 1:
+                raise ValueError()
+            fmt, size = header.format, header.size
+        long_edge, short_edge = (1280, 720) if purpose == "camera" else (MAX_IMAGE_EDGE, MAX_IMAGE_EDGE)
+        if not 0 < min(size) <= short_edge or max(size) > long_edge:
+            raise ValueError()
+        resources.enter_context(budget.decoding(size[0] * size[1]))
+        if header is not None:
+            header.verify()
+        with Image.open(BytesIO(body), formats=(fmt,)) as image:
+            if image.size != size or getattr(image, "n_frames", 1) != 1:
+                raise ValueError()
+            yield image
+
+
+def verify_input(body, purpose, expected_hash, *, budget=None):
     if sha256(body).hexdigest() != expected_hash:
         raise InputError("upload_mismatch")
     if purpose == "pcm":
         if not 0 < len(body) <= PCM_BYTES or len(body) % 2:
             raise InputError("invalid_audio")
         return VerifiedInput(body, expected_hash, "audio/pcm")
-    if purpose not in {"image", "camera"} or not 0 < len(body) <= UPLOAD_LIMITS[purpose]:
+    if purpose not in {"image", "camera"}:
         raise InputError("invalid_image")
     try:
-        with Image.open(BytesIO(body)) as image:
-            if (image.format not in {"PNG", "JPEG"} or getattr(image, "n_frames", 1) != 1
-                    or not 0 < image.width <= 2048 or not 0 < image.height <= 2048):
-                raise InputError("invalid_image")
-            if purpose == "camera" and (image.format != "JPEG" or max(image.size) > 1280 or min(image.size) > 720):
-                raise InputError("invalid_image")
-            mime = "image/png" if image.format == "PNG" else "image/jpeg"
-            width, height = image.size
-            image.verify()
-        # verify는 픽셀 디코드와 다르므로 손상된 압축 데이터도 검사한다.
-        with Image.open(BytesIO(body)) as image:
+        with open_still_image(body, purpose, budget or InputBudget()) as image:
             image.load()
-        return VerifiedInput(body, expected_hash, mime, width, height)
+            return VerifiedInput(body, expected_hash, IMAGE_MIME_BY_FORMAT[image.format], *image.size)
     except InputError:
         raise
     except Exception:
@@ -74,6 +105,19 @@ class InputBudget:
     def __init__(self):
         self._lock = threading.Lock()
         self._bytes = 0
+        self._pixels = 0
+
+    @contextmanager
+    def decoding(self, pixels):
+        with self._lock:
+            if not 0 < pixels <= TOTAL_DECODE_PIXELS - self._pixels:
+                raise InputError("input_limit", 429)
+            self._pixels += pixels
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._pixels -= pixels
 
     def acquire(self, size):
         with self._lock:
@@ -105,7 +149,7 @@ class UploadStore:
     def __init__(self, context, *, clock=time.monotonic, budget=None):
         self.context = context
         self._clock = clock
-        self._budget = budget or InputBudget()
+        self.budget = budget or InputBudget()
         self._lock = threading.RLock()
         self._slots = {}
         self._active = None
@@ -144,7 +188,7 @@ class UploadStore:
         slot.verified = None
         # 검증 중인 바이트는 worker가 실제로 끝날 때 예산을 반환한다.
         if not slot.validating:
-            self._budget.release(slot.length)
+            self.budget.release(slot.length)
 
     def _slot(self, context, key):
         self._check(context)
@@ -215,9 +259,9 @@ class UploadStore:
                     if (slot.purpose, slot.length, slot.digest) != (purpose, byte_length, digest):
                         raise InputError("request_conflict", 409)
                     return key
-            if sum(slot.purpose == purpose for slot in self._slots.values()) >= (4 if purpose == "image" else 1):
+            if sum(slot.purpose == purpose for slot in self._slots.values()) >= (MAX_IMAGE_COUNT if purpose == "image" else 1):
                 raise InputError("input_limit", 429)
-            self._budget.acquire(byte_length)
+            self.budget.acquire(byte_length)
             key = str(uuid4())
             epoch = self._observation_epoch if purpose == "camera" and "observe" in self._camera_modes else None
             self._slots[key] = _Slot(command_id, purpose, byte_length, digest, self._clock() + UPLOAD_TTL,
@@ -264,7 +308,7 @@ class UploadStore:
             slot.buffer = None
             slot.validating = True
         try:
-            verified = verify_input(body, slot.purpose, slot.digest)
+            verified = verify_input(body, slot.purpose, slot.digest, budget=self.budget)
             with self._lock:
                 self._slot(context, key)
                 if slot.removed:
@@ -279,7 +323,7 @@ class UploadStore:
             with self._lock:
                 slot.validating = False
                 if slot.removed:
-                    self._budget.release(slot.length)
+                    self.budget.release(slot.length)
 
     def claim(self, context, descriptors, purpose, *, generation=None, mode="question"):
         with self._lock:
@@ -288,7 +332,7 @@ class UploadStore:
                 self._require_camera(generation)
                 if mode not in self._camera_modes:
                     raise InputError("stale_extension", 409)
-            limit = 4 if purpose == "image" else 1
+            limit = MAX_IMAGE_COUNT if purpose == "image" else 1
             if not 1 <= len(descriptors) <= limit:
                 raise InputError("invalid_request")
             keys = [item["upload_id"] for item in descriptors]

@@ -12,7 +12,10 @@ CAMERA_TYPES = frozenset({"camera_share", "camera_state", "camera_question", "ca
 UPLOAD_FEATURES = {"image": "chat_images_v1", "pcm": "stt_input_v1", "camera": "camera_v1"}
 PCM_MAX_MS = 30_000
 PCM_BYTES_PER_MS = 32  # 16kHz 모노 PCM16
-UPLOAD_LIMITS = {"image": 4 * 1024 * 1024, "pcm": PCM_MAX_MS * PCM_BYTES_PER_MS, "camera": 1024 * 1024}
+MAX_IMAGE_COUNT = 4
+MAX_IMAGE_EDGE = 4096
+IMAGE_MIME_BY_FORMAT = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
+UPLOAD_LIMITS = {"image": 10 * 1024 * 1024, "pcm": PCM_MAX_MS * PCM_BYTES_PER_MS, "camera": 1024 * 1024}
 INPUT_TYPES = UPLOAD_TYPES | IMAGE_TYPES | STT_TYPES | CAMERA_TYPES
 INPUT_FROM_PHONE = frozenset({"input_reserve", "input_cancel", "chat_images_send", "chat_images_request",
                              "chat_images_limits_request", "stt_limits_request", "stt_begin", "stt_transcribe", "stt_cancel",
@@ -73,15 +76,15 @@ def normalize_input(kind, body):
     elif kind == "chat_images_send":
         result.update(request_id=uuid_value(get("request_id")), text=text_value(get("text"), max_bytes=MAX_TEXT_BYTES))
         images = get("images")
-        if not isinstance(images, list) or not 1 <= len(images) <= 4:
+        if not isinstance(images, list) or not 1 <= len(images) <= MAX_IMAGE_COUNT:
             raise ProtocolError()
         result["images"] = []
         for item in images:
             item = _object(item)
             result["images"].append({
                 "upload_id": uuid_value(item.get("upload_id")), "sha256": _digest(item.get("sha256")),
-                "byte_length": integer_value(item.get("byte_length"), 1, 4194304),
-                "mime": _choice(item.get("mime"), {"image/png", "image/jpeg"}),
+                "byte_length": integer_value(item.get("byte_length"), 1, UPLOAD_LIMITS["image"]),
+                "mime": _choice(item.get("mime"), IMAGE_MIME_BY_FORMAT.values()),
             })
         if len({item["upload_id"] for item in result["images"]}) != len(images):
             raise ProtocolError()
@@ -93,15 +96,15 @@ def normalize_input(kind, body):
             result["attachment_revision"] = integer_value(get("attachment_revision"))
         if kind == "chat_images_state":
             images = get("images")
-            if not isinstance(images, list) or len(images) > 4:
+            if not isinstance(images, list) or len(images) > MAX_IMAGE_COUNT:
                 raise ProtocolError()
             result["images"] = []
             for item in images:
                 item = _object(item)
                 result["images"].append({
-                    "id": uuid_value(item.get("id")), "width": integer_value(item.get("width"), 1, 2048),
-                    "height": integer_value(item.get("height"), 1, 2048),
-                    "mime": _choice(item.get("mime"), {"image/png", "image/jpeg"}),
+                    "id": uuid_value(item.get("id")), "width": integer_value(item.get("width"), 1, MAX_IMAGE_EDGE),
+                    "height": integer_value(item.get("height"), 1, MAX_IMAGE_EDGE),
+                    "mime": _choice(item.get("mime"), IMAGE_MIME_BY_FORMAT.values()),
                 })
             if len({item["id"] for item in result["images"]}) != len(images):
                 raise ProtocolError()
@@ -127,5 +130,5 @@ def normalize_input(kind, body):
         if result["allowed"] != (result["reason"] == "ready"):
             raise ProtocolError()
         if kind == "chat_images_limits":
-            result["max_count"] = integer_value(get("max_count"), 4, 4)
+            result["max_count"] = integer_value(get("max_count"), MAX_IMAGE_COUNT, MAX_IMAGE_COUNT)
     return result

@@ -7,6 +7,7 @@ import json
 from uuid import uuid4
 
 from .extension_protocol import ExtensionContext
+from .input_protocol import MAX_IMAGE_COUNT
 from .input_uploads import InputError, UploadStore
 
 
@@ -23,9 +24,12 @@ class MobileImageAdmission:
 
     def materialize(self):
         images = self.store.claim(self.context, self.descriptors, "image")
-        return tuple({"id": str(uuid4()), "name": f"image-{index + 1}." + ("png" if item.mime == "image/png" else "jpg"),
-                      "type": item.mime, "dataUrl": "data:" + item.mime + ";base64," + base64.b64encode(item.body).decode("ascii")}
-                     for index, item in enumerate(images))
+        attachments = []
+        for index, item in enumerate(images, 1):
+            suffix = "jpg" if item.mime == "image/jpeg" else item.mime.removeprefix("image/")
+            attachments.append({"id": str(uuid4()), "name": f"image-{index}.{suffix}", "type": item.mime,
+                                "dataUrl": f"data:{item.mime};base64," + base64.b64encode(item.body).decode("ascii")})
+        return tuple(attachments), tuple((item.width, item.height) for item in images)
 
 
 class CompanionChatImagesBridge:
@@ -46,7 +50,7 @@ class CompanionChatImagesBridge:
         elif owner.life_record_state.phase != "idle" or (owner.worker and owner.worker.isRunning()):
             reason = "busy"
         return dict(conversation_id=owner.head().conversation_id, query_id=query_id,
-                    allowed=reason == "ready", reason=reason, max_count=4)
+                    allowed=reason == "ready", reason=reason, max_count=MAX_IMAGE_COUNT)
 
     def register(self, ref, message_id, attachments):
         if ref is None or ref.source != "mobile":
