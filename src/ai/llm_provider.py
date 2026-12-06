@@ -153,7 +153,7 @@ _NAMED_RESPONSE_WIRE_FORMATS = {
     "ollama": "ollama",
 }
 
-_CUSTOM_RESPONSE_WIRE_FORMATS = {
+CUSTOM_RESPONSE_WIRE_FORMATS = {
     LLMFormat.OPENAI_COMPATIBLE.value: "openai_chat",
     LLMFormat.OPENAI_RESPONSE_API.value: "openai_responses",
     LLMFormat.ANTHROPIC.value: "anthropic",
@@ -534,7 +534,7 @@ def _build_custom_api_client(
     _apply_response_identity(
         client,
         "custom_api",
-        _CUSTOM_RESPONSE_WIRE_FORMATS.get(format_value, "openai_chat"),
+        CUSTOM_RESPONSE_WIRE_FORMATS.get(format_value, "openai_chat"),
     )
     return client
 

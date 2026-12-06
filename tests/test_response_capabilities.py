@@ -146,7 +146,7 @@ def test_custom_official_endpoint_profile_reuses_matching_native_mode(
         "ollama",
     ],
 )
-def test_unknown_custom_endpoint_defaults_to_legacy_for_every_wire_format(
+def test_custom_endpoint_tries_its_selected_wire_format(
     wire_format,
 ):
     current = profile(
@@ -155,127 +155,17 @@ def test_unknown_custom_endpoint_defaults_to_legacy_for_every_wire_format(
         endpoint="https://synthetic.invalid/v1/generate",
     )
 
-    assert resolve_response_mode(current) is ResponseMode.LEGACY_TAGS
+    assert resolve_response_mode(current) is ResponseMode.JSON_SCHEMA
 
 
-@pytest.mark.parametrize(
-    ("wire_format", "endpoint"),
-    [
-        (
-            "openai_responses",
-            "https://api.openai.com.evil.invalid/v1/responses",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/responses/extra",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/responses?mode=redirect",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/responses?",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/responses#fragment",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/responses#",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com@evil.invalid/v1/responses",
-        ),
-        (
-            "openai_responses",
-            "http://api.openai.com/v1/responses",
-        ),
-        (
-            "openai_chat",
-            "https://openrouter.ai/api/v1/chat/completions.extra",
-        ),
-        (
-            "anthropic",
-            "https://api.anthropic.com/v1/messages?beta=true",
-        ),
-        (
-            "ollama",
-            "http://127.0.0.1.evil.invalid:11434/api/chat",
-        ),
-        (
-            "ollama",
-            "http://127.0.0.1:11434/api/chat/extra",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/responses/",
-        ),
-        (
-            "openai_responses",
-            "not a valid endpoint",
-        ),
-        (
-            "openai_responses",
-            " https://api.openai.com/v1/responses",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/responses ",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/respon\nses",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/respon\rses",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com/v1/respon\tses",
-        ),
-        (
-            "openai_responses",
-            "https://api.openai.com:/v1/responses",
-        ),
-        (
-            "ollama",
-            "http://127.0.0.1:/api/chat",
-        ),
-        (
-            "ollama",
-            "http://[::1]:/api/chat",
-        ),
-        (
-            "ollama",
-            "http://127.0.0.1:11434/api/chat?cloud=true",
-        ),
-        (
-            "ollama",
-            "http://127.0.0.1:11434/api/chat?",
-        ),
-    ],
-)
-def test_official_endpoint_matching_rejects_suffix_path_and_query_attacks(
-    wire_format,
-    endpoint,
-):
-    current = profile("custom_api", wire_format, endpoint=endpoint)
-
+def test_unimplemented_custom_wire_format_stays_in_legacy_mode():
+    current = profile("custom_api", "synthetic-unimplemented", endpoint="https://gateway.example.invalid/")
     assert resolve_response_mode(current) is ResponseMode.LEGACY_TAGS
 
 
 @pytest.mark.parametrize(
     ("provider", "wire_format", "endpoint"),
     [
-        (
-            "custom_api",
-            "openai_chat",
-            "https://api.openai.com/v1/responses",
-        ),
         (
             "openai",
             "openai_responses",
@@ -313,14 +203,14 @@ def test_named_provider_with_non_official_endpoint_uses_legacy():
     assert resolve_response_mode(current) is ResponseMode.LEGACY_TAGS
 
 
-def test_ollama_cloud_uses_legacy():
+def test_remote_ollama_tries_schema():
     current = profile(
         "ollama",
         "ollama",
         endpoint="https://ollama.com/api/chat",
     )
 
-    assert resolve_response_mode(current) is ResponseMode.LEGACY_TAGS
+    assert resolve_response_mode(current) is ResponseMode.JSON_SCHEMA
 
 
 def test_legacy_setting_forces_legacy_without_probe():

@@ -300,8 +300,9 @@ def test_screen_observation_uses_an_isolated_single_request(monkeypatch, cls):
 
 
 @pytest.mark.parametrize("cls", FORMATS)
-def test_retry_after_revocation_sends_only_text_and_hint(monkeypatch, cls):
+def test_legacy_retry_after_revocation_sends_only_text_and_hint(monkeypatch, cls):
     client = make_client(cls)
+    client.settings["structured_response_mode"] = "legacy"
     frame = ScreenFrame(JPEG, lambda: True)
     wire = []
 

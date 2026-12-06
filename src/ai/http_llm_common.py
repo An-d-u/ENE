@@ -31,6 +31,7 @@ from ..core.debug_logging import (
 )
 
 from ..conversation_format import prepend_message_time
+from .llm_provider import CUSTOM_RESPONSE_WIRE_FORMATS
 from .memory_context_builder import build_memory_context as build_common_memory_context
 from .openai_model_policy import normalize_reasoning_effort
 from .persona_names import resolve_prompt_persona_names
@@ -633,19 +634,16 @@ def default_response_mode(
     provider = _normalize_profile_value(profile.provider)
     wire_format = _normalize_profile_value(profile.wire_format)
     endpoint = str(profile.endpoint or "")
-    if not endpoint:
-        return _NAMED_PROVIDER_DEFAULT_MODES.get(
-            (provider, wire_format),
-            ResponseMode.LEGACY_TAGS,
-        )
-
     official = _official_profile_for_endpoint(wire_format, endpoint)
-    if official is None:
-        return ResponseMode.LEGACY_TAGS
-    official_provider, response_mode = official
-    if provider not in {"custom_api", official_provider}:
-        return ResponseMode.LEGACY_TAGS
-    return response_mode
+    if official is not None and provider in {"custom_api", official[0]}:
+        return official[1]
+    if provider == "custom_api" and wire_format in CUSTOM_RESPONSE_WIRE_FORMATS.values():
+        return ResponseMode.JSON_SCHEMA
+    if provider == "ollama" and wire_format == "ollama":
+        return ResponseMode.JSON_SCHEMA
+    if not endpoint:
+        return _NAMED_PROVIDER_DEFAULT_MODES.get((provider, wire_format), ResponseMode.LEGACY_TAGS)
+    return ResponseMode.LEGACY_TAGS
 
 
 def resolve_response_mode(
@@ -1803,6 +1801,7 @@ class _CommonMixin:
         prompt: str,
     ) -> HTTPStructuredOneShotRequestDescriptor:
         """현재 설정과 fresh schema로 capability별 생활 기록 요청을 고정한다."""
+        settings = self._runtime_prompt_settings_source()
         profile = ProviderProfile(
             provider=str(getattr(self, "provider_name", "") or ""),
             wire_format=str(getattr(self, "wire_format", "") or ""),
@@ -1812,9 +1811,7 @@ class _CommonMixin:
         request = StructuredOneShotRequest(
             kind=LLMRequestKind.LIFE_RECORD,
             prompt=prompt,
-            system_instruction=build_life_record_system_instruction(
-                self._runtime_prompt_settings_source()
-            ),
+            system_instruction=build_life_record_system_instruction(settings),
             schema=get_life_record_output_schema(),
             schema_id=LIFE_RECORD_SCHEMA_ID,
             schema_version=LIFE_RECORD_SCHEMA_VERSION,
@@ -1828,7 +1825,7 @@ class _CommonMixin:
         )
         resolved_mode = _HTTP_RESPONSE_CAPABILITY_REGISTRY.resolve(
             profile,
-            "auto",
+            str(_settings_to_dict(settings).get("structured_response_mode", "auto") or "auto"),
             schema_version=request.schema_version,
             capability_key=capability_key,
         )

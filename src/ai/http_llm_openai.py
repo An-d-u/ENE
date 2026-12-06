@@ -131,7 +131,7 @@ class OpenAICompatibleClient(_ScreenClientMixin):
                 },
             }
             provider_name = str(self.provider_name or "").strip().lower()
-            if (
+            if self.wire_format == "openai_chat" and (
                 provider_name == "openrouter"
                 or self.endpoint.casefold()
                 == _OPENROUTER_CHAT_ENDPOINT.casefold()
@@ -1124,6 +1124,7 @@ class MistralClient(OpenAICompatibleClient):
         }
         if generation_params["max_tokens"] > 0:
             payload["max_tokens"] = generation_params["max_tokens"]
+        self._apply_structured_response_payload(payload, request_descriptor)
         timeout = request_descriptor.timeout_seconds if request_descriptor is not None else 60
         response = _post_with_safe_errors(
             self.provider_name, self.endpoint, requests.post, request_descriptor=request_descriptor,

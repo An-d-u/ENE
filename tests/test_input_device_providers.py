@@ -17,13 +17,13 @@ from tests.gemini_structured_fixtures import (
 )
 
 CASES = [
-    (parity._build_task10_openai_chat_client, "_request_openai", True),
-    (parity._build_task10_openai_responses_client, "_request_responses", True),
-    (parity._build_task10_mistral_client, "_request_openai", False),
-    (parity._build_task10_google_client, "_request_google", False),
-    (parity._build_task10_cohere_client, "_request_cohere", False),
-    (parity._build_task10_anthropic_client, "_request_anthropic", True),
-    (parity._build_task10_ollama_client, "_request_ollama", True),
+    (parity._build_task10_openai_chat_client, "_request_openai"),
+    (parity._build_task10_openai_responses_client, "_request_responses"),
+    (parity._build_task10_mistral_client, "_request_openai"),
+    (parity._build_task10_google_client, "_request_google"),
+    (parity._build_task10_cohere_client, "_request_cohere"),
+    (parity._build_task10_anthropic_client, "_request_anthropic"),
+    (parity._build_task10_ollama_client, "_request_ollama"),
 ]
 MARKER = "[Input device context]"
 TEXT = "가상 격자를 세 칸으로 나눕니다."
@@ -38,13 +38,13 @@ async def empty_memory(*args, **kwargs):
     return ""
 
 
-@pytest.mark.parametrize("factory,method,native", CASES)
+@pytest.mark.parametrize("factory,method", CASES)
 @pytest.mark.parametrize("mode", ["plain", "memory", "images"])
 @pytest.mark.parametrize("device", ["pc", "mobile"])
-def test_http_final_input_only(monkeypatch, factory, method, native, mode, device):
+def test_http_final_input_only(monkeypatch, factory, method, mode, device):
     client = factory()
     monkeypatch.setattr(client, "_build_memory_context", empty_memory)
-    carrier = native_final_reply() if native else legacy_final_reply()
+    carrier = native_final_reply()
     records = install_client_request_sequence(
         monkeypatch, client, method, [carrier, carrier]
     )
