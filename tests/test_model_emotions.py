@@ -167,6 +167,7 @@ def test_legacy_default_model_path_supports_manual_installation(tmp_path, monkey
 
     assert DEFAULT_MODEL_JSON_PATH == "assets/live2d_models/hiyori/runtime/hiyori_pro_t11.model3.json"
     monkeypatch.setenv("ENE_USER_DATA_DIR", str(tmp_path / "profile"))
+    assert get_available_model_emotions(settings_source={}, base_path=tmp_path) == ["normal"]
     assert get_available_model_emotions(
         settings_source={},
         base_path=tmp_path,
