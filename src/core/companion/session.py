@@ -21,6 +21,20 @@ from .extension_protocol import (
 )
 
 
+MAX_CONSECUTIVE_RATE_REJECTIONS = 8
+
+
+def _input_references(message):
+    fields = message.fields
+    if message.type == "chat_images_send":
+        return tuple(("image", image) for image in fields["images"])
+    if message.type in {"camera_question", "camera_observation"}:
+        return (("camera", fields["frame"]),)
+    if message.type == "stt_transcribe":
+        return (("pcm", fields),)
+    return ()
+
+
 class SessionError(ValueError):
     def __init__(self, code):
         self.code = code
@@ -340,6 +354,8 @@ class CompanionSession:
             interval=heartbeat_interval, timeout=heartbeat_timeout
         )
         self._rate = TokenBucket(10, 20)
+        self._rate_rejections = 0
+        self._admitted_inputs = {}
         self._control_rate = TokenBucket(20, 40)
         self._commands = asyncio.Queue(maxsize=20)
         self._extension_rate = TokenBucket(30, 60)
@@ -626,6 +642,24 @@ class CompanionSession:
                     continue
             await self._wake.wait()
 
+    def _reject_rate_limited(self, message):
+        self._rate_rejections += 1
+        if self._rate_rejections >= MAX_CONSECUTIVE_RATE_REJECTIONS:
+            raise SessionError("rate_limited")
+        identifiers = {k: message.fields[k] for k in ("request_id", "command_id", "query_id") if k in message.fields}
+        request = identifiers.get("request_id")
+        if request is not None and any(
+            item.fields.get("request_id") == request and item.fields.get("conversation_id") == message.fields.get("conversation_id")
+            for item in self._admitted_inputs.values()
+        ):
+            # 같은 ID로 이미 접수한 작업의 결과가 뒤따른다.
+            return
+        if not identifiers:
+            identifiers["rejected_type"] = message.type
+            if message.type == "camera_share":
+                identifiers["camera_generation"] = message.fields["generation"]
+        self.queue({"type": "error", "protocol_version": 1, "code": "rate_limited", **identifiers}, control=True)
+
     async def _reader(self):
         async for item in self.ws:
             self._validate_connection()
@@ -644,8 +678,7 @@ class CompanionSession:
                 | EXTENSION_TYPES,
             )
             if message.type in EXTENSION_TYPES:
-                if not self._extension_rate.take():
-                    raise SessionError("rate_limited")
+                has_token = self._extension_rate.take()
                 try:
                     validate_extension(
                         message,
@@ -654,24 +687,41 @@ class CompanionSession:
                         direction="from_phone",
                     )
                 except ProtocolError:
+                    if not has_token:
+                        self._reject_rate_limited(message)
                     continue
+                query = message.type == "chat_actions_request"
+                coalesced = query and self._queued_chat_query is not None
+                admitted = has_token and (coalesced or not self._extensions.full())
                 if message.type == "camera_share":
                     # Qt 명령 큐가 밀려 있어도 공유 해제 직후 이전 프레임의 전송을 막는다.
                     fields = message.fields
                     try:
                         self.uploads.configure_camera(self.extension_context, fields["generation"],
-                                                      question=fields["question"], observe=fields["observe"])
+                                                      question=fields["question"], observe=fields["observe"],
+                                                      admitted=admitted)
                     except InputError:
+                        if not admitted:
+                            self._reject_rate_limited(message)
                         continue
-                try:
-                    if message.type == "chat_actions_request":
-                        queued = self._queued_chat_query
-                        self._queued_chat_query = message
-                        if queued is not None:
-                            continue
+                references = _input_references(message)
+                if not admitted:
+                    if references:
+                        pending = {ref["upload_id"] for queued in self._admitted_inputs.values()
+                                   for _, ref in _input_references(queued)}
+                        for purpose, ref in references:
+                            if ref["upload_id"] not in pending:
+                                self.uploads.discard_rejected(self.extension_context, purpose, ref,
+                                                             generation=message.fields.get("generation"))
+                    self._reject_rate_limited(message)
+                    continue
+                if not coalesced:
                     self._extensions.put_nowait(message)
-                except asyncio.QueueFull:
-                    raise SessionError("rate_limited") from None
+                    if references or "request_id" in message.fields:
+                        self._admitted_inputs[id(message)] = message
+                if query:
+                    self._queued_chat_query = message
+                self._rate_rejections = 0
                 continue
             if message.type in {"ping", "pong"}:
                 if not self._control_rate.take():
@@ -689,12 +739,14 @@ class CompanionSession:
                     )
                 continue
             if not self._rate.take():
-                raise SessionError("rate_limited")
+                self._reject_rate_limited(message)
+                continue
             if message.type == "sync_request":
                 self.synced = False
                 self._ever_synced = self._snapshot_active = True
                 self._pending_ids = tuple(message.fields["pending_request_ids"])
                 self._pump.request_sync(self._pending_ids)
+                self._rate_rejections = 0
             elif not self.synced:
                 self.queue(
                     {
@@ -708,8 +760,11 @@ class CompanionSession:
             else:
                 try:
                     self._commands.put_nowait(message)
+                    self._admitted_inputs[id(message)] = message
                 except asyncio.QueueFull:
-                    raise SessionError("rate_limited") from None
+                    self._reject_rate_limited(message)
+                else:
+                    self._rate_rejections = 0
 
     async def _command_worker(self):
         while True:
@@ -737,6 +792,8 @@ class CompanionSession:
                     },
                     control=True,
                 )
+            finally:
+                self._admitted_inputs.pop(id(message), None)
 
     async def _extension_worker(self):
         while True:
@@ -845,6 +902,8 @@ class CompanionSession:
                     },
                     control=True,
                 )
+            finally:
+                self._admitted_inputs.pop(id(message), None)
 
     def _chat_action_error(self, message, state, code):
         self.queue({

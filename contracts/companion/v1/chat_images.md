@@ -4,7 +4,7 @@
 
 ## 공통 봉투
 
-모든 메시지: type, protocol_version=1, registration_generation(1 이상 정수), server_epoch/connection_generation/conversation_id(UUID). 현재 등록·실행·연결·대화와 모두 일치해야 한다. 방향·협상 검사를 먼저 수행한다. 기존 65536바이트 봉투 및 16384바이트 UTF-8 전송 텍스트 상한을 유지한다. SHA-256은 소문자 64자리 hex다. 정상·비정상 공통 사례는 chat_images_cases.json이다.
+모든 메시지: type, protocol_version=1, registration_generation(1 이상 정수), server_epoch/connection_generation/conversation_id(UUID). 현재 등록·실행·연결·대화와 모두 일치해야 한다. 방향·협상 검사를 먼저 수행한다. 사진과 함께 보내는 텍스트는 UTF-8 65,536바이트, 전송 봉투는 262,144바이트까지다. SHA-256은 소문자 64자리 hex다. 정상·비정상 공통 사례는 chat_images_cases.json이다.
 
 ## 메시지
 

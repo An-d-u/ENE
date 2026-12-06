@@ -7,6 +7,7 @@ import time
 from ..stt_service import SttSettings, SttBusy, recording_limits, shared_stt_service
 from .input_protocol import PCM_BYTES_PER_MS, PCM_MAX_MS
 from .input_uploads import InputError
+from .protocol import MAX_TEXT_BYTES
 
 
 def capture_stt_settings(owner):
@@ -104,7 +105,7 @@ class SttInput:
             text = await asyncio.wait_for(asyncio.shield(worker), 120)
             if not text.strip():
                 raise InputError("no_speech")
-            if len(text.encode("utf-8")) > 16384:
+            if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
                 raise InputError("text_too_large")
             if self.recording is item:
                 self._emit("stt_result", item.context, command_id=item.command, status="complete", text=text, reason="ready")

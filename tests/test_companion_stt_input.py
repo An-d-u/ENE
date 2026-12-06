@@ -65,7 +65,8 @@ def test_mobile_stt_respects_both_pc_and_transport_limits(monkeypatch, pc_max_se
 def test_begin_captures_settings_and_result_never_creates_chat():
     async def operation(session, emitted, settings, message, upload):
         seen = []
-        service = SharedSttService(SimpleNamespace(configure=lambda **value: seen.append(value), transcribe_pcm16=lambda _: "합성 인식 결과"))
+        transcript = "가" * 21845 + "."
+        service = SharedSttService(SimpleNamespace(configure=lambda **value: seen.append(value), transcribe_pcm16=lambda _: transcript))
         boundary = SttInput(session, service)
         await boundary.receive(message("stt_begin"))
         settings[0] = SttSettings(language="ja")
@@ -73,7 +74,7 @@ def test_begin_captures_settings_and_result_never_creates_chat():
         await boundary.task
         assert seen[0]["language"] == "ko"
         assert [item["type"] for item in emitted] == ["stt_ready", "stt_result"]
-        assert emitted[-1]["text"] == "합성 인식 결과"
+        assert emitted[-1]["text"] == transcript
         assert session.uploads.reserved_bytes == 0
     run_case(operation)
 

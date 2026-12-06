@@ -134,7 +134,7 @@ PC 테스트 신규 파일은 각 Task에 명시한다. 기존 테스트를 무�
 | QR | `protocol_version`, `server_id`, `pairing_id`, `expires_at`(UTC RFC3339), `secret`(난수 32바이트 base64url), `addresses:[{host,port}]`와 필수 `transport:"tls_v1"`, `ca_certificate`(공개 CA DER의 base64). 최대 2 KiB, CA DER 768바이트, 주소 최대 8개. 현재 코드·계약에는 TLS 필드 미반영 |
 | 연결 제한 | 주소당 연결/정보 조회 3초, 최초 hello/페어링 메시지 5초, QR 120초, 정상 WS 종료 유예 2초 |
 | 생존 확인 | 양쪽 앱 수준 `ping` 15초, 대응 `pong` 10초. nonce와 현재 연결 세대로 검증, 단조 시계 |
-| 수신 크기 | 일반 JSON 최대 64 KiB, 인증 전 첫 본문 최대 8 KiB, 입력 텍스트 UTF-8 최대 16 KiB |
+| 수신 크기 | 일반 JSON 최대 256 KiB, 인증 전 첫 본문 최대 8 KiB, 입력 텍스트 UTF-8 최대 64 KiB |
 | 스냅샷 | 직렬화 데이터 최대 32 MiB·공개 메시지 최대 50,000개, 부분 raw 바이트 32 KiB를 base64로 전송, 전체 수신 120초·진행 무응답 10초 |
 | 단일 PC 메시지 | 전송 가능한 텍스트 최대 1 MiB. 초과해도 PC 기록을 자르지 않고 모바일 동기화를 명시적으로 실패 처리 |
 | 이벤트 대기열 | 연결당 256개 또는 4 MiB 중 먼저 초과하면 `slow_consumer` 후 종료·전체 재동기화 |
@@ -143,7 +143,7 @@ PC 테스트 신규 파일은 각 Task에 명시한다. 기존 테스트를 무�
 
 스냅샷 자원은 이벤트 대기열과 별도로 제한한다. 활성 일반 연결마다 캡처 대기·직렬화·송신을 포함한 스냅샷 작업은 한 개만 유지한다. 같은 상태에 대한 중복 `sync_request`는 진행 중 작업으로 병합한다. 편집/reset으로 무효화되면 세대를 올리고 기존 작업을 취소·정리한 뒤 최신 상태의 재동기화 한 건만 시작한다. 이미 Qt 큐에 있는 캡처의 늦은 결과는 폐기하며, 결과가 돌아오기 전에 새 캡처를 계속 추가하지 않는다. Android 조립기도 하나만 유지한다. 32 MiB는 직렬화 데이터 한도이지 전체 프로세스 메모리 한도가 아니므로 파싱 객체·직렬화 복사본을 포함한 최대 메모리는 긴 대화 시험에서 별도로 측정한다.
 
-64 KiB는 양쪽의 애플리케이션 메시지 한도다. PC는 aiohttp 수신 한도를 적용하고 송신 전에도 검사한다. Android는 callback에서 검사 후 한도가 있는 처리 대기열로 전달한다. 다만 OkHttp 5.3.2는 메시지 전체를 버퍼링한 뒤 callback하므로 이 검사만으로 악의적인 서버의 초대형 메시지에 대한 수신 전 메모리 상한을 보장하지 않는다([해당 버전 구현](https://raw.githubusercontent.com/square/okhttp/parent-5.3.2/okhttp/src/commonJvmAndroid/kotlin/okhttp3/internal/ws/WebSocketReader.kt)). V1의 신뢰하는 PC·개인 LAN 범위와 이 잔여 한계를 안내하며, 자체 WebSocket 구현을 추가하지 않는다.
+256 KiB는 양쪽의 일반 메시지 한도다. 공개 이벤트와 작은 제어 메시지에는 [기본 계약](../../../contracts/companion/v1/protocol.md)의 개별 한도가 적용된다. PC는 aiohttp 수신 한도를 적용하고 송신 전에도 검사한다. Android는 callback에서 검사 후 한도가 있는 처리 대기열로 전달한다. 다만 OkHttp 5.3.2는 메시지 전체를 버퍼링한 뒤 callback하므로 이 검사만으로 악의적인 서버의 초대형 메시지에 대한 수신 전 메모리 상한을 보장하지 않는다([해당 버전 구현](https://raw.githubusercontent.com/square/okhttp/parent-5.3.2/okhttp/src/commonJvmAndroid/kotlin/okhttp3/internal/ws/WebSocketReader.kt)). V1의 신뢰하는 PC·개인 LAN 범위와 이 잔여 한계를 안내하며, 자체 WebSocket 구현을 추가하지 않는다.
 
 주소 편집은 호스트와 1~65535 포트만 허용한다. scheme·userinfo·path·query 입력은 거절한다. IPv4 바인딩을 유지하고 IPv6 전용 대상은 미지원 안내를 낸다. 인증정보를 보낼 때 리다이렉트·시스템 프록시·자동 자격증명 공급자를 사용하지 않는다. TLS 전환 후에는 고정 서버 이름과 실제 접속 주소를 분리하고 QR/보관된 CA로 `/info`부터 신원을 검증한다. `/info`의 PC 식별자 확인 외에도 실제 페어링·일반 WSS 연결마다 TLS 체인·서버 이름 검증이 필요하며, 검증 이전에는 QR 비밀값·토큰을 전송하지 않는다. 단순 ID 비교만으로 이를 대체하지 않는다.
 

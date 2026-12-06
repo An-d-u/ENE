@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import math
 import re
 
-from .protocol import MAX_TEXT_BYTES, ProtocolError, integer_value, text_value, uuid_value
+from .protocol import MAX_TEXT_BYTES, MAX_WIRE_BYTES, ProtocolError, integer_value, text_value, uuid_value
 from .input_protocol import INPUT_TYPES, INPUT_FROM_PHONE, input_feature, normalize_input
 
 
@@ -139,13 +139,14 @@ class ExtensionContext:
 
 
 def wire_limit(kind):
-    return (
-        2048
-        if kind in SMALL_TYPES or kind in INTERVAL_TYPES
-        else 49152
-        if kind == "character_settings_patch"
-        else 65536
-    )
+    if kind in SMALL_TYPES or kind in INTERVAL_TYPES:
+        return 2048
+    if kind == "character_settings_patch":
+        return 49152
+    if kind in {"chat_action", "chat_images_send", "camera_question", "stt_result"}:
+        return MAX_WIRE_BYTES
+    # 작은 확장과 공개 이벤트는 구형 앱도 수신한다. 긴 이벤트는 기존 스냅샷 경로로 전달한다.
+    return 65536 if kind in EXTENSION_TYPES or kind == "event" else MAX_WIRE_BYTES
 
 
 def negotiate(offered, supported=()):

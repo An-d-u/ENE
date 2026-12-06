@@ -197,17 +197,19 @@ class UploadStore:
             raise InputError("upload_not_found", 404)
         return slot
 
-    def configure_camera(self, context, generation, *, question, observe):
+    def configure_camera(self, context, generation, *, question, observe, admitted=True):
         """렌즈나 공유 모드를 바꾸면 이전 수신·검증·전송 권한을 함께 폐기한다."""
         with self._lock:
             self._check(context)
             if type(generation) is not int or generation <= self._camera_generation:
                 raise InputError("stale_extension", 409)
-            self._camera_generation = generation
-            self._camera_requested = frozenset(mode for mode, enabled in (("question", question), ("observe", observe))
-                                               if enabled)
-            self._camera_modes = frozenset()
+            self._camera_requested = self._camera_modes = frozenset()
             self._discard_camera_slots()
+            if admitted:
+                # 제한 중에도 이전 프레임은 폐기한다. 거절된 새 세대는 다시 시도할 수 있다.
+                self._camera_generation = generation
+                self._camera_requested = frozenset(mode for mode, enabled in (("question", question), ("observe", observe))
+                                                   if enabled)
 
     def _discard_camera_slots(self):
         for key, slot in tuple(self._slots.items()):
@@ -353,6 +355,18 @@ class UploadStore:
             for key in keys:
                 self._discard(key)
             return tuple(result)
+
+    def discard_rejected(self, context, purpose, ref, *, generation=None):
+        """지금 거절된 입력과 일치하는 완료 슬롯만 반환한다."""
+        key = ref["upload_id"]
+        with self._lock:
+            slot = self._slots.get(key)
+            if (self.context != context or slot is None or slot.verified is None or slot.purpose != purpose
+                    or slot.length != ref["byte_length"] or slot.digest != ref["sha256"]
+                    or ("mime" in ref and slot.verified.mime != ref["mime"])
+                    or (purpose == "camera" and self._camera_generation != generation)):
+                return
+            self._discard(key)
 
     def cancel(self, context, key):
         with self._lock:

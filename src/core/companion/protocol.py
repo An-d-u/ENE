@@ -11,9 +11,9 @@ from uuid import UUID
 
 
 PROTOCOL_VERSION = 1
-MAX_WIRE_BYTES = 65536
+MAX_WIRE_BYTES = 262144
 MAX_PREAUTH_BYTES = 8192
-MAX_TEXT_BYTES = 16384
+MAX_TEXT_BYTES = 65536
 MAX_PUBLIC_TEXT_BYTES = 1048576
 MAX_SNAPSHOT_BYTES = 33554432
 MAX_MESSAGES = 50000
@@ -232,6 +232,8 @@ def _normalize(body):
             ),
             capabilities=_capabilities(body.get("capabilities", [])),
         )
+        if "max_text_bytes" in body:
+            result["max_text_bytes"] = integer_value(body["max_text_bytes"], 1)
     elif kind == "sync_request":
         result["pending_request_ids"] = _uuid_list(
             body.get("pending_request_ids", []), 1
@@ -323,8 +325,13 @@ def _normalize(body):
         result["nonce"] = uuid_value(body.get("nonce"))
     elif kind == "error":
         result["code"] = _symbol(body.get("code"))
-        if "request_id" in body:
-            result["request_id"] = uuid_value(body["request_id"])
+        for key in ("request_id", "command_id", "query_id"):
+            if key in body:
+                result[key] = uuid_value(body[key])
+        if result["code"] == "rate_limited" and "rejected_type" in body:
+            result["rejected_type"] = _symbol(body["rejected_type"])
+            if result["rejected_type"] == "camera_share" and "camera_generation" in body:
+                result["camera_generation"] = integer_value(body["camera_generation"], 1)
     else:
         raise ProtocolError("unsupported_command")
     return WireMessage(kind, _freeze(result))

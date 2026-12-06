@@ -58,16 +58,12 @@ def test_wire_limit_and_utf8_input_limit():
         "conversation_id": sample_id(2),
         "request_id": sample_id(3),
     }
-    assert (
-        decode_message(
-            json.dumps({**body, "text": "🪐" * 4096}, ensure_ascii=False)
-        ).to_dict()["text"]
-        == "🪐" * 4096
-    )
+    text = "🪐" * 16384
+    assert decode_message(json.dumps({**body, "text": text})).fields["text"] == text
     with pytest.raises(ProtocolError, match="text_too_large"):
-        decode_message(json.dumps({**body, "text": "🪐" * 4097}, ensure_ascii=False))
+        decode_message(json.dumps({**body, "text": text + "a"}, ensure_ascii=False))
     with pytest.raises(ProtocolError, match="message_too_large"):
-        decode_message(" " * 65537)
+        decode_message(" " * 262145)
 
 
 def test_unknown_nested_fields_have_depth_limit():
