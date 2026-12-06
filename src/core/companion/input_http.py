@@ -8,7 +8,7 @@ from .connection_resources import MediaError
 from .adapter import AdapterError
 from .image_thumbnail import thumbnail
 from .input_protocol import UPLOAD_FEATURES, UPLOAD_LIMITS
-from .input_uploads import InputError
+from .input_uploads import DecodeBusy, InputError
 from .media_http import media_response, validate_policy
 from .protocol import ProtocolError, uuid_value
 
@@ -62,7 +62,13 @@ class InputHttp:
                         break
                     session.uploads.append(context, key, chunk)
                 # 디코드·해시 검증은 heartbeat/UI 스레드 밖에서 한다.
-                await asyncio.to_thread(session.uploads.finish, context, key)
+                try:
+                    await asyncio.to_thread(session.uploads.finish, context, key)
+                except DecodeBusy:
+                    # 검증 전인 원본과 예약을 유지해 같은 업로드 ID로 재시도할 수 있다.
+                    current()
+                    started = False
+                    raise
                 current()
             started = False
             return web.json_response({"status": "ready"}, headers={"Cache-Control": "no-store"})

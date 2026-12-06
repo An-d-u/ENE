@@ -143,10 +143,10 @@ def wire_limit(kind):
         return 2048
     if kind == "character_settings_patch":
         return 49152
-    if kind in {"chat_action", "chat_images_send", "camera_question", "stt_result"}:
+    if kind in {"send_text", "chat_action", "chat_images_send", "camera_question", "stt_result"}:
         return MAX_WIRE_BYTES
-    # 작은 확장과 공개 이벤트는 구형 앱도 수신한다. 긴 이벤트는 기존 스냅샷 경로로 전달한다.
-    return 65536 if kind in EXTENSION_TYPES or kind == "event" else MAX_WIRE_BYTES
+    # 공개 이벤트는 초과 시 스냅샷을 사용하고 나머지 제어 프레임도 종전 한도를 유지한다.
+    return 65536
 
 
 def negotiate(offered, supported=()):

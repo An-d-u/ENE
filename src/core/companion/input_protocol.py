@@ -72,9 +72,9 @@ def normalize_input(kind, body):
                                    mime=_choice(frame["mime"], {"image/jpeg"}))
             if kind == "camera_question":
                 result.update(request_id=uuid_value(get("request_id")),
-                              text=text_value(get("text"), max_bytes=MAX_TEXT_BYTES, nonblank=True))
+                              text=text_value(get("text"), max_bytes=MAX_TEXT_BYTES, limit_code="text_too_large", nonblank=True))
     elif kind == "chat_images_send":
-        result.update(request_id=uuid_value(get("request_id")), text=text_value(get("text"), max_bytes=MAX_TEXT_BYTES))
+        result.update(request_id=uuid_value(get("request_id")), text=text_value(get("text"), max_bytes=MAX_TEXT_BYTES, limit_code="text_too_large"))
         images = get("images")
         if not isinstance(images, list) or not 1 <= len(images) <= MAX_IMAGE_COUNT:
             raise ProtocolError()
@@ -121,7 +121,7 @@ def normalize_input(kind, body):
             raise ProtocolError()
     elif kind == "stt_result":
         status = result["status"] = _choice(get("status"), {"complete", "failed", "cancelled"})
-        value = result["text"] = text_value(get("text"), max_bytes=MAX_TEXT_BYTES)
+        value = result["text"] = text_value(get("text"), max_bytes=MAX_TEXT_BYTES, limit_code="text_too_large")
         result["reason"] = _code(get("reason"))
         if (status == "complete" and not value.strip()) or (status != "complete" and value):
             raise ProtocolError()

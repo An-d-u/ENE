@@ -22,7 +22,7 @@
 query_id/command_id/upload_id는 UUID. min_ms=0..30000, max_ms=max(1,min_ms)..30000. allowed=true와 reason=ready는 동치다.
 PCM16LE 16kHz 모노, 길이2..960000 짝수, 최대30초. 입력 파일·WAV 헤더를 받지 않는다. SHA 소문자64hex. 업로드 예약 명령 ID와 인식 명령 ID는 별개이며 입력 참조는 같은 연결에서 검증한다.
 
-status는 complete/failed/cancelled. complete는 비어있지 않은 UTF-8 65,536바이트 이하 text, 다른 상태는 빈 text. reason은 고정 코드. 실패 예외·녹음·인식 원문은 로그/진단에 남기지 않는다. 구문/현재 권한 오류는 extension_error(feature=stt_input_v1, code, command_id 또는 query_id). 조회/시작 ACK는5초, 모델준비+인식은120초, HTTP 전송은 별도 유휴10초/총60초.
+status는 complete/failed/cancelled. complete에는 비어 있지 않은 텍스트가 들어간다. UTF-8 결과 상한은 앱이 hello.max_text_bytes로 광고한 값과 65,536바이트 중 작은 값이다. 미광고 앱에는 16,384바이트가 적용된다. 한도를 넘으면 status=failed, reason=text_too_large, 빈 text로 알리고 원문은 자르지 않는다. failed와 cancelled의 text는 빈 문자열이다. reason은 고정 코드. 실패 예외·녹음·인식 원문은 로그/진단에 남기지 않는다. 구문/현재 권한 오류는 extension_error(feature=stt_input_v1, code, command_id 또는 query_id). 조회/시작 ACK는5초, 모델준비+인식은120초, HTTP 전송은 별도 유휴10초/총60초.
 
 ## 녹음 수명
 

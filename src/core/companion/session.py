@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from aiohttp import WSMsgType
 
-from .protocol import ProtocolError, WireMessage, decode_message, encode_message
+from .protocol import LEGACY_TEXT_BYTES, MAX_TEXT_BYTES, ProtocolError, WireMessage, decode_message, encode_message
 from .transcript import CapturedTranscript, TranscriptError
 from .connection_resources import ConnectionResources
 from .input_uploads import UploadStore, InputError
@@ -81,6 +81,7 @@ class TokenBucket:
         self._rate, self._burst = rate, burst
         self._clock = clock
         self._tokens = float(burst)
+        self._rejections = 0
         self._updated = clock()
 
     def take(self):
@@ -93,6 +94,14 @@ class TokenBucket:
             return False
         self._tokens = max(0, self._tokens - 1)
         return True
+
+    def note_rejection(self):
+        self._rejections += 1
+        if self._rejections >= MAX_CONSECUTIVE_RATE_REJECTIONS:
+            raise SessionError("rate_limited")
+
+    def note_admission(self):
+        self._rejections = 0
 
 
 class PreauthLimiter:
@@ -323,12 +332,14 @@ class CompanionSession:
         heartbeat_interval=15,
         heartbeat_timeout=10,
         input_budget=None,
+        peer_text_limit=LEGACY_TEXT_BYTES,
     ):
         self.ws, self.adapter, self.context = ws, adapter, context
         self._validate_connection = validate_connection or (lambda: None)
         self.server_epoch = ready["server_epoch"]
         self.conversation_id = ready["conversation_id"]
         self.capabilities = tuple(ready.get("capabilities", ()))
+        self.peer_text_limit = min(peer_text_limit, MAX_TEXT_BYTES)
         self.uploads = UploadStore(self.extension_context, budget=input_budget)
         self.input_rate = TokenBucket(2, 8)
         self.thumbnail_rate = TokenBucket(4, 8)
@@ -354,7 +365,6 @@ class CompanionSession:
             interval=heartbeat_interval, timeout=heartbeat_timeout
         )
         self._rate = TokenBucket(10, 20)
-        self._rate_rejections = 0
         self._admitted_inputs = {}
         self._control_rate = TokenBucket(20, 40)
         self._commands = asyncio.Queue(maxsize=20)
@@ -643,9 +653,8 @@ class CompanionSession:
             await self._wake.wait()
 
     def _reject_rate_limited(self, message):
-        self._rate_rejections += 1
-        if self._rate_rejections >= MAX_CONSECUTIVE_RATE_REJECTIONS:
-            raise SessionError("rate_limited")
+        bucket = self._extension_rate if message.type in EXTENSION_TYPES else self._rate
+        bucket.note_rejection()
         identifiers = {k: message.fields[k] for k in ("request_id", "command_id", "query_id") if k in message.fields}
         request = identifiers.get("request_id")
         if request is not None and any(
@@ -721,7 +730,7 @@ class CompanionSession:
                         self._admitted_inputs[id(message)] = message
                 if query:
                     self._queued_chat_query = message
-                self._rate_rejections = 0
+                self._extension_rate.note_admission()
                 continue
             if message.type in {"ping", "pong"}:
                 if not self._control_rate.take():
@@ -746,7 +755,7 @@ class CompanionSession:
                 self._ever_synced = self._snapshot_active = True
                 self._pending_ids = tuple(message.fields["pending_request_ids"])
                 self._pump.request_sync(self._pending_ids)
-                self._rate_rejections = 0
+                self._rate.note_admission()
             elif not self.synced:
                 self.queue(
                     {
@@ -764,7 +773,7 @@ class CompanionSession:
                 except asyncio.QueueFull:
                     self._reject_rate_limited(message)
                 else:
-                    self._rate_rejections = 0
+                    self._rate.note_admission()
 
     async def _command_worker(self):
         while True:

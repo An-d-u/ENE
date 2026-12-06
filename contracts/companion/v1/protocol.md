@@ -10,7 +10,7 @@
 - JSON UTF-8. 모든 WS 메시지에 `type` 문자열과 실제 정수 `protocol_version:1`이 필요하다. 숫자 모양 문자열·소수·불리언을 정수로 취급하지 않는다.
 - UUID는 표준 하이픈 문자열이며 소문자로 정규화한다. 시퀀스·개정은 0~9007199254740991이다. 등록 세대는 1 이상이다.
 - 알려진 종류의 추가 선택 필드는 무시한다. 필수 키 누락·자료형 오류는 `invalid_message`, 미지원 버전은 `unsupported_version`, 미지 종류는 `unsupported_command`다.
-- JSON 최대 깊이 16. 일반 메시지 봉투는 262,144바이트, 인증 전 첫 본문은 8,192바이트, 전송 텍스트는 UTF-8 65,536바이트까지다. JSON 이스케이프를 포함한 봉투와 디코드한 본문의 한도를 각각 검사한다. 큰 공개 이벤트는 기존 64KiB 경계에서 스냅샷으로 보낸다. 공백만 있는 입력과 짝이 맞지 않는 UTF-16 surrogate를 거절하되 정상 텍스트의 공백·개행은 변형하지 않는다.
+- JSON 최대 깊이 16. 텍스트를 싣는 send_text, chat_action, chat_images_send, camera_question, stt_result의 봉투는 262,144바이트, 인증 전 첫 본문은 8,192바이트, 전송 텍스트는 UTF-8 65,536바이트까지다. JSON 이스케이프를 포함한 봉투와 디코드한 본문의 한도를 각각 검사한다. ping, pong, sync_request 등 기본 제어 메시지는 최대 65,536바이트다. 큰 공개 이벤트는 기존 64KiB 경계에서 스냅샷으로 보낸다. 공백만 있는 입력과 짝이 맞지 않는 UTF-16 surrogate를 거절하되 정상 텍스트의 공백·개행은 변형하지 않는다.
 - 코드 문자열은 소문자 영문 시작, 영문·숫자·밑줄 64자 이내다. 기능 이름은 영문 소문자 시작, 영문·숫자·밑줄·점·콜론·하이픈 64자 이내, 기능 목록 최대 32개다. 기능 중복은 거절한다. V1은 빈 목록을 사용한다.
 - 바이트 크기 초과는 `message_too_large` 또는 `text_too_large`다. 오류 메시지에 원문·토큰·서버 예외 상세를 포함하지 않는다.
 
@@ -40,7 +40,7 @@ TLS 서버 이름은 `ene-<정규 server_id>.invalid`이며 서버 인증서 SAN
 | `pair_pending` | pairing_id:UUID |
 | `pair_failed` | pairing_id:UUID, code:오류 코드 |
 | `pair_approved` | pairing_id/server_id/device_id:UUID, registration_generation:양의 정수, token:난수 문자열 |
-| `hello` | capabilities?:기능 목록, 생략하면 [] |
+| `hello` | capabilities?:기능 목록(기본 []), max_text_bytes?:앱의 텍스트 수신 한도(기본 16,384바이트) |
 | `ready` | server_id/server_epoch/conversation_id:UUID, registration_generation:양의 정수, capabilities?:기능 목록(기본 []), max_text_bytes?:전송 텍스트 상한(생략 시 16,384바이트) |
 | `sync_request` | pending_request_ids?:UUID 목록(최대 1개), 생략하면 [] |
 | `snapshot_begin` | server_epoch/conversation_id/snapshot_id:UUID, event_seq/conversation_revision:정수, part_count/byte_count/message_count:정수, sha256:소문자 16진수 64자 |
@@ -70,7 +70,7 @@ TLS 서버 이름은 `ene-<정규 server_id>.invalid`이며 서버 인증서 SAN
 - 32 MiB는 직렬화 데이터 상한이지 모든 객체/복사본을 포함한 메모리 상한은 아니다. OkHttp는 callback 전에 메시지를 버퍼링하므로 callback 크기 검사만으로 악의적인 서버에 대한 수신 전 메모리 상한을 보장하지 않는다.
 - 스냅샷 캡처와 이벤트 구독 사이 누락을 없앤다. 이후 event_seq는 연속 적용, 중복은 무시, 누락은 전체 sync한다. 추가/교체는 개정을 올리고 처리 상태 변화는 이벤트 번호만 올린다.
 - 편집/reset/너무 큰 append는 resync_required로 무효화한다. 그 알림 자체나 미래 음성/캐릭터 이벤트는 기본 텍스트 event_seq를 소비하지 않는다.
-- 인증 전 연결 전체 8개/주소당 2개, 시도 분당 전체 60회/주소당 10회, 승인 대기 한 개. 인증 후 일반 요청은 초당 10개·버스트 20개, 확장 요청은 초당 30개·버스트 60개다. 제한 초과나 입력 큐 포화 시 해당 요청에만 `error(rate_limited)`를 보낸다. UUID가 있으면 같은 필드로 돌려준다. UUID가 없는 요청은 rejected_type으로 구분하며 camera_share는 camera_generation도 돌려준다. 거절된 첨부 요청의 완료 슬롯은 즉시 반환하되 이미 접수된 요청이 사용하는 슬롯은 보존한다. 정상 요청이 접수되면 연속 거절 횟수를 초기화한다. 8회 연속 거절, 제어용 ping/pong 한도 초과, 출력 큐 포화 시에는 연결을 닫는다.
+- 인증 전 연결 전체 8개/주소당 2개, 시도 분당 전체 60회/주소당 10회, 승인 대기 한 개. 인증 후 일반 요청은 초당 10개·버스트 20개, 확장 요청은 초당 30개·버스트 60개다. 제한 초과나 입력 큐 포화 시 해당 요청에만 `error(rate_limited)`를 보낸다. UUID가 있으면 같은 필드로 돌려준다. UUID가 없는 요청은 rejected_type으로 구분하며 camera_share는 camera_generation도 돌려준다. 거절된 첨부 요청의 완료 슬롯은 즉시 반환하되 이미 접수된 요청이 사용하는 슬롯은 보존한다. 일반 요청과 확장 요청의 연속 거절 횟수를 따로 센다. 정상 요청이 접수되면 해당 종류의 횟수만 초기화한다. 한 종류에서 8회 연속 거절, 제어용 ping/pong 한도 초과, 출력 큐 포화 시에는 연결을 닫는다.
 - 양쪽 앱 수준 ping은 15초, 동일 nonce의 pong 기한 10초다. 정상 전경 실행에서 약 25초 이내 단절 감지. 구연결 timer와 다른 데이터 수신으로 기한을 갱신하지 않는다.
 
 ## 수락과 원장

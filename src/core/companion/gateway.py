@@ -10,6 +10,7 @@ from aiohttp import WSMsgType, web
 from .adapter import AdapterError, AdmissionContext
 from .pairing import PairingError, PairingTicket, PendingPairing
 from .protocol import (
+    LEGACY_TEXT_BYTES,
     MAX_PREAUTH_BYTES,
     MAX_TEXT_BYTES,
     MAX_WIRE_BYTES,
@@ -344,6 +345,7 @@ class CompanionGateway:
                     heartbeat_interval=self._heartbeat_interval,
                     heartbeat_timeout=self._heartbeat_timeout,
                     input_budget=self._input_budget,
+                    peer_text_limit=hello.fields.get("max_text_bytes", LEGACY_TEXT_BYTES),
                 )
                 self._active = session
             self._limiter.release(request[_PREAUTH_SLOT])

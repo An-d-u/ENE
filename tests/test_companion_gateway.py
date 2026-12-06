@@ -103,11 +103,11 @@ async def harness(tmp_path, *, registered=True, tls_clock=utc_now, **options):
             await gateway.stop()
 
 
-async def connect(client, base, token):
+async def connect(client, base, token, **hello):
     ws = await client.ws_connect(
         base + "/ws", headers={"Authorization": f"Bearer {token}"}
     )
-    await ws.send_json({"type": "hello", "protocol_version": 1})
+    await ws.send_json({"type": "hello", "protocol_version": 1, **hello})
     # 구소켓이 close에 응답하지 않아도 계약의 2초 유예 뒤 새 연결은 진행해야 한다.
     ready = await ws.receive_json(timeout=3)
     assert ready["type"] == "ready"
@@ -159,12 +159,14 @@ def test_unauthorized_ws_never_accesses_conversation(tmp_path, headers):
     asyncio.run(scenario())
 
 
-def test_header_and_hello_then_snapshot_and_text_command(tmp_path):
+@pytest.mark.parametrize("receive_limit", [None, 65536])
+def test_header_and_hello_then_snapshot_and_text_command(tmp_path, receive_limit):
     async def scenario():
         async with harness(tmp_path) as (gateway, client, base, token, port, clock):
             port.transcript.append_user("가상의 원")
-            ws, ready = await connect(client, base, token)
-            assert ready["max_text_bytes"] == 65536
+            hello = {} if receive_limit is None else {"max_text_bytes": receive_limit}
+            ws, ready = await connect(client, base, token, **hello)
+            assert (ready["max_text_bytes"], gateway._active.peer_text_limit) == (65536, receive_limit or 16384)
             send = {
                 "type": "send_text",
                 "protocol_version": 1,

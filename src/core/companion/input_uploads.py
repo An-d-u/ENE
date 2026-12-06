@@ -19,6 +19,7 @@ IMAGE_BYTES = UPLOAD_LIMITS["image"]
 PCM_BYTES = UPLOAD_LIMITS["pcm"]
 TOTAL_BYTES = MAX_IMAGE_COUNT * IMAGE_BYTES + PCM_BYTES
 TOTAL_DECODE_PIXELS = MAX_IMAGE_EDGE ** 2
+DECODE_WAIT_SECONDS = 1.0
 UPLOAD_TTL = 120
 
 
@@ -26,6 +27,13 @@ class InputError(ValueError):
     def __init__(self, code, status=400):
         self.code, self.status = code, status
         super().__init__(code)
+
+
+class DecodeBusy(InputError):
+    """유효한 입력이 다른 디코더의 픽셀 반환을 기다리다 기한을 넘겼다."""
+
+    def __init__(self):
+        super().__init__("input_limit", 429)
 
 
 @dataclass(frozen=True, repr=False)
@@ -103,21 +111,24 @@ class InputBudget:
     """이전 연결의 검증 worker가 끝나기 전에도 전체 예약량 상한을 유지한다."""
 
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._bytes = 0
         self._pixels = 0
 
     @contextmanager
     def decoding(self, pixels):
         with self._lock:
-            if not 0 < pixels <= TOTAL_DECODE_PIXELS - self._pixels:
+            if not 0 < pixels <= TOTAL_DECODE_PIXELS:
                 raise InputError("input_limit", 429)
+            if not self._lock.wait_for(lambda: pixels <= TOTAL_DECODE_PIXELS - self._pixels, DECODE_WAIT_SECONDS):
+                raise DecodeBusy()
             self._pixels += pixels
         try:
             yield
         finally:
             with self._lock:
                 self._pixels -= pixels
+                self._lock.notify_all()
 
     def acquire(self, size):
         with self._lock:
@@ -140,6 +151,7 @@ class _Slot:
     observation_epoch: int | None = None
     buffer: BytesIO | None = field(default=None)
     received: int = 0
+    pending_body: bytes | None = None
     verified: VerifiedInput | None = None
     validating: bool = False
     removed: bool = False
@@ -185,7 +197,7 @@ class UploadStore:
         if slot.buffer is not None:
             slot.buffer.close()
             slot.buffer = None
-        slot.verified = None
+        slot.verified = slot.pending_body = None
         # 검증 중인 바이트는 worker가 실제로 끝날 때 예산을 반환한다.
         if not slot.validating:
             self.budget.release(slot.length)
@@ -284,6 +296,8 @@ class UploadStore:
             if slot.buffer is not None or slot.verified is not None or slot.validating:
                 raise InputError("upload_already_received", 409)
             self._active = key
+            slot.pending_body = None
+            slot.received = 0
             slot.buffer = BytesIO()
 
     def append(self, context, key, chunk):
@@ -300,14 +314,18 @@ class UploadStore:
     def finish(self, context, key):
         with self._lock:
             slot = self._slot(context, key)
-            if self._active != key or slot.buffer is None:
-                raise InputError("upload_not_ready", 409)
-            if slot.received != slot.length:
-                self._discard(key)
-                raise InputError("upload_mismatch")
-            body = slot.buffer.getvalue()
-            slot.buffer.close()
-            slot.buffer = None
+            if slot.pending_body is not None and self._active is None and not slot.validating:
+                body, slot.pending_body = slot.pending_body, None
+                self._active = key
+            else:
+                if self._active != key or slot.buffer is None:
+                    raise InputError("upload_not_ready", 409)
+                if slot.received != slot.length:
+                    self._discard(key)
+                    raise InputError("upload_mismatch")
+                body = slot.buffer.getvalue()
+                slot.buffer.close()
+                slot.buffer = None
             slot.validating = True
         try:
             verified = verify_input(body, slot.purpose, slot.digest, budget=self.budget)
@@ -317,6 +335,12 @@ class UploadStore:
                     raise InputError("upload_not_found", 404)
                 slot.verified = verified
                 self._active = None
+        except DecodeBusy:
+            with self._lock:
+                self._slot(context, key)
+                slot.pending_body = body
+                self._active = None
+            raise
         except BaseException:
             with self._lock:
                 self._discard(key)

@@ -23,7 +23,7 @@ def run_case(operation, *, snapshot=None):
         async def call(name, _):
             assert name == "stt_settings"
             return snapshot() if snapshot else (settings[0], 100, 1000, "ready")
-        session = SimpleNamespace(extension_context=context, context=object(), synced=True,
+        session = SimpleNamespace(extension_context=context, context=object(), synced=True, peer_text_limit=16384,
             uploads=UploadStore(context), adapter=SimpleNamespace(call=call),
             queue=lambda value, **_: emitted.append(decode_message(encode_message(value)).to_dict()))
         def message(kind, **fields):
@@ -62,9 +62,11 @@ def test_mobile_stt_respects_both_pc_and_transport_limits(monkeypatch, pc_max_se
     run_case(operation, snapshot=lambda: stt_input.capture_stt_settings(owner))
 
 
-def test_begin_captures_settings_and_result_never_creates_chat():
+@pytest.mark.parametrize(("receive_limit", "status"), [(16384, "failed"), (65536, "complete")])
+def test_begin_captures_settings_and_result_never_creates_chat(receive_limit, status):
     async def operation(session, emitted, settings, message, upload):
         seen = []
+        session.peer_text_limit = receive_limit
         transcript = "가" * 21845 + "."
         service = SharedSttService(SimpleNamespace(configure=lambda **value: seen.append(value), transcribe_pcm16=lambda _: transcript))
         boundary = SttInput(session, service)
@@ -74,7 +76,9 @@ def test_begin_captures_settings_and_result_never_creates_chat():
         await boundary.task
         assert seen[0]["language"] == "ko"
         assert [item["type"] for item in emitted] == ["stt_ready", "stt_result"]
-        assert emitted[-1]["text"] == transcript
+        result = emitted[-1]
+        assert (result["status"], result["text"], result["reason"]) == (
+            status, transcript if status == "complete" else "", "ready" if status == "complete" else "text_too_large")
         assert session.uploads.reserved_bytes == 0
     run_case(operation)
 

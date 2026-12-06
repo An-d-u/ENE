@@ -13,6 +13,7 @@ from uuid import UUID
 PROTOCOL_VERSION = 1
 MAX_WIRE_BYTES = 262144
 MAX_PREAUTH_BYTES = 8192
+LEGACY_TEXT_BYTES = 16384
 MAX_TEXT_BYTES = 65536
 MAX_PUBLIC_TEXT_BYTES = 1048576
 MAX_SNAPSHOT_BYTES = 33554432
@@ -223,6 +224,8 @@ def _normalize(body):
     result = {}
     if kind == "hello":
         result["capabilities"] = _capabilities(body.get("capabilities", []))
+        if "max_text_bytes" in body:
+            result["max_text_bytes"] = integer_value(body["max_text_bytes"], 1)
     elif kind == "ready":
         result = _session(body)
         result.update(

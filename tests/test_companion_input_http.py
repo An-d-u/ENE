@@ -22,12 +22,17 @@ async def reservation(ws, ready, extensions, data, command=10):
     return reply["upload_id"]
 
 
-def test_authenticated_reservation_upload_and_single_consumption(tmp_path):
+def test_authenticated_reservation_upload_and_single_consumption(tmp_path, monkeypatch):
+    from src.core.companion import input_uploads
+    monkeypatch.setattr(input_uploads, "DECODE_WAIT_SECONDS", 0)
     async def scenario():
         async with harness(tmp_path, capabilities=("chat_images_v1",)) as (gateway, client, base, token, *_):
             ws, ready, extensions, headers = await media_connection(client, base, token, ("chat_images_v1",))
             data = picture()
             key = await reservation(ws, ready, extensions, data)
+            with gateway._active.uploads.budget.decoding(input_uploads.TOTAL_DECODE_PIXELS):
+                async with client.put(base + "/input/" + key, headers=headers, data=data) as response:
+                    assert response.status == 429
             async with client.put(base + "/input/" + key, headers=headers, data=data) as response:
                 assert response.status == 200
                 assert response.headers["Cache-Control"] == "no-store"
