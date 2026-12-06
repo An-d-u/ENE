@@ -71,7 +71,14 @@ def _query_contains_term(query: str, term: str) -> bool:
 
 
 def _tokens(value: str) -> set[str]:
-    return {token.casefold() for token in re.findall(r"[A-Za-z0-9가-힣]{2,}", value or "")}
+    text = (value or "").casefold()
+    words = set(re.findall(r"[0-9a-z가-힣ぁ-ゖァ-ヺ一-龯々ー]{2,}", text))
+    # 혼합 표기 원형을 보존하고, 붙여 쓴 일본어에서는 문자 종류와 조사 경계도 비교한다.
+    if re.search(r"[ぁ-ゖァ-ヺ一-龯々ー]", text):
+        parts = re.sub(r"(?<=[ァ-ヺ一-龯々ー])(?:から|まで|[はがをのにでとへ])(?=[ぁ-ゖ]{2})", " ", text)
+        words.update(re.findall(r"[0-9a-z가-힣]{2,}|[一-龯々]{2,}|[ァ-ヺ][ァ-ヺー]+|[ぁ-ゖ][ぁ-ゖー]+", parts))
+        words.difference_update({"です", "ですか", "でした", "ます", "ますか", "ました", "した", "する", "ある", "いる"})
+    return words
 
 
 def _normalize_embedding_vector(value: Any) -> list[float] | None:

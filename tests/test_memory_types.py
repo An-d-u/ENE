@@ -1,3 +1,5 @@
+import pytest
+
 from src.ai.memory_types import MemoryEntry, MemoryMessage, create_memory_entry
 
 
@@ -11,6 +13,43 @@ def test_create_memory_entry_sets_defaults():
     assert isinstance(entry.id, str)
     assert isinstance(entry.timestamp, str)
 
+
+@pytest.mark.parametrize(("summary", "tags", "name"), [
+    ("물결뜰의 도형은 사각형이다.", ["물결뜰에서", "물결뜰", "에서는", "그리고", "기억은"], "물결뜰"),
+    ("コハク環の図形は四角形。", ["コハク環から", "コハク環", "から", "それ", "記憶"], "コハク環"),
+    ("은여울뜰에서는 도형을 전시한다.", ["은여울뜰에서"], "은여울뜰"),
+    ("타원형 도형을 전시한다.", ["안개파도"], "안개파도"),
+    ("나선 회랑에서는 오각형을 전시한다.", ["나선 회랑에서도"], "나선 회랑"),
+])
+def test_create_memory_entry_infers_distinctive_tags_without_particles(summary, tags, name):
+    entry = create_memory_entry(summary, [], tags=tags)
+
+    assert entry.entity_names == [name]
+    assert entry.tags == tags
+
+
+@pytest.mark.parametrize(("summary", "message", "name"), [
+    ("초승틀이라는 도형을 배치했다.", "작은 도형을 다시 옮겼다.", "초승틀"),
+    ("外周を確認した。", "サザナミ環という図形を置いた。", "サザナミ環"),
+    ("프로젝트 ‘네모 여울’의 배치를 바꿨다.", "", "네모 여울"),
+    ("「しずく門」という場所を示す。", "", "しずく門"),
+    ("外周に印がある。", "ゆらねという道具で円を描いた。", "ゆらね"),
+])
+def test_legacy_memory_infers_only_names_with_naming_context(summary, message, name):
+    data = {"summary": summary, "original_messages": [message]}
+
+    assert MemoryEntry.from_dict(data).entity_names == [name]
+    assert MemoryEntry.from_dict({**data, "entity_names": []}).entity_names == []
+
+
+def test_ordinary_korean_and_japanese_text_does_not_supply_entity_names():
+    entry = create_memory_entry(
+        "작은 도형을 다시 옮겼다. 일반적인 모양이다.",
+        ["カーブをチェックした。このまるという図形を描いた。"],
+        tags=["도형을 옮겼다", "안녕하세요", "チェックしました", "図形を移動", "こんにちは"],
+    )
+
+    assert entry.entity_names == []
 
 
 def test_create_memory_entry_accepts_activation_metadata():

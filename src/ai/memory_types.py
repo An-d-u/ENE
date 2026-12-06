@@ -434,30 +434,84 @@ def _message_texts(messages: list[MemoryMessage]) -> list[str]:
     return [message.text for message in messages if str(message.text or "").strip()]
 
 
+_KO_ENTITY_KIND = r"(?:이름|명칭|프로젝트|장소|도형|도구)"
+_JA_ENTITY_KIND = r"(?:名前|名称|プロジェクト|場所|図形|道具)"
+_QUOTED_ENTITY = r"""["'“‘「『]([가-힣ぁ-ゖァ-ヺ一-龯々ー]{1,16}(?: [가-힣ぁ-ゖァ-ヺ一-龯々ー]{1,16})?)["'”’」』]"""
+_NAMED_ENTITIES = (
+    re.compile(rf"(?<!\w)([가-힣]{{2,24}}?)이?라는[ \t]*{_KO_ENTITY_KIND}"),
+    re.compile(rf"(?<![ァ-ヺ一-龯々ー])([ァ-ヺ一-龯々ー]{{2,24}})という{_JA_ENTITY_KIND}"),
+    # 히라가나만 쓰인 이름은 문장 첫머리의 짧은 명명 표현에서만 읽고 지시어는 제외한다.
+    re.compile(
+        rf"(?:^|[。！？.!?\n])[ \t　]*(?![こそあ](?:の|れ[はがをにもで]))"
+        rf"([ぁ-ゖ][ぁ-ゖー]{{1,5}})という{_JA_ENTITY_KIND}"
+    ),
+    re.compile(rf"(?:{_KO_ENTITY_KIND}|{_JA_ENTITY_KIND})[ \t]*{_QUOTED_ENTITY}"),
+    re.compile(rf"{_QUOTED_ENTITY}(?:이?라는[ \t]*{_KO_ENTITY_KIND}|という{_JA_ENTITY_KIND})"),
+)
+_KO_TAG_PARTICLE = re.compile(r"(?:에게서|에서|에게|으로|부터|까지)(?:는|도|만)?$|[은는이가을를의에와과도]$")
+_JA_TAG_PARTICLE = re.compile(r"(?:から|まで|[にでへ])(?:は|も)?$|[はがをのと]$")
+_GENERIC_ENTITY_WORDS = frozenset((
+    "은 는 이 가 을 를 의 에 와 과 도 에서 에게 으로 부터 까지 그리고 하지만 그래서 이것 그것 저것 "
+    "여기 거기 오늘 어제 내일 지금 이번 사용자 어시스턴트 대화 일반 기타 기억 요약 정보 내용 상태 "
+    "일정 질문 답변 정리 확인 테스트 이름 명칭 프로젝트 장소 도형 도구 모양 우리 이곳 저곳 어떤 다른 "
+    "현재 목표 계획 다시 그때 전에 알려줘 말해줘 안녕 안녕하세요 고마워 "
+    "は が を の と に で へ も から まで など これ それ あれ ここ そこ そして しかし 今日 昨日 明日 "
+    "ユーザー アシスタント 会話 一般 その他 記憶 要約 情報 内容 状態 質問 確認 テスト 名前 名称 プロジェクト 場所 図形 道具 "
+    "予定 計画 そう はい いいえ こんにちは ありがとう なるほど"
+).split())
+
+
+def _entity_tag_name(tag: str, text: str) -> str:
+    """짧은 명칭 태그에서 조사만 떼고 문장이나 범용 태그는 버린다."""
+    if not 2 <= len(tag) <= 24 or tag in _GENERIC_ENTITY_WORDS:
+        return ""
+    if re.fullmatch(r"[가-힣]+(?: [가-힣]+){0,2}", tag):
+        if any(
+            word in _GENERIC_ENTITY_WORDS or word.endswith(("은", "는", "을", "를"))
+            for word in tag.split()[:-1]
+        ):
+            return ""
+        particle = _KO_TAG_PARTICLE
+    elif re.fullmatch(r"[ぁ-ゖァ-ヺ一-龯々ー]+(?: [ぁ-ゖァ-ヺ一-龯々ー]+){0,2}", tag):
+        if re.search(r"(?<=[ァ-ヺ一-龯々ー])[をはが](?=[ぁ-ゖァ-ヺ一-龯々])", tag):
+            return ""
+        particle = _JA_TAG_PARTICLE
+    else:
+        return ""
+    if re.search(r"(?:습니다|했어요|한다|했다|합니다|です|ます|ました|でした|する|した)$", tag):
+        return ""
+    suffix = particle.search(tag)
+    if suffix:
+        stem = tag[:suffix.start()]
+        # 끝 글자가 조사처럼 보이는 이름은 조사로 쓰인 근거가 없으면 원형을 남긴다.
+        if suffix.group() in {"이", "가", "도", "과", "와", "에", "의"} and stem not in _GENERIC_ENTITY_WORDS:
+            if stem not in text or re.search(re.escape(tag) + r"[은는이가을를의에와과도]", text):
+                return tag
+        tag = stem
+    return tag if len(tag) >= 2 and tag not in _GENERIC_ENTITY_WORDS else ""
+
+
 def _extract_entity_names(summary: str, original_messages: list[MemoryMessage], tags: list[str]) -> list[str]:
     """요약/원문/태그에서 보수적으로 엔티티 이름을 추출한다."""
-    candidates: list[str] = []
-    seen: set[str] = set()
-    combined = "\n".join([summary, *_message_texts(original_messages), " ".join(tags)])
-
-    for match in re.findall(r"[A-Z][A-Za-z0-9_.-]{1,}", combined):
-        normalized = match.strip()
-        key = normalized.casefold()
-        if key not in seen:
-            seen.add(key)
-            candidates.append(normalized)
+    text = "\n".join([summary, *_message_texts(original_messages)])
+    candidates = re.findall(r"[A-Z][A-Za-z0-9_.-]{1,}", text + "\n" + " ".join(tags))
 
     for tag in tags:
         normalized = str(tag).strip()
-        if not normalized:
-            continue
         if re.search(r"[A-Z]", normalized):
-            key = normalized.casefold()
-            if key not in seen:
-                seen.add(key)
-                candidates.append(normalized)
+            candidates.append(normalized)
+        elif name := _entity_tag_name(normalized, text):
+            candidates.append(name)
 
-    return candidates
+    for pattern in _NAMED_ENTITIES:
+        candidates.extend(
+            name for name in pattern.findall(text)
+            if len(name) >= 2 and name not in _GENERIC_ENTITY_WORDS
+        )
+    unique: dict[str, str] = {}
+    for name in candidates:
+        unique.setdefault(name.casefold(), name)
+    return list(unique.values())
 
 
 def _infer_memory_type(summary: str, original_messages: list[MemoryMessage], tags: list[str]) -> str:
