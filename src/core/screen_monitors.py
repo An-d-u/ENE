@@ -45,8 +45,9 @@ class Monitor:
     qt_name: str = field(repr=False)
     qt_origin: QPoint = field(repr=False)
 
-    def grab(self):
-        if not any(screen is self.screen for screen in QGuiApplication.screens()):
+    def current_scale(self, screens):
+        """선택한 화면이 같은 배치에 남아 있을 때만 현재 배율을 돌려준다."""
+        if not any(screen is self.screen for screen in screens):
             return None
         try:
             geometry = self.screen.geometry()
@@ -55,9 +56,18 @@ class Monitor:
                     or not _matches_origin(geometry.topLeft(), self.qt_origin)
                     or not _matches_size(geometry.size(), self.rect.size(), ratio)):
                 return None
-            pixels = self.screen.grabWindow(0)
+            return ratio
         except RuntimeError:
             # 연결 해제 도중 Qt가 화면 객체를 먼저 폐기할 수 있다.
+            return None
+
+    def grab(self):
+        ratio = self.current_scale(QGuiApplication.screens())
+        if ratio is None:
+            return None
+        try:
+            pixels = self.screen.grabWindow(0)
+        except RuntimeError:
             return None
         if pixels is None or pixels.isNull() or not _safe_size(pixels.size()):
             return None
@@ -74,7 +84,7 @@ class MonitorSelection:
     def title(self):
         return ", ".join(m.title for m in self.monitors)
 
-    def image(self):
+    def image(self, *, authorized=None):
         # 선택 사이에 놓인 다른 모니터는 읽지 않고 빈 공간으로 남긴다.
         bounds = QRect()
         for monitor in self.monitors:
@@ -90,6 +100,8 @@ class MonitorSelection:
             painter.scale(canvas.width() / bounds.width(), canvas.height() / bounds.height())
             painter.translate(-bounds.left(), -bounds.top())
             for monitor in self.monitors:
+                if authorized is not None and not authorized():
+                    return None
                 pixels = monitor.grab()
                 if pixels is None:
                     return None

@@ -15,6 +15,7 @@ def capture(monkeypatch):
         state = "ready"
         starts = 0
         stops = 0
+        reads = 0
 
         def status(self, target):
             return self.state
@@ -23,8 +24,16 @@ def capture(monkeypatch):
             return [first, second]
 
     class Events:
-        def __init__(self, api, invalidate):
-            self.invalidate = invalidate
+        nativeEvent = mod._SessionEvents.nativeEvent
+
+        def __init__(self, api, invalidate, session_change=None):
+            self.invalidate, self.session_change = invalidate, session_change
+
+        def notify(self, message, param):
+            import ctypes
+            from ctypes import wintypes
+            native = wintypes.MSG(message=message, wParam=param)
+            self.nativeEvent(None, ctypes.addressof(native))
 
         def close(self):
             pass
@@ -40,6 +49,7 @@ def capture(monkeypatch):
             api.starts += 1
 
         def image(self):
+            api.reads += 1
             image = QImage(3200, 1600, QImage.Format.Format_RGB32)
             image.fill(QColor("green"))
             return image
@@ -99,9 +109,10 @@ def test_worker_guard_and_snapshot_reject_stale_window_immediately(capture, stat
         assert not pool.submit(share.can_send, gen).result()
     assert share.snapshot() is None
     assert share.generation != gen and api.stops == 1
-    if state == "minimized":
+    assert api.reads == 0
+    if state != "closed":
         api.state = "ready"
-        assert share.validate() and api.starts == 2
+        assert share.snapshot() is not None and api.starts == 2 and not share.can_send(gen)
     else:
         assert not share.title and not share.observe and not share.question
 
@@ -143,19 +154,88 @@ def test_brief_minimize_between_polls_expires_the_previous_frame(capture):
     assert not share.can_send(epoch)
 
 
-def test_native_lock_and_suspend_notifications_invalidate_without_polling():
-    import ctypes
-    from ctypes import wintypes
+@pytest.mark.parametrize("wake,state", [(7, "ready"), (18, "ready"), (18, "closed")])
+def test_overlapping_session_lock_and_sleep_block_capture_until_target_rechecked(capture, wake, state):
     from types import SimpleNamespace
-    from unittest.mock import Mock
-    from src.core.screen_share import _SessionEvents
+    from src.core.bridge_mixins.screen import ScreenBridgeMixin
+    share, api, _ = capture
+    share.choose(None)
+    share.set_modes(True, True)
+    epoch, notify = share.generation, share._events.notify
+    frame = ScreenBridgeMixin._screen_frame_for(SimpleNamespace(_screen_share=share), "question", share.snapshot())
+    assert frame.read() and api.reads == 1
+    notify(0x02B1, 7)
+    for message, code in ((0x0218, 4), (0x02B1, 8)):
+        notify(message, code)
+        assert share.generation > epoch and not share.can_send(share.generation)
+        assert share.snapshot() is None and frame.read() is None and api.reads == api.stops == 1
+    api.state = state
+    notify(0x0218, wake)
+    assert (share.snapshot() is not None) == (state == "ready")
+    assert share.question == share.observe == bool(share.title) == (state == "ready")
+    assert not share.can_send(epoch) and frame.read() is None
 
-    events = SimpleNamespace(invalidate=Mock())
-    for message, param in ((0x02B1, 7), (0x0218, 4)):
-        native = wintypes.MSG()
-        native.message, native.wParam = message, param
-        assert _SessionEvents.nativeEvent(events, None, ctypes.addressof(native)) == (False, 0)
-    assert events.invalidate.call_count == 2
+
+@pytest.mark.parametrize("code", [2, 4, 6])
+def test_disconnect_or_logoff_while_paused_ends_sharing(capture, code):
+    share, api, _ = capture
+    share.choose(None)
+    share.set_modes(True, False)
+    notify = share._events.notify
+    notify(0x02B1, 7)
+    notify(0x02B1, code)
+    assert not share.title and share.snapshot() is None and api.reads == 0
+
+
+def test_worker_detected_secure_desktop_expires_frame_even_if_it_returns_between_polls(capture):
+    share, api, _ = capture
+    share.choose(None)
+    share.set_modes(True, False)
+    epoch = share.generation
+    api.state = "locked"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert not pool.submit(share.can_send, epoch).result()
+    api.state = "ready"
+    assert share.generation > epoch and not share.can_send(epoch)
+    assert share.snapshot() is not None and share.generation > epoch and api.stops == 1
+
+
+@pytest.mark.parametrize("desktop_event_first", [True, False])
+def test_secure_desktop_capture_error_retains_selection_until_ready(capture, desktop_event_first):
+    share, api, target = capture
+    share.choose(None)
+    share.set_modes(True, False)
+    old, epoch = share._stream, share.generation
+    api.state = "locked"
+    if desktop_event_first:
+        share._events.session_change("desktop", None)
+    old.failed()
+    assert share.title == target.title and not share.can_send(epoch)
+    assert share.snapshot() is None and api.reads == 0 and api.stops == 1
+    api.state = "ready"
+    assert share.snapshot() is not None and share.error == "" and api.starts == 2
+
+
+def test_lock_during_monitor_capture_skips_remaining_screens(capture, monitors, monkeypatch):
+    from src.core import screen_share as mod
+    share, _, _ = capture
+    monkeypatch.setattr(mod, "_pick", lambda *_: mod.MonitorSelection(monitors))
+    assert share.choose(None)
+    share.set_modes(True, False)
+    first = monitors[0].screen
+    grab = first.grabWindow
+
+    def lock_after_grab(window):
+        result = grab(window)
+        share._events.notify(0x02B1, 7)
+        return result
+
+    monkeypatch.setattr(first, "grabWindow", lock_after_grab)
+    assert share.snapshot() is None and share.snapshot() is None
+    assert [m.screen.calls for m in monitors] == [1, 0, 0]
+    monkeypatch.setattr(mod.QGuiApplication, "screens", lambda: [m.screen for m in monitors[1:]])
+    share._events.notify(0x02B1, 8)
+    assert not share.title and not share.question
 
 
 def test_duplicate_titles_in_native_picker_select_the_second_identity():
