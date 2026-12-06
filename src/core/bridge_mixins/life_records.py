@@ -498,18 +498,17 @@ class LifeRecordBridgeMixin:
         if elapsed <= timedelta(0) or elapsed < timedelta(minutes=threshold):
             return commit_normal_reply()
 
-        if candidate.source == "conversation_idle":
-            # 답변 재개가 실패한 뒤 시계가 역행해도 저장된 구간을 다시 만들지 않는다.
-            try:
-                manager = self._life_record_manager()
-                latest = manager.latest() if manager is not None else None
-                overlaps = latest is not None and context.elapsed_between(
-                    latest.returned_at, candidate.started_at
-                ) < timedelta(0)
-            except Exception:
-                return commit_normal_reply()
-            if overlaps:
-                return commit_normal_reply()
+        # 재시작 기준점도 이미 기록한 유휴 구간보다 앞설 수 있다. 경계가 닿는 다음 구간은 허용한다.
+        try:
+            manager = self._life_record_manager()
+            latest = manager.latest() if manager is not None else None
+            overlaps = latest is not None and context.elapsed_between(
+                latest.returned_at, candidate.started_at
+            ) < timedelta(0)
+        except Exception:
+            return commit_normal_reply()
+        if overlaps:
+            return commit_normal_reply()
         try:
             world = self._load_life_world_for_gate()
         except Exception:

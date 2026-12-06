@@ -80,6 +80,11 @@ _ALLOWED_RESPONSE_LOG_MODES = frozenset(mode.value for mode in ResponseMode)
 _UNSET_OPERATION = object()
 
 
+def _chat_received_at(bridge) -> datetime:
+    capture = getattr(bridge, "_capture_life_received_at", None)
+    return capture() if callable(capture) else datetime.now().astimezone().replace(microsecond=0)
+
+
 def _safe_text_length(value: object) -> int:
     return len(value) if type(value) is str else 0
 
@@ -826,12 +831,7 @@ class ChatFlowBridgeMixin:
     @pyqtSlot(str)
     def send_to_ai(self, message: str):
         """JavaScript에서 호출: 사용자 텍스트 메시지를 AI로 전송."""
-        capture_received_at = getattr(self, "_capture_life_received_at", None)
-        received_at = (
-            capture_received_at()
-            if callable(capture_received_at)
-            else datetime.now().astimezone().replace(microsecond=0)
-        )
+        received_at = _chat_received_at(self)
         accepts_input = getattr(self, "_life_operation_accepts_input", None)
         if callable(accepts_input) and not accepts_input():
             print("[Bridge] request_rejected category=busy request_type=text")
@@ -1154,6 +1154,7 @@ class ChatFlowBridgeMixin:
             self._reset_pending_ui_state("이미 응답 생성 중이에요.")
             return
 
+        received_at = _chat_received_at(self)
         # 최근 user/assistant 턴을 LLM 컨텍스트에서 롤백
         if not self._rollback_last_turn_pair_for_retry():
             print("[Bridge] Edit aborted: failed to rollback/rebuild LLM context")
@@ -1185,14 +1186,14 @@ class ChatFlowBridgeMixin:
             self.conversation_buffer.pop()
 
         # 수정 결과가 슬래시 명령이면 일반 채팅이 아니라 원래 명령 경로로 다시 보낸다.
-        if self._handle_note_command(edited_message):
-            print("[Bridge] Edit rerouted to /note command flow")
-            return
-        if self._handle_obs_command(edited_message):
-            print("[Bridge] Edit rerouted to /obs command flow")
-            return
-        if self._handle_diary_command(edited_message):
-            print("[Bridge] Edit rerouted to /diary command flow")
+        if (
+            self._handle_note_command(edited_message)
+            or self._handle_obs_command(edited_message)
+            or self._handle_diary_command(edited_message)
+        ):
+            if len(edited_message.split(maxsplit=1)) == 2:
+                LifeRecordBridgeMixin._note_life_activity(self, received_at, existing_chat_only=True)
+            print("[Bridge] Edit rerouted to file command flow")
             return
 
         timestamp = self._now_timestamp()
@@ -1258,7 +1259,7 @@ class ChatFlowBridgeMixin:
 
         self._is_rerolling = True
         self.reroll_state_changed.emit(True)
-        self._start_ai_worker(
+        if self._start_ai_worker(
             ChatFlowBridgeMixin._screen_retry_prompt(self, message_with_time, previous_payload),
             images,
             memory_search_text=memory_search_text,
@@ -1271,7 +1272,9 @@ class ChatFlowBridgeMixin:
             mood_event_id=mood_event_id,
             mood_occurred_at=mood_occurred_at,
             **({"request_ref": _companion_ref} if _companion_ref is not None else {}),
-        )
+        ) is False:
+            return
+        LifeRecordBridgeMixin._note_life_activity(self, received_at)
         print("[Bridge] Edit last user message started")
 
     def _on_response_ready(

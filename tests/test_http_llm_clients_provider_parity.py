@@ -267,10 +267,11 @@ def _chat_formats(wire, calls):
             formats.append(payload.get("response_format"))
         elif "generation_config" in payload:
             assert "generationConfig" not in payload
-            assert "responseFormat" not in payload["generation_config"]
+            assert {"responseMimeType", "responseJsonSchema"}.isdisjoint(payload["generation_config"])
             formats.append(None)
         else:
-            formats.append(payload["generationConfig"]["responseFormat"])
+            config = payload["generationConfig"]
+            formats.append((config["responseMimeType"], config["responseJsonSchema"]))
     return formats
 
 
@@ -307,11 +308,47 @@ def test_custom_chat_sends_native_final_and_repair_schema(monkeypatch, custom_sc
         ]
     elif client.wire_format == "google_cloud":
         assert formats == [
-            {"text": {"mimeType": "application/json", "schema": schema}}
-            for _, schema in expected
+            ("application/json", schema) for _, schema in expected
         ]
     else:
         assert formats == [{"type": "json_object", "schema": schema} for _, schema in expected]
+
+
+def test_custom_chat_retries_only_for_truncation(monkeypatch, custom_schema_chat):
+    from src.ai.response_protocol import ProviderRefusalError
+
+    client = custom_schema_chat
+    wire = client.wire_format
+    client.generation_params["max_tokens"] = 256
+    cut = _response_body(wire, native_final_reply("잘린 합성 결과"))
+    final = _response_body(wire, native_final_reply("완료된 합성 결과"))
+    if wire == "mistral":
+        cut["choices"][0]["finish_reason"] = "length"
+        refusal = {"choices": [{"message": {"content": None, "refusal": "거절"}}]}
+    elif wire == "google_cloud":
+        cut["candidates"][0]["finishReason"] = "MAX_TOKENS"
+        parts = final["candidates"][0]["content"]["parts"]
+        raw = parts[0]["text"]
+        parts[:] = [{"thought": True, "text": "합성 중간 메모"}, {"text": raw[:5]}, {"text": raw[5:]}]
+        refusal = {"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}}
+    else:
+        cut["finish_reason"] = "MAX_TOKENS"
+        refusal = {"text": None, "finish_reason": "ERROR_TOXIC"}
+    calls = _post_replies(monkeypatch, wire, cut, final, refusal)
+    assert client.send_message("합성 도형 계산")[0] == "완료된 합성 결과"
+    before = client.get_conversation_history()
+    with pytest.raises(ProviderRefusalError):
+        client.send_message("합성 거절 확인")
+    assert client.get_conversation_history() == before and len(calls) == 3
+    payloads = [call["json"] for call in calls[:2]]
+    limits = [p["generationConfig"]["maxOutputTokens"] if wire == "google_cloud" else p["max_tokens"] for p in payloads]
+    assert limits[1] > limits[0]
+
+
+def test_mistral_null_content_is_empty_in_legacy_helper(monkeypatch):
+    client = make_http_client("mistral")
+    _post_replies(monkeypatch, "mistral", _response_body("mistral", None))
+    assert final_request(client, "mistral", "합성 색상") == ""
 
 
 def test_custom_chat_forced_legacy_omits_schema(monkeypatch, custom_schema_chat):
@@ -339,7 +376,7 @@ def test_mistral_on_openrouter_sends_only_mistral_schema_options(monkeypatch):
 def test_custom_chat_explicit_unsupported_retries_and_caches_legacy(monkeypatch, custom_schema_chat):
     client = custom_schema_chat
     unsupported_message = (
-        """Unknown name "responseFormat" at 'generationConfig': Cannot find field."""
+        """Unknown name "responseJsonSchema" at 'generationConfig': Cannot find field."""
         if client.wire_format == "google_cloud" else "Unknown parameter: response_format"
     )
     unsupported = DummyHTTPResponse({"error": {"message": unsupported_message}}, status_code=400)
@@ -353,6 +390,14 @@ def test_custom_chat_explicit_unsupported_retries_and_caches_legacy(monkeypatch,
     formats = _chat_formats(client.wire_format, calls)
     assert formats[0] is not None
     assert formats[1:] == [None, None]
+
+
+def test_old_ollama_rejecting_format_object_caches_the_legacy_wire(monkeypatch):
+    client = make_http_client("ollama", structured=True)
+    refusal = DummyHTTPResponse({"error": "json: cannot unmarshal object into Go struct field ChatRequest.format of type string"}, status_code=400)
+    calls = _post_replies(monkeypatch, "ollama", refusal, legacy_final_reply("가"), legacy_final_reply("나"))
+    assert [client.send_message(q)[0] for q in ("합성 첫 도형", "합성 다음 도형")] == ["가", "나"]
+    assert ["format" in c["json"] for c in calls] == [True, False, False]
 
 
 _LEGACY_WIRES = ("openai_chat", "google_cloud", "cohere", "anthropic", "ollama")

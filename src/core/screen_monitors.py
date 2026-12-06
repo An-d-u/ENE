@@ -114,6 +114,34 @@ class _MonitorInfo(ctypes.Structure):
                 ("flags", wt.DWORD), ("device", wt.WCHAR * 32)]
 
 
+def _match_layout(choices):
+    """같은 물리 장치를 후보로 삼는 화면들은 일대일 대응이 확정되어야 노출한다."""
+    selected = {}
+    while choices:
+        screen, edges = choices.popitem()
+        group, handles = {screen: edges}, set(edges)
+        while peers := [s for s, links in choices.items() if not handles.isdisjoint(links)]:
+            for s in peers:
+                group[s] = choices.pop(s)
+                handles.update(group[s])
+
+        for rank in sorted({r for links in group.values() for r in links.values()}):
+            remaining = {s: {h for h, r in links.items() if r <= rank} for s, links in group.items()}
+            mapping = {}
+            # 후보가 하나뿐인 화면을 동시에 확정한다. 모순되거나 여러 배치가 가능하면 추측하지 않는다.
+            while remaining and all(remaining.values()):
+                fixed = {s: next(iter(h)) for s, h in remaining.items() if len(h) == 1}
+                taken = set(fixed.values())
+                if not fixed or len(taken) != len(fixed):
+                    break
+                mapping.update(fixed)
+                remaining = {s: h - taken for s, h in remaining.items() if s not in fixed}
+            if not remaining:
+                selected.update(mapping)
+                break
+    return selected
+
+
 class WindowsMonitors:
     def __init__(self, user):
         rect_ptr = ctypes.POINTER(wt.RECT)
@@ -154,20 +182,25 @@ class WindowsMonitors:
             matches = [h for h, (_, rect) in native.items()
                        if _matches_size(geometry.size(), rect.size(), ratio)]
             if number := numbers[screen]:
-                choices[screen] = [h for h in matches if number == _display_number(native[h][0])]
-            else:
-                # Qt가 제품명만 주면 확정된 장치를 제외하고 크기와 배치를 확인한다.
-                matches = [h for h in matches if _display_number(native[h][0]) not in reserved]
-                choices[screen] = [h for h in matches if any(
-                    _matches_origin(geometry.topLeft(), native[h][1].topLeft(), scale) for scale in scales)]
-                # 여러 배율이 누적된 원점에는 일정한 변환이 없다. 전체 목록에서 방향까지 유일해야 한다.
-                if not choices[screen] and len(scales) > 1 and len(native) == len(screens):
-                    choices[screen] = [h for h in matches if _axis_signs(geometry) == _axis_signs(native[h][1])]
-        monitors = []
-        for screen, handles in choices.items():
-            if len(handles) != 1 or sum(handles[0] in others for others in choices.values()) != 1:
+                choices[screen] = {h: 0 for h in matches if number == _display_number(native[h][0])}
                 continue
-            handle = handles[0]
+            matches = [h for h in matches if _display_number(native[h][0]) not in reserved]
+            # Windows의 Qt는 보통 원점을 물리 좌표로 유지한다. 다른 화면 배율은 배치 전체의 보조 증거다.
+            origins = {}
+            for h in matches:
+                for rank, factors in enumerate(((1,), (ratio,), scales), 1):
+                    if any(_matches_origin(geometry.topLeft(), native[h][1].topLeft(), scale) for scale in factors):
+                        origins[h] = rank
+                        break
+            if not origins and len(scales) > 1 and len(native) == len(screens):
+                origins = {h: 4 for h in matches if _axis_signs(geometry) == _axis_signs(native[h][1])}
+            choices[screen] = origins
+        selected = _match_layout(choices)
+        monitors = []
+        for screen in screens:
+            if screen not in selected:
+                continue
+            handle = selected[screen]
             device, rect = native[handle]
             number = _display_number(device)
             title = tr("screen.monitor", number=number) if number else screen.name()

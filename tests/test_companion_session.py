@@ -377,3 +377,15 @@ def test_session_slow_consumer_is_bounded_and_cancels_only_its_connection():
         assert session.outbox.item_count == 0
 
     asyncio.run(scenario())
+
+
+def test_admission_history_is_local_to_each_request_bucket(monkeypatch):
+    from src.core.companion import session as module
+    from src.core.companion.session import TokenBucket, SessionError
+
+    monkeypatch.setattr(module, "MAX_CONSECUTIVE_RATE_REJECTIONS", 2)
+    base, extension = TokenBucket(1, 1), TokenBucket(1, 1)
+    extension.note_rejection()
+    base.note_admission()
+    with pytest.raises(SessionError, match="rate_limited"):
+        extension.note_rejection()

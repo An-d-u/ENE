@@ -167,9 +167,9 @@ def resumed_session(session_path, make_bridge):
     return resume
 
 
-def _output(*, suffix="v1"):
+def _output(*, suffix="v1", start=STOPPED_AT):
     points = (
-        STOPPED_AT,
+        start,
         RETURNED_AT.replace(hour=3),
         RETURNED_AT.replace(hour=7),
         RETURNED_AT.replace(hour=8, minute=30),
@@ -190,7 +190,7 @@ def _output(*, suffix="v1"):
     }
     return parse_and_validate_life_record_output(
         json.dumps(payload, ensure_ascii=False),
-        inactive_started_at=STOPPED_AT,
+        inactive_started_at=start,
         returned_at=RETURNED_AT,
         timezone_name="Asia/Seoul",
     )
@@ -365,8 +365,9 @@ def test_claim_complete_failure_keeps_record_for_startup_reconciliation(
         assert reconciled["active_anchor"] is None
 
 
-def test_early_chat_keeps_the_exit_anchor_during_a_later_running_idle_gap(
-    resumed_session, session_path
+@pytest.mark.parametrize("stored", [True, False])
+def test_restart_anchor_cannot_cover_a_stored_idle_record(
+    resumed_session, session_path, stored
 ):
     early = STOPPED_AT + timedelta(minutes=30)
     with resumed_session(early) as bridge:
@@ -384,9 +385,20 @@ def test_early_chat_keeps_the_exit_anchor_during_a_later_running_idle_gap(
         persisted = _read_session(session_path)
         assert persisted["active_anchor"] == restart_anchor
         assert persisted["generation_claim"]["idle_started_at"] == early.isoformat()
-        _finish(worker, error_code="synthetic_failure")
+        if stored:
+            _finish(worker, _output(start=early))
+        else:
+            _finish(worker, error_code="synthetic_failure")
         assert bridge._start_ai_worker.call_count == 2
         assert _read_session(session_path)["active_anchor"] == restart_anchor
+        assert bridge.life_session_tracker.stop_session()
+
+    with resumed_session(RETURNED_AT + timedelta(hours=2)) as later:
+        assert later.life_record_state.candidate.started_at == STOPPED_AT
+        later.send_to_ai("가상의 공방 목록을 연다.")
+        assert len(LifeWorker.instances) == (1 if stored else 2)
+        assert later._start_ai_worker.call_count == int(stored)
+        assert len(later.life_record_manager.records) == int(stored)
 
 
 @pytest.mark.parametrize(

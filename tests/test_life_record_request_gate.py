@@ -799,6 +799,23 @@ def test_clear_and_uncommitted_requests_do_not_supply_an_idle_start(runtime_idle
     assert saved()["generation_claim"] is not None
 
 
+def test_edit_defers_the_next_idle_record_until_a_full_interval(runtime_idle_chat):
+    bridge, start, send, clock, _ = runtime_idle_chat
+    send(0)
+    bridge._rollback_last_turn_pair_for_retry = Mock(return_value=True)
+    clock.return_value = start + timedelta(minutes=50)
+    bridge._start_ai_worker.return_value = False
+    bridge.edit_last_user_message("가상의 격자 순서를 바꾼다.")
+    assert bridge.life_record_state.last_chat_activity_at == start
+    bridge._start_ai_worker.return_value = True
+    bridge.edit_last_user_message("가상의 격자 순서를 정한다.")
+    send(70)
+    assert not LifeWorker.instances
+    send(130)
+    worker, = LifeWorker.instances
+    assert worker.request.inactive_started_at == start + timedelta(minutes=70)
+
+
 def test_idle_record_does_not_overlap_after_reply_failure_and_clock_rollback(runtime_idle_chat):
     bridge, start, send, _clock, _saved = runtime_idle_chat
     send(0)

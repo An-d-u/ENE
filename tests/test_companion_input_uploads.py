@@ -172,12 +172,13 @@ def test_shared_byte_budget_accepts_four_full_photos_and_pcm_then_releases():
 def test_disconnected_decoder_holds_actual_pixel_and_byte_budgets_until_finished(monkeypatch):
     mod = api()
     budget = mod.InputBudget()
+    monkeypatch.setattr(mod, "DECODE_WAIT_SECONDS", 0)
     first = mod.UploadStore(SCOPE, budget=budget)
     second = mod.UploadStore(SCOPE, budget=budget)
     size = (32, 24)
     old, normal, small = picture(size), picture((20, 16)), picture((8, 8))
     monkeypatch.setattr(mod, "TOTAL_DECODE_PIXELS", 32 * 24 + 8 * 8)
-    monkeypatch.setattr(mod, "TOTAL_BYTES", len(old) + max(len(normal), len(small)))
+    monkeypatch.setattr(mod, "TOTAL_BYTES", len(old) + len(normal) + len(small))
     entered, resume = Event(), Event()
     load = PngImagePlugin.PngImageFile.load
 
@@ -197,18 +198,21 @@ def test_disconnected_decoder_holds_actual_pixel_and_byte_budgets_until_finished
             assert entered.wait(5)
             first.close()
             with pytest.raises(mod.InputError, match="input_limit"):
-                second.reserve(SCOPE, sample_id(22), "image", len(normal) + len(small), "b" * 64)
+                second.reserve(SCOPE, sample_id(22), "image", len(normal) + len(small) + 1, "b" * 64)
             with pytest.raises(mod.InputError, match="input_limit"):
                 ready(second, normal)
-            assert second.reserved_bytes == 0
-            key = ready(second, small, 11)
-            second.claim(SCOPE, [descriptor(key, small)], "image")
+            assert second.reserved_bytes == len(normal)
+            pending = reserve(second, normal)
+            with pytest.raises(mod.InputError, match="upload_not_ready"):
+                second.claim(SCOPE, [descriptor(pending, normal)], "image")
+            small_key = ready(second, small, 11)
+            second.claim(SCOPE, [descriptor(small_key, small)], "image")
         finally:
             resume.set()
         with pytest.raises(mod.InputError, match="stale_extension"):
             finished.result()
-    key = ready(second, normal, 12)
-    second.claim(SCOPE, [descriptor(key, normal)], "image")
+    second.finish(SCOPE, pending)
+    second.claim(SCOPE, [descriptor(pending, normal)], "image")
     assert second.reserved_bytes == 0
 
 
@@ -231,6 +235,7 @@ def test_webp_canvas_is_charged_before_open_for_upload_and_thumbnail(monkeypatch
 
     monkeypatch.setattr(WebPImagePlugin.WebPImageFile, "_open", record)
     monkeypatch.setattr(mod, "TOTAL_DECODE_PIXELS", width * height)
+    monkeypatch.setattr(mod, "DECODE_WAIT_SECONDS", 0)
     with budget.decoding(1):
         for operation in (lambda: mod.verify_input(data, "image", digest, budget=budget),
                           lambda: thumbnail(url, budget=budget)):
@@ -284,3 +289,36 @@ def test_pcm_is_memory_only_and_even_length():
     key = ready(store, data, purpose="pcm")
     item, = store.claim(SCOPE, [descriptor(key, data, "audio/pcm")], "pcm")
     assert item.body == data and item.mime == "audio/pcm"
+
+
+def test_other_decode_waits_for_released_pixels():
+    from concurrent.futures import TimeoutError
+    mod = api()
+    budget = mod.InputBudget()
+    started = Event()
+    def work():
+        started.set()
+        with budget.decoding(1):
+            return True
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with budget.decoding(mod.TOTAL_DECODE_PIXELS):
+            pending = pool.submit(work)
+            assert started.wait(2)
+            with pytest.raises(TimeoutError):
+                pending.result(.04)
+        assert pending.result(2)
+
+
+def test_cancelled_upload_is_not_reported_as_retryable(monkeypatch):
+    mod, data = api(), picture()
+    store = mod.UploadStore(SCOPE)
+    key = reserve(store, data)
+    store.begin(SCOPE, key, len(data))
+    store.append(SCOPE, key, data)
+    def cancel_during_wait(*args, **kwargs):
+        store.cancel(SCOPE, key)
+        raise mod.DecodeBusy()
+    monkeypatch.setattr(mod, "verify_input", cancel_during_wait)
+    with pytest.raises(mod.InputError, match="upload_not_found"):
+        store.finish(SCOPE, key)
+    assert store.reserved_bytes == 0

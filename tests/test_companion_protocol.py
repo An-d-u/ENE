@@ -145,3 +145,14 @@ def test_public_serializer_drops_private_metadata():
     assert (
         decode_message(encoded).to_dict()["payload"]["text"] == body["payload"]["text"]
     )
+
+
+def test_text_capacity_and_control_envelopes_are_independent():
+    from src.core.companion.extension_protocol import wire_limit
+    from src.core.companion.protocol import decode_message, encode_message
+
+    for kind in ("ping", "pong", "sync_request"):
+        assert wire_limit(kind) == 65536
+    assert wire_limit("send_text") == 262144
+    hello = {"type": "hello", "protocol_version": 1, "max_text_bytes": 65536}
+    assert decode_message(encode_message(hello)).fields["max_text_bytes"] == 65536

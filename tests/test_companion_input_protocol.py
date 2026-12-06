@@ -21,8 +21,10 @@ PHONE = {"input_reserve", "input_cancel", "chat_images_send", "chat_images_reque
 def test_input_shared_cases(feature, case):
     body = case["body"]
     if not case["valid"]:
-        with pytest.raises(ProtocolError):
+        with pytest.raises(ProtocolError) as error:
             decode_message(json.dumps(body))
+        if case["name"] in {"too_long_text", "too_long_result"}:
+            assert error.value.code == "text_too_large"
         return
     message = decode_message(json.dumps(body))
     assert json.loads(encode_message(message)) == body
@@ -36,3 +38,10 @@ def test_input_shared_cases(feature, case):
     for key in body.keys() - {"type", "protocol_version"}:
         with pytest.raises(ProtocolError):
             decode_message(json.dumps({k: v for k, v in body.items() if k != key}))
+
+
+def test_long_camera_caption_reports_the_text_limit():
+    cases = json.loads((ROOT / "camera_cases.json").read_text(encoding="utf-8"))
+    question = next(case["body"] for case in cases if case["valid"] and case["body"]["type"] == "camera_question")
+    with pytest.raises(ProtocolError, match="text_too_large"):
+        encode_message({**question, "text": "가" * 21846})

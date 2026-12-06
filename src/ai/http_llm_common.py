@@ -284,6 +284,10 @@ _UNAMBIGUOUS_STRUCTURED_OUTPUT_PARAMETER_NAME = (
     r"responseSchema|responseJsonSchema|generationConfig\.responseFormat)"
 )
 _OLLAMA_FORMAT_PARAMETER_NAME = r"(?:format)"
+_OLLAMA_STRING_FORMAT_ERROR = re.compile(
+    r"json: cannot unmarshal object into Go struct field (?:ChatRequest|GenerateRequest)\.format of type string",
+    re.IGNORECASE,
+)
 _STRICT_TOOL_PARAMETER_NAME = r"(?:tool_choice|tools|strict)"
 _PARAMETER_SEPARATOR = r"\W{0,24}"
 _EXPLICIT_MODEL_IDENTIFIER = (
@@ -853,8 +857,11 @@ def is_explicit_structured_output_unsupported(
         and _normalize_profile_value(profile.wire_format) == "ollama"
     ):
         return any(
-            _EXPLICIT_OLLAMA_FORMAT_UNSUPPORTED_PATTERN.search(message)
-            and not _has_schema_validation_context(message)
+            _OLLAMA_STRING_FORMAT_ERROR.fullmatch(message)
+            or (
+                _EXPLICIT_OLLAMA_FORMAT_UNSUPPORTED_PATTERN.search(message)
+                and not _has_schema_validation_context(message)
+            )
             for message in match_messages
         )
     return False
@@ -956,6 +963,12 @@ class HTTPStructuredOneShotResponse:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "usage", _freeze_transport_value(self.usage))
+
+    def as_provider_response(self, mode: ResponseMode) -> ProviderResponse:
+        return ProviderResponse(
+            carrier=self.text, status=self.status, mode=mode,
+            finish_reason=self.finish_reason, usage=dict(self.usage),
+        )
 
 
 def _freeze_transport_value(value: object) -> object:
@@ -1403,6 +1416,29 @@ def _normalize_generation_params(params: dict | None) -> dict:
 
 
 class _CommonMixin:
+    def _response_output_token_cap(self) -> int:
+        return 8192
+
+    def _expanded_output_token_budget(self, current: object) -> int:
+        try:
+            current_tokens = max(0, int(current or 0))
+        except (TypeError, ValueError):
+            current_tokens = 0
+        cap = self._response_output_token_cap()
+        if current_tokens <= 0:
+            return cap
+        if current_tokens >= cap:
+            return current_tokens
+        return min(
+            cap,
+            max(current_tokens + 512, current_tokens * 2),
+        )
+
+    def _chat_generation_params(self, params: dict, descriptor: HTTPFinalRequestDescriptor | None) -> dict:
+        if descriptor is not None and descriptor.attempt.expand_output_budget:
+            return {**params, "max_tokens": self._expanded_output_token_budget(params.get("max_tokens"))}
+        return params
+
     def _summary_output_token_budget(self) -> int:
         """요약은 메타 섹션까지 필요하므로 일반 답변보다 큰 최소 출력 예산을 쓴다."""
         current = 0

@@ -19,6 +19,7 @@ from .http_llm_common import (
 from .response_protocol import (
     LLMRequestKind,
     OneShotGenerationResult,
+    ProviderResponse,
     ResponseMode,
     ResponseStatus,
 )
@@ -109,7 +110,7 @@ class GoogleCloudClient(_ScreenClientMixin):
         include_sub_prompt: bool = True,
         *,
         request_descriptor: HTTPFinalRequestDescriptor | None = None,
-    ) -> str:
+    ) -> str | ProviderResponse:
         context = (
             request_descriptor.context
             if request_descriptor is not None
@@ -121,7 +122,7 @@ class GoogleCloudClient(_ScreenClientMixin):
                 attachments_metadata=self._image_context_metadata(images_data),
             )
         )
-        generation_params = context.generation_params
+        generation_params = self._chat_generation_params(context.generation_params, request_descriptor)
         if request_descriptor is not None and request_descriptor.attempt.phase == "repair":
             images_data = None
         contents = []
@@ -144,9 +145,7 @@ class GoogleCloudClient(_ScreenClientMixin):
             and request_descriptor.schema is not None
         ):
             config_key = "generationConfig"
-            generation_config["responseFormat"] = {
-                "text": {"mimeType": "application/json", "schema": request_descriptor.schema}
-            }
+            generation_config.update(responseMimeType="application/json", responseJsonSchema=request_descriptor.schema)
         payload = {
             "contents": contents,
             config_key: generation_config,
@@ -163,15 +162,8 @@ class GoogleCloudClient(_ScreenClientMixin):
             headers=self._headers(), json=payload, timeout=timeout,
         )
         _raise_for_status_with_detail(response, self.provider_name)
-        data = response.json()
-        candidates = data.get("candidates", []) or []
-        for cand in candidates:
-            content = cand.get("content", {}) or {}
-            for part in content.get("parts", []) or []:
-                text = part.get("text")
-                if isinstance(text, str) and text.strip():
-                    return text.strip()
-        return ""
+        result = self._parse_google_response(response.json())
+        return result.as_provider_response(request_descriptor.attempt.mode) if request_descriptor else result.text
 
     def _request_one_shot_raw(
         self,
@@ -228,12 +220,7 @@ class GoogleCloudClient(_ScreenClientMixin):
         if generation_params["max_tokens"] > 0:
             generation_config["maxOutputTokens"] = generation_params["max_tokens"]
         if descriptor.response_mode is ResponseMode.JSON_SCHEMA:
-            generation_config["responseFormat"] = {
-                "text": {
-                    "mimeType": "application/json",
-                    "schema": schema,
-                }
-            }
+            generation_config.update(responseMimeType="application/json", responseJsonSchema=schema)
         payload = {
             "contents": [
                 {
@@ -259,7 +246,10 @@ class GoogleCloudClient(_ScreenClientMixin):
             timeout=descriptor.timeout_seconds,
         )
         _raise_for_status_with_detail(response, descriptor.profile.provider)
-        data = response.json()
+        return self._parse_google_response(response.json())
+
+    @staticmethod
+    def _parse_google_response(data: dict) -> HTTPStructuredOneShotResponse:
         candidates = data.get("candidates", []) or []
         candidate = (
             candidates[0]
@@ -269,10 +259,9 @@ class GoogleCloudClient(_ScreenClientMixin):
         content = candidate.get("content")
         if not isinstance(content, dict):
             content = {}
-        text = "\n".join(
-            part.get("text", "")
-            for part in content.get("parts", []) or []
-            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        text = "".join(
+            part["text"] for part in content.get("parts", []) or []
+            if isinstance(part, dict) and not part.get("thought") and isinstance(part.get("text"), str)
         ).strip()
         finish_reason = str(
             candidate.get("finishReason", "") or ""
@@ -483,7 +472,7 @@ class CohereClient(_CommonMixin):
         include_sub_prompt: bool = True,
         *,
         request_descriptor: HTTPFinalRequestDescriptor | None = None,
-    ) -> str:
+    ) -> str | ProviderResponse:
         context = (
             request_descriptor.context
             if request_descriptor is not None
@@ -494,7 +483,7 @@ class CohereClient(_CommonMixin):
                 include_sub_prompt=include_sub_prompt,
             )
         )
-        generation_params = context.generation_params
+        generation_params = self._chat_generation_params(context.generation_params, request_descriptor)
         chat_history = []
         preamble = context.system_prompt
         for h in context.history:
@@ -533,11 +522,8 @@ class CohereClient(_CommonMixin):
             headers=self._headers(), json=payload, timeout=timeout,
         )
         _raise_for_status_with_detail(response, self.provider_name)
-        data = response.json()
-        text = data.get("text")
-        if isinstance(text, str):
-            return text.strip()
-        return ""
+        result = self._parse_cohere_response(response.json())
+        return result.as_provider_response(request_descriptor.attempt.mode) if request_descriptor else result.text
 
     def _request_one_shot_raw(
         self,
@@ -603,7 +589,10 @@ class CohereClient(_CommonMixin):
             timeout=descriptor.timeout_seconds,
         )
         _raise_for_status_with_detail(response, descriptor.profile.provider)
-        data = response.json()
+        return self._parse_cohere_response(response.json())
+
+    @staticmethod
+    def _parse_cohere_response(data: dict) -> HTTPStructuredOneShotResponse:
         raw_text = data.get("text")
         text = raw_text.strip() if isinstance(raw_text, str) else ""
         finish_reason = str(

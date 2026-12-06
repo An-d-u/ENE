@@ -177,10 +177,10 @@ class LifeRecordManager:
             except FileNotFoundError:
                 app_paths.write_bytes_data_atomic(backup, source)
                 saved = app_paths.read_bytes_data(backup)
-            if saved != source:
-                raise LifeRecordStoreError("backup_mismatch")
-        except OSError as error:
+        except Exception as error:
             raise LifeRecordStoreError("backup_failed") from error
+        if saved != source:
+            raise LifeRecordStoreError("backup_mismatch")
 
     def _commit(self, records: Iterable[LifeRecord], *, damaged_source: bytes | None) -> tuple[LifeRecord, ...]:
         self._require_healthy_store()
