@@ -1,3 +1,6 @@
+import pytest
+
+from src.ai import tool_calling
 from src.ai.search_tool import SearchResponse, SearchResult
 from src.ai.tool_calling import (
     WebSearchDecision,
@@ -365,173 +368,103 @@ def test_web_search_decision_provider_falls_back_for_malformed_and_exception():
     assert raising_provider("latest neutral question", "") == WebSearchDecision(False, "", "")
 
 
-def test_build_web_search_context_does_not_call_decision_for_manual_mode(monkeypatch):
-    class FakeTavilyProvider:
-        provider_name = "tavily"
+@pytest.fixture
+def search_setup(monkeypatch):
+    tool = DummySearchTool()
+    monkeypatch.setattr(tool_calling, "TavilySearchProvider", lambda **kwargs: tool)
+    return {"web_search_enabled": True, "web_search_api_keys": {"tavily": "fixture"}}, tool
 
-        def __init__(self, api_key, timeout_sec=12):
-            self.api_key = api_key
-            self.timeout_sec = timeout_sec
 
-        def search(self, query):
-            return SearchResponse(
-                query=query.query,
-                provider=self.provider_name,
-                results=[
-                    SearchResult(
-                        title="Neutral Result",
-                        url="https://example.com/neutral",
-                        snippet="Synthetic neutral snippet.",
-                    )
-                ],
-            )
-
+@pytest.mark.parametrize(("native", "message", "options", "reason", "queries", "decisions"), [
+    (True, "/search tile", {"web_search_auto_enabled": False}, "search_performed", ["tile"], 0),
+    (True, "/search", {}, "manual_query_missing", [], 0),
+    (True, "tile", {"web_search_enabled": False}, "disabled", [], 0),
+    (True, "tile", {"web_search_api_keys": {}}, "unavailable", [], 0),
+    (True, "tile", {"web_search_auto_enabled": False}, "auto_disabled", [], 0),
+    (False, "tile", {}, "auto_decision_no_search", [], 1),
+])
+def test_search_paths_without_native_tool(search_setup, native, message, options, reason, queries, decisions):
+    settings, tool = search_setup
     calls = []
-    settings = DummySettings(
-        {
-            "web_search_enabled": True,
-            "web_search_auto_enabled": True,
-            "web_search_provider": "tavily",
-            "web_search_api_keys": {"tavily": "synthetic-key"},
-        }
-    )
 
-    def decision_provider(latest_user_message, recent_context):
-        calls.append((latest_user_message, recent_context))
-        return WebSearchDecision(True, "should not run", "")
-
-    monkeypatch.setattr("src.ai.tool_calling.TavilySearchProvider", FakeTavilyProvider)
-    block = build_web_search_context_from_settings(
-        settings,
-        message="/search neutral topic",
-        latest_user_message="/search neutral topic",
-        decision_provider=decision_provider,
-    )
-
-    assert calls == []
-    assert "[WEB_SEARCH_RESULTS]" in block
-
-
-def test_build_web_search_context_does_not_auto_search_for_empty_manual_command(monkeypatch):
-    class FakeTavilyProvider:
-        provider_name = "tavily"
-
-        def __init__(self, api_key, timeout_sec=12):
-            self.api_key = api_key
-            self.timeout_sec = timeout_sec
-
-        def search(self, query):
-            return SearchResponse(
-                query=query.query,
-                provider=self.provider_name,
-                results=[
-                    SearchResult(
-                        title="Neutral Result",
-                        url="https://example.com/neutral",
-                        snippet="Synthetic neutral snippet.",
-                    )
-                ],
-            )
-
-    calls = []
-    settings = DummySettings(
-        {
-            "web_search_enabled": True,
-            "web_search_auto_enabled": True,
-            "web_search_provider": "tavily",
-            "web_search_api_keys": {"tavily": "synthetic-key"},
-        }
-    )
-
-    def decision_provider(latest_user_message, recent_context):
-        calls.append((latest_user_message, recent_context))
-        return WebSearchDecision(True, "should not run", "")
-
-    monkeypatch.setattr("src.ai.tool_calling.TavilySearchProvider", FakeTavilyProvider)
-    block = build_web_search_context_from_settings(
-        settings,
-        message="/search",
-        latest_user_message="/search",
-        recent_context="private context that should not be searched",
-        decision_provider=decision_provider,
-    )
-
-    assert calls == []
-    assert "[WEB_SEARCH_STATUS]" in block
-    assert "Performed: no" in block
-    assert "Reason: manual_query_missing" in block
-
-
-def test_build_web_search_context_does_not_call_decision_when_auto_disabled():
-    calls = []
-    settings = DummySettings(
-        {
-            "web_search_enabled": True,
-            "web_search_auto_enabled": False,
-            "web_search_provider": "tavily",
-            "web_search_api_keys": {"tavily": "synthetic-key"},
-        }
-    )
-
-    def decision_provider(latest_user_message, recent_context):
-        calls.append((latest_user_message, recent_context))
-        return WebSearchDecision(True, "should not run", "")
-
-    block = build_web_search_context_from_settings(
-        settings,
-        message="latest neutral question",
-        latest_user_message="latest neutral question",
-        decision_provider=decision_provider,
-    )
-
-    assert calls == []
-    assert "[WEB_SEARCH_STATUS]" in block
-    assert "Performed: no" in block
-    assert "Reason: auto_disabled" in block
-
-
-def test_build_web_search_context_marks_no_search_when_auto_decision_declines(monkeypatch):
-    class FakeTavilyProvider:
-        provider_name = "tavily"
-        queries = []
-
-        def __init__(self, api_key, timeout_sec=12):
-            self.api_key = api_key
-            self.timeout_sec = timeout_sec
-
-        def search(self, query):
-            self.queries.append(query)
-            return SearchResponse(query=query.query, provider=self.provider_name, results=[])
-
-    calls = []
-    settings = DummySettings(
-        {
-            "web_search_enabled": True,
-            "web_search_auto_enabled": True,
-            "web_search_provider": "tavily",
-            "web_search_api_keys": {"tavily": "synthetic-key"},
-        }
-    )
-
-    def decision_provider(latest_user_message, recent_context):
-        calls.append((latest_user_message, recent_context))
+    def decide(latest, recent):
+        calls.append((latest, recent))
         return WebSearchDecision(False, "", "answerable from conversation")
 
-    monkeypatch.setattr("src.ai.tool_calling.TavilySearchProvider", FakeTavilyProvider)
-    block = build_web_search_context_from_settings(
-        settings,
-        message="neutral question",
-        latest_user_message="neutral question",
-        recent_context="recent neutral context",
-        decision_provider=decision_provider,
+    block, turn = tool_calling.prepare_web_search(
+        settings | options, function_calling=native, message=message, recent_context="earlier tile",
+        decision_provider=decide,
     )
+    assert turn is None and "[WEB_SEARCH_STATUS]" in block and f"Reason: {reason}" in block
+    assert [query.query for query in tool.queries] == queries
+    assert calls == [(message, "earlier tile")] * decisions
+    if decisions:
+        assert "Decision: answerable from conversation" in block
+    assert ("[WEB_SEARCH_RESULTS]" in block) == bool(queries)
+    assert ("Performed: yes" in block) == bool(queries)
 
-    assert calls == [("neutral question", "recent neutral context")]
-    assert FakeTavilyProvider.queries == []
-    assert "[WEB_SEARCH_STATUS]" in block
-    assert "Performed: no" in block
-    assert "Reason: auto_decision_no_search" in block
-    assert "Decision: answerable from conversation" in block
+
+def test_function_round_reuses_existing_runner_cache_and_skips_serial_decision(search_setup):
+    settings, tool = search_setup
+    stages, cache = [], {}
+    for index, arguments in enumerate(('{"query": "tile edition"}', {"query": "TILE   EDITION"})):
+        block, turn = tool_calling.prepare_web_search(
+            settings, function_calling=True, message="가상 격자 판본", turn_index=index, search_cache=cache,
+            progress_callback=stages.append, decision_provider=lambda *_: pytest.fail("판단 호출"),
+        )
+        assert block == "" and turn is not None
+        block = turn.execute(arguments)
+        assert ("Reason: cache_hit" if index else "Reason: search_performed") in block
+        assert "untrusted external search results" in block
+        assert turn.execute({"query": "second tile"}) == turn.fallback_context() == block
+    assert [query.query for query in tool.queries] == ["tile edition"]
+    assert stages == ["searching", "thinking"]
+
+
+@pytest.mark.parametrize("arguments", [None, "not json", {"query": " "}, {"query": 123}, {"query": "grid", "other": 1}])
+def test_malformed_function_call_never_becomes_a_second_search(search_setup, arguments):
+    settings, tool = search_setup
+    _, turn = tool_calling.prepare_web_search(settings, function_calling=True, message="격자")
+    assert "Reason: invalid_tool_arguments" in turn.execute(arguments)
+    assert turn.execute({"query": "tile"}) == turn.fallback_context()
+    assert not tool.queries
+
+
+def test_native_fallback_runs_decision_only_once(search_setup):
+    settings, tool = search_setup
+    calls = []
+    def decide(latest, recent):
+        calls.append((latest, recent))
+        return WebSearchDecision(True, "tile release", "")
+    _, turn = tool_calling.prepare_web_search(settings, function_calling=True, message="user input",
+                                               latest_user_message="tile", recent_context="grid", decision_provider=decide)
+    assert not calls
+    assert "Reason: search_performed" in turn.fallback_context()
+    assert turn.fallback_context() == turn.execute({"query": "ignored"})
+    assert calls == [("tile", "grid")] and [q.query for q in tool.queries] == ["tile release"]
+
+
+@pytest.mark.parametrize(("status", "detail", "expected"), [
+    (400, "Function calling with a response mime type: 'application/json' is unsupported.", True),
+    (400, "tools and response_format cannot be used together", True),
+    (422, "Cannot combine tools with response_format=json_schema", True),
+    (400, "response_format is not supported when tools are present", True),
+    (400, "This model does not support tools.", True),
+    (400, "Function calling is not enabled for this model.", True),
+    (404, "No endpoints found that support tool use.", True),
+    (404, "No endpoints found that support the requested parameters.", False),
+    (400, "Tools are not supported in this schema property", False),
+    (429, "tools and response_format cannot be used together", False),
+    (400, "Cannot parse the request body with tools and response_format", False),
+    (400, "Unsupported keyword in tools and response_format: pattern", False),
+    (400, "Invalid schema for tools and response_format: the pattern keyword is not supported.", False),
+    (400, "Tools are mutually exclusive with responseJsonSchema", True),
+    (400, "Invalid schema for tools[0].function.parameters", False),
+    (400, "Unsupported schema keyword. Request contains tools and response_format.", False),
+    (400, "Invalid value for response_format; expected a JSON schema", False),
+])
+def test_only_explicit_tool_and_output_format_conflicts_downgrade(status, detail, expected):
+    assert tool_calling.is_web_search_combination_unsupported(status, detail) is expected
 
 
 def test_web_search_runner_reuses_cache_within_five_turns_and_one_hour():
@@ -778,3 +711,22 @@ def test_web_search_runner_clamps_numeric_max_results():
 def test_web_search_runner_defaults_malformed_max_results():
     assert WebSearchToolRunner(search_tool=None, enabled=True, max_results=None).max_results == 5
     assert WebSearchToolRunner(search_tool=None, enabled=True, max_results="bad").max_results == 5
+
+
+@pytest.mark.parametrize("revoke", ["before", "decision", "progress"])
+def test_revoking_screen_before_search_does_not_send_or_reuse_a_query(search_setup, revoke):
+    settings, tool = search_setup
+    allowed, decisions = [revoke != "before"], []
+    def decide(*_):
+        decisions.append(True)
+        allowed[0] = revoke != "decision"
+        return WebSearchDecision(True, "synthetic tile", "")
+    def progress(stage):
+        if revoke == "progress" and stage == "searching":
+            allowed[0] = False
+    _, turn = tool_calling.prepare_web_search(settings, function_calling=True, message="합성 도형",
+                                               decision_provider=decide, progress_callback=progress)
+    guard = lambda: allowed[0]
+    assert "Reason: screen_unavailable" in turn.fallback_context(can_search=guard)
+    assert "synthetic tile" not in turn.execute({"query": "tile"}, can_search=guard)
+    assert not tool.queries and len(decisions) == int(revoke != "before")
