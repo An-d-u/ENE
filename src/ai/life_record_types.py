@@ -257,7 +257,7 @@ def _align_model_entries(
     boundaries = [start_utc]
     for left, right in zip(entries, entries[1:]):
         left_end, right_start = _utc(left.ended_at), _utc(right.started_at)
-        if _utc(left.started_at) > right_start:
+        if _utc(left.started_at) >= right_start:
             _fail("invalid_range")
         if abs(right_start - left_end) > _MODEL_BOUNDARY_TOLERANCE:
             _fail("gap" if left_end < right_start else "overlap")
@@ -269,6 +269,10 @@ def _align_model_entries(
             _fail("invalid_range")
         boundaries.append(boundary)
     boundaries.append(end_utc)
+
+    # 보정 전에 호스트 구간과 한 초도 겹치지 않은 활동을 새로 만들어서는 안 된다.
+    if any(_utc(entry.ended_at) <= start_utc or _utc(entry.started_at) >= end_utc for entry in entries):
+        _fail("out_of_range")
 
     local = [boundary.astimezone(start.tzinfo) for boundary in boundaries]
     return tuple(

@@ -175,6 +175,7 @@ def test_parser_only_strips_an_exact_json_code_fence(raw, valid):
         ),
         (lambda start, end: [_entry(end, start)], "invalid_range"),
         (lambda start, end: [_entry(start, start)], "invalid_range"),
+        (lambda start, end: [_entry(start, start + timedelta(minutes=2)), _entry(start, end)], "invalid_range"),
         (lambda start, end: [_entry(start - timedelta(minutes=5, seconds=1), end)], "out_of_range"),
         (lambda start, end: [_entry(start, end - timedelta(minutes=5, seconds=1))], "out_of_range"),
         (lambda start, end: [
@@ -190,6 +191,20 @@ def test_model_output_rejects_invalid_utc_continuity(entries, code):
     value = _output()
     value["entries"] = entries(START, END)
     _assert_code(code, _parse, value)
+
+
+@pytest.mark.parametrize("intervals", [
+    [(-120, -60)], [(60, 120)], [(-30, -1), (1, 60)],
+], ids=["before-host", "touching-host-end", "first-entry-outside"])
+def test_model_output_rejects_entries_without_any_time_inside_short_host(intervals):
+    end = START + timedelta(minutes=1)
+    value = _output(START, end)
+    value["entries"] = [
+        _entry(START + timedelta(seconds=left), START + timedelta(seconds=right))
+        for left, right in intervals
+    ]
+
+    _assert_code("out_of_range", _parse, value, START, end)
 
 
 @pytest.mark.parametrize("drift", [timedelta(minutes=5), -timedelta(minutes=5)])

@@ -781,6 +781,31 @@ def test_local_legacy_lock_recovery_requires_a_dead_owner(session, monkeypatch, 
     _assert_read_only(session.start(), LEASE_UNAVAILABLE)
 
 
+@pytest.mark.parametrize(("heartbeat_second", "now_second", "accepted"), [
+    (16, 16, True), (16, 15, False), (17, 17, False),
+], ids=["next-heartbeat-second", "clock-rollback", "stale-request"])
+def test_idle_claim_preserves_received_time_when_heartbeat_crosses_a_second(
+    session, anchored, heartbeat_second, now_second, accepted
+):
+    start = _at(10)
+    received = _at(15, microsecond=999999)
+    session.now = _at(heartbeat_second, microsecond=1000)
+    assert anchored.heartbeat()
+    before = session.read()
+    session.now = _at(now_second, microsecond=2000)
+
+    claim = anchored.claim_conversation_idle(start, received)
+
+    if not accepted:
+        assert claim is None
+        assert session.read() == before
+        return
+    assert claim == LifeGenerationClaim(None, _at(15), stable_life_record_id(start, _at(15)), start)
+    assert session.read() == {**before, "generation_claim": claim.to_payload()}
+    assert anchored.claim_conversation_idle(start, received) == claim
+    assert anchored.claim_conversation_idle(start, _at(16)) is None
+
+
 @pytest.mark.parametrize("record_exists", [True, False])
 def test_crashed_idle_claim_keeps_the_restart_anchor(session, anchored, record_exists):
     claim = anchored.claim_conversation_idle(_at(10), _at(15))

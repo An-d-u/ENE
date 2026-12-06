@@ -7,7 +7,7 @@ import re
 import socket
 import sys
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Literal
 from uuid import UUID, RFC_4122, uuid4
@@ -970,14 +970,27 @@ class AppSessionTracker:
         claim = LifeGenerationClaim(None, end, stable_life_record_id(start, end), start)
         if authoritative.generation_claim is not None:
             return claim if authoritative.generation_claim == claim else None
-        if _as_utc(end) < _as_utc(authoritative.last_seen_at):
+        last_seen = _as_utc(authoritative.last_seen_at)
+        lag = last_seen - _as_utc(end)
+        if lag > timedelta(seconds=1):
             return None
+        if lag > timedelta(0):
+            # 수신 직후 하트비트가 다음 초를 기록한 경우에만 수신 시각을 그대로 쓴다.
+            now = self._read_clock_endpoint()
+            if now is None or _as_utc(now) < last_seen:
+                return None
+            if self._load_current_owner() != authoritative:
+                return None
         return self._persist_generation_claim(authoritative, claim)
 
     def _persist_generation_claim(
         self, authoritative: _SessionState, claim: LifeGenerationClaim
     ) -> LifeGenerationClaim | None:
-        updated = replace(authoritative, last_seen_at=claim.returned_at, generation_claim=claim)
+        updated = replace(
+            authoritative,
+            last_seen_at=self._next_endpoint(claim.returned_at, authoritative.last_seen_at),
+            generation_claim=claim,
+        )
         if not self._commit(updated):
             self._set_degraded(
                 SESSION_TRACKER_DEGRADED,
