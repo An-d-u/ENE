@@ -10,6 +10,7 @@ from datetime import date, datetime
 import re
 
 from .date_query_parser import DateQueryMatch, DateQueryParser
+from .knowledge_map import _tokens as _knowledge_tokens
 from .memory_types import CURRENT_MEMORY_SCHEMA_VERSION, MemoryChunk, MemoryEntry, create_memory_entry
 from ..core.app_paths import load_json_data, resolve_user_storage_path, save_json_data
 
@@ -39,6 +40,17 @@ _MIGRATED_MEMORY_REQUIRED_FIELDS = (
     "embedding_model",
 )
 
+_RAW_KO_PARTICLE = re.compile(r"(?<=.{2})(?:(?:에서|으로|에게|부터|까지|에|로)[는도만]?|[은는이가을를의와과도만])$")
+_RAW_STOP_WORDS = frozenset("""
+    전에 그때 기억 알려줘 뭐였지 말했던 했어 하는 오늘 어제 내일 지금 생각 작업 내용 대화 어디 언제 누구 어떤 무슨
+    the an and or of to in on at for with is are was were do does did it this that
+    what which when where who how remember about you we they me my your can could would
+    から まで には では とは にも でも
+""".split())
+_RAW_JA_FUNCTION_WORD = re.compile(
+    r"(?:(?:これ|それ|あれ|どれ|どこ|いつ)(?:です|でした|だった)?|で?す|(?:で|ま)?した|ます|する|ある|いる)(?:か|ね|よ)?"
+)
+
 _QUERY_TYPE_PATTERNS = {
     "promise": ("기억해줘", "리마인드", "알려줘", "까먹지", "약속"),
     "preference": ("좋아", "싫어", "선호", "취향", "편해", "익숙"),
@@ -46,6 +58,17 @@ _QUERY_TYPE_PATTERNS = {
     "task": ("해야", "할 일", "정리", "작업", "TODO", "todo"),
     "relationship": ("호칭", "관계", "애칭", "성격"),
 }
+
+
+def _raw_english_phrases(text: str, matched: set[str]):
+    """문장부호와 줄바꿈을 넘지 않고 서로 다른 실질 단어 두 개를 담은 짧은 구절을 찾는다."""
+    for run in re.split(r"[^a-z0-9 \t]+", text.lower()):
+        words = run.split()
+        for size in (2, 3):
+            for offset in range(len(words) - size + 1):
+                phrase = tuple(words[offset : offset + size])
+                if len(matched.intersection(phrase)) >= 2:
+                    yield phrase
 
 
 @dataclass
@@ -1094,25 +1117,61 @@ class MemoryManager:
         return selected
 
     def _raw_recall_overlap(self, query: str, text: str) -> float:
-        """조사가 붙은 고유 단서를 찾되 흔한 회상 표현만으로는 회수하지 않는다."""
-        stop_words = {"전에", "그때", "기억", "알려줘", "뭐였지", "말했던", "했어", "하는", "the", "what", "remember", "about"}
-        tokens = {
-            re.sub(r"(?<=.{2})(?:에서는|으로는|에게는|에서|으로|에게|은|는|이|가|을|를|의|에|와|과)$", "", token)
-            for token in self._tokenize_overlap_text(query)
-        } - stop_words
-        if not tokens:
+        """질의와 원문에서 실제로 경계가 일치하는 단어의 비율을 구한다."""
+        terms = {}
+        for word in self._tokenize_overlap_text(query):
+            parts = _knowledge_tokens(word)
+            if len(parts) > 1:
+                # 붙여 쓴 문장 전체와 분리된 단어를 분모에 중복해서 세지 않는다.
+                parts.discard(word)
+            for part in parts:
+                stem = _RAW_KO_PARTICLE.sub("", part)
+                if part not in _RAW_STOP_WORDS and stem not in _RAW_STOP_WORDS and not _RAW_JA_FUNCTION_WORD.fullmatch(part):
+                    terms[part] = stem
+        if not terms:
             return 0.0
-        normalized = text.lower()
-        matches = []
-        for token in tokens:
-            pattern = rf"(?<![a-z0-9가-힣]){re.escape(token)}(?![a-z0-9])"
-            if re.search(pattern, normalized):
-                matches.append(token)
-        if len(matches) == 1 and len(matches[0]) < 3:
+
+        words = _knowledge_tokens(text)
+        # 한글에 붙은 영단어도 영문자와 숫자의 연속 구간 전체가 같으면 일치한다.
+        english = {stem for stem in terms.values() if stem.isascii() and not stem.isdigit()}
+        if english:
+            words.update(english.intersection(re.findall(r"[a-z0-9]+", (text or "").lower())))
+        stems = {_RAW_KO_PARTICLE.sub("", word) for word in words}
+        # 명사 뒤의 서술격 어미까지 단어 전체가 맞아야 하며, 복합어 앞부분은 일치하지 않는다.
+        stems.update(word[:-len(ending)] for word in words if word.endswith(("다", "요"))
+                     for ending in ("다", "이다", "입니다", "예요", "이에요") if word.endswith(ending))
+        hits = []
+        for word, stem in terms.items():
+            # 원형도 비교해야 마지막 음절이 조사와 같은 명사를 보존할 수 있다.
+            if word in stems:
+                hits.append(word)
+            elif stem in words or stem in stems:
+                hits.append(stem)
+            elif re.search(r"[ぁ-ゖ]", word) and re.search(r"[ァ-ヺ一-龯々]", word):
+                # 한 글자씩 섞인 이름은 문자군으로 나뉘지 않아 온전한 이름의 경계를 확인한다.
+                from .memory_recall import contains_entity
+                if contains_entity(text, word):
+                    hits.append(word)
+        if not hits:
             return 0.0
-        if any(re.fullmatch(r"(?=.*[a-z])(?=.*\d)[a-z0-9]{3,}", token) for token in matches):
-            return max(0.7, len(matches) / len(tokens))
-        return len(matches) / len(tokens)
+        matches = set(hits)
+        if len(matches) == 1:
+            term = next(iter(matches))
+            if len(term) < 3 and not re.search(r"[ぁ-ゖァ-ヺ一-龯々ー]", term):
+                # 두 음절 명사 하나라면 질의에서 그 대상을 직접 한정했을 때만 인정한다.
+                if not (re.fullmatch(r"[가-힣]{2}", term) and any(term + p in terms for p in ("도", "만", "부터", "까지"))):
+                    return 0.0
+        score = len(hits) / len(terms)
+        english_hits = matches & english
+        if len(english_hits) >= 2 and score < 1.0:
+            phrases = set(_raw_english_phrases(query, english_hits))
+            common = phrases.intersection(_raw_english_phrases(text, english_hits))
+            # 가장 긴 공통 구절에서 확인된 인접 관계만 한 번씩 추가 근거로 센다.
+            links = max((len(phrase) - 1 for phrase in common), default=0)
+            score = min(1.0, (len(hits) + links) / len(terms))
+        if any(re.fullmatch(r"(?=.*[a-z])(?=.*[0-9])[a-z0-9]{3,}", term) for term in matches):
+            return max(0.7, score)
+        return score
 
     async def _ensure_chunk_embeddings(self, chunks: List[MemoryChunk]):
         """아직 임베딩이 없는 raw chunk만 lazy 생성해서 캐시에 저장한다."""

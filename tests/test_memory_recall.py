@@ -193,6 +193,59 @@ def test_japanese_entity_and_raw_tokens_survive_normalization(tmp_path):
     assert asyncio.run(manager.find_activated("紙の門番", mark_retrieved=False)) == []
 
 
+@pytest.mark.parametrize("query,expected,unrelated", [
+    *((f"만화경{particle}", "만화경을 돌린다.", "만화경받침을 깎는다.") for particle in ("도", "만", "부터", "까지")),
+    ("팽이도 어디에 있었지?", "팽이는 청동으로 만든다.", "팽이버섯을 놓는다."),
+    ("18밀리미터", "홈 깊이는 18밀리미터입니다.", "홈 깊이는 118밀리미터입니다."),
+    ("점도계", "계측기는 점도계다.", "계측기는 점도계받침이다."),
+    ("QS74 pulley bronze ceramic", "qs74.", "QS741."),
+    ("해상도", "해상도만 표시한다.", "해상풍력을 표시한다."),
+    ("동판 그림은", "그림을 동판에 새긴다.", "그림을 벽면에 건다."),
+    ("羅針盤のレンズはどれ？", "レンズを羅針盤に戻す。", "羅針盤座のレンズケースを並べる。"),
+    ("模型からつみき", "木箱につみき。", "封筒からはがき。"),
+    ("柿の葉", "柿の葉は赤い。", "柿の葉書を送る。"),
+    ("Where was the spindle?", "SPINDLE.", "The spindlewood was dense."),
+    ("Where is the magnet?", "부품은MAGNET입니다.", "부품은magnetite입니다."),
+    ("Which archive vessel carried samples with four grooves during calibration?",
+     "Cast with four grooves.", "Four ridges cover separate grooves."),
+    ("Which workshop catalog lists a lever of brass beside the spare latch?",
+     "On the tray was a lever of brass.", "Brass shavings cover a lever."),
+])
+def test_raw_recall_selects_lexical_matches_without_embeddings(tmp_path, query, expected, unrelated):
+    import asyncio
+    from src.ai.memory import MemoryManager
+    from src.ai.memory_types import MemoryEntry
+
+    manager = MemoryManager(tmp_path / "memory.json")
+    manager.memories = [
+        MemoryEntry(key, "", [{"role": "user", "text": text}], "2025-01-01")
+        for key, text in (("other", unrelated), ("match", expected))
+    ]
+    # 요약 후보가 비어 있어도 질의와 관련된 원문 하나만 복구한다.
+    selected = asyncio.run(manager.find_relevant_raw_chunks(query, []))
+    assert [chunk.memory_id for chunk, _, _ in selected] == ["match"]
+
+
+@pytest.mark.parametrize("query,text", [
+    ("부품은 부품이", "부품을 담는다."),
+    ("오늘도", "오늘은 바람이 분다."),
+    ("생각만", "생각을 적는다."),
+    ("작업부터", "작업을 마친다."),
+    ("내용도", "내용을 옮긴다."),
+    ("대화만", "대화를 마쳤다."),
+    ("만화경", "만화경받침을 깎는다."),
+    ("帆船の修復でしたか", "車輪の交換でしたか。"),
+    ("台車の寸法はどこですか", "鉛筆の箱はどこですか。"),
+    ("Can you locate the cog?", "You can fold the tray."),
+    ("What was in the tin?", "The acorn was in a pouch."),
+])
+def test_raw_recall_ignores_incidental_overlap(tmp_path, query, text):
+    from src.ai.memory import MemoryManager
+
+    manager = MemoryManager(tmp_path / "memory.json")
+    assert manager._raw_recall_overlap(query, text) == 0
+
+
 @pytest.mark.parametrize("raw_limit", [0, 2])
 def test_supplement_disabled_or_failed_keeps_original_context(tmp_path, raw_limit):
     import asyncio
