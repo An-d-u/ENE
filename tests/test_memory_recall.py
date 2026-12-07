@@ -196,6 +196,8 @@ def test_japanese_entity_and_raw_tokens_survive_normalization(tmp_path):
 @pytest.mark.parametrize("query,expected,unrelated", [
     *((f"만화경{particle}", "만화경을 돌린다.", "만화경받침을 깎는다.") for particle in ("도", "만", "부터", "까지")),
     ("팽이도 어디에 있었지?", "팽이는 청동으로 만든다.", "팽이버섯을 놓는다."),
+    ("18밀리미터", "홈 깊이는 18밀리미터입니다.", "홈 깊이는 118밀리미터입니다."),
+    ("점도계", "계측기는 점도계다.", "계측기는 점도계받침이다."),
     ("QS74 pulley bronze ceramic", "qs74.", "QS741."),
     ("해상도", "해상도만 표시한다.", "해상풍력을 표시한다."),
     ("동판 그림은", "그림을 동판에 새긴다.", "그림을 벽면에 건다."),

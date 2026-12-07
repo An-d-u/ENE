@@ -1137,6 +1137,9 @@ class MemoryManager:
         if english:
             words.update(english.intersection(re.findall(r"[a-z0-9]+", (text or "").lower())))
         stems = {_RAW_KO_PARTICLE.sub("", word) for word in words}
+        # 명사 뒤의 서술격 어미까지 단어 전체가 맞아야 하며, 복합어 앞부분은 일치하지 않는다.
+        stems.update(word[:-len(ending)] for word in words if word.endswith(("다", "요"))
+                     for ending in ("다", "이다", "입니다", "예요", "이에요") if word.endswith(ending))
         hits = []
         for word, stem in terms.items():
             # 원형도 비교해야 마지막 음절이 조사와 같은 명사를 보존할 수 있다.
