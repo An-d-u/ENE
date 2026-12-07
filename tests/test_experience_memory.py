@@ -162,6 +162,116 @@ def test_assistant_only_match_does_not_become_user_experience(tmp_path):
     assert not asyncio.run(retrieve_experiences(manager, "나무 모빌 균형", [], [], [(manager.memories[0], 1.0)]))
 
 
+def recall(tmp_path, query, memories, recent=(), primary=(), trace=None):
+    from src.ai.experience_memory import retrieve_experiences
+    from src.ai.memory import MemoryManager
+    manager = MemoryManager(tmp_path / "memory.json")
+    manager.memories = memories
+    return asyncio.run(retrieve_experiences(manager, query, recent, [], primary, trace=trace))
+
+
+@pytest.mark.parametrize(("field", "name", "user_text", "query"), [
+    ("entity_names", "Luroven", "The Luroven left a spiral in the clay.", "What happened last time with LUROVEN?"),
+    ("aliases", "실톳", "실톳을 감으니 끝이 가지런해졌어.", "지난번 실톳에 있었던 일이 기억나?"),
+    ("entity_names", "透環", "箱に透環を戻すと揺れが止まった。", "前回、透環に何が起きたか覚えている？"),
+])
+def test_grounded_name_recalls_only_its_own_user_evidence(tmp_path, field, name, user_text, query):
+    from src.ai.memory_types import MemoryContextTrace
+    target = memory("target", [{"role": "user", "text": user_text}])
+    untagged = memory("untagged", [{"role": "user", "text": user_text}])
+    assistant = memory("assistant", [{"role": "user", "text": "나무 모빌을 걸었어."},
+                                     {"role": "assistant", "text": user_text}])
+    for item in (target, assistant):
+        getattr(item, field).append(name)
+    trace = MemoryContextTrace()
+    # 두 대조군을 기존 후보로 제공해 최종 관련성 판단도 검사한다.
+    result = recall(tmp_path, query, [untagged, assistant, target], primary=[(untagged, .9), (assistant, .9)], trace=trace)
+    assert [item.refs[0].memory_id for item in result] == ["target"]
+    assert trace.excluded["experience:untagged"] == trace.excluded["experience:assistant"] == "insufficient_user_evidence"
+    assert {"user_lexical", "user_semantic", "latest_lexical", "latest_semantic"} <= trace.experience_scores["target"].keys()
+
+
+@pytest.mark.parametrize(("query", "role", "expected"), [
+    ("Would that withstand prolonged vibration during transport?", "user", True),
+    ("Would that withstand prolonged vibration during transport?", "assistant", False),
+    ("Why do lanterns flicker after midnight?", "user", False),
+    ("New topic. Would that lantern flicker?", "user", False),
+])
+def test_only_current_reference_can_use_a_recent_grounded_name(tmp_path, query, role, expected):
+    target = memory(messages=[{"role": "user", "text": "Luroven rattled under vibration."}])
+    target.aliases = ["Luroven"]
+    recent = [{"role": role, "text": "I wrapped the Luroven spool in linen.", "turn_id": "recent"}]
+    assert bool(recall(tmp_path, query, [target], recent)) is expected
+
+
+@pytest.mark.parametrize("query", [
+    "How much weight could Luroven carry outdoors?",
+    "Could you recall the load capacity of Luroven?",
+    "The polish test was cancelled. Which motor powers Luroven now?",
+])
+def test_name_does_not_answer_a_different_question_about_the_same_object(tmp_path, query):
+    target = memory(messages=[{"role": "user", "text": "Luroven will get a coat of polish."}])
+    target.entity_names = ["Luroven"]
+    assert not recall(tmp_path, query, [target])
+
+
+@pytest.mark.parametrize(("query", "recent", "expected"), [
+    ("Put Luroven away. New topic. What happened last time?", [], []),
+    ("Put Luroven away. New topic. What happened last time with Teralux?", [], ["after"]),
+    ("What happened with that last time?", [
+        {"role": "user", "text": "I examined Luroven again. New topic. I tried Teralux again.", "turn_id": "switch"}
+    ], ["after"]),
+])
+def test_name_evidence_starts_after_last_topic_switch(tmp_path, query, recent, expected):
+    before = memory("before", [{"role": "user", "text": "Luroven dented a copper sheet."}])
+    after = memory("after", [{"role": "user", "text": "Teralux pressed a groove in wax."}])
+    before.aliases, after.aliases = ["Luroven"], ["Teralux"]
+    assert [item.refs[0].memory_id for item in recall(tmp_path, query, [before, after], recent)] == expected
+
+
+def test_name_and_independent_clue_cannot_cross_a_switch_inside_source_text(tmp_path):
+    target = memory(messages=[{"role": "user", "text": "Luroven stayed boxed. New topic. Teralux steadied a glass sphere."}])
+    target.aliases = ["Luroven", "Teralux"]
+    query = "Could {} brace a heavy sphere during a long crossing?"
+    assert not recall(tmp_path, query.format("Luroven"), [target])
+    assert recall(tmp_path, query.format("Teralux"), [target])
+
+
+def test_two_unrelated_user_turns_do_not_establish_a_past_result(tmp_path):
+    target = memory(messages=[{"role": "user", "text": "Luroven rolled across the desk."},
+                              {"role": "assistant", "text": "Try a rubber foot."},
+                              {"role": "user", "text": "Three banners fluttered overhead."}])
+    target.aliases = ["Luroven"]
+    recent = [{"role": "user", "text": "I'll examine Luroven again.", "turn_id": "recent"}]
+    assert not recall(tmp_path, "Would that tolerate freezing temperatures?", [target], recent)
+
+
+def test_stored_pronoun_cannot_resolve_its_own_reference(tmp_path):
+    target = memory(messages=[{"role": "user", "text": "It rattled."}])
+    target.entity_names = ["It"]
+    assert not recall(tmp_path, "Would it withstand repeated immersion?", [target])
+
+
+def test_grounded_name_selects_its_user_window_before_candidate_limits(tmp_path):
+    decoys = [memory(str(i), [{"role": "user", "text": "Sustained vibration."}]) for i in range(25)]
+    target = memory("grounded", [
+        {"role": "user", "text": "Sustained vibration."}, {"role": "assistant", "text": "Try a brace."},
+        {"role": "user", "text": "New topic. Luroven rattled under vibration."},
+    ])
+    target.aliases = ["Luroven"]
+    result = recall(tmp_path, "Can luroven tolerate sustained vibration while carrying fragile pigments?",
+                    [*decoys, target], primary=[(item, 1.0) for item in decoys])
+    assert (result[0].refs[0].memory_id, result[0].refs[0].turn_indexes) == ("grounded", (2,))
+
+
+def test_name_outside_the_delivered_user_excerpt_cannot_ground_experience(tmp_path):
+    target = memory(messages=[{"role": "user", "text": "Loose thread."},
+                              {"role": "assistant", "text": "x" * 1200},
+                              {"role": "user", "text": "Luroven tilted sideways."}])
+    target.entity_names = ["Luroven"]
+    assert not recall(tmp_path, "What happened with Luroven last time?", [target], primary=[(target, .9)])
+
+
 def test_cancellation_does_not_publish_late_embeddings(tmp_path):
     from src.ai.experience_memory import retrieve_experiences
     from src.ai.memory import MemoryManager

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import functools
 from hashlib import sha256
 import json
 import re
 from time import perf_counter
 
+from .memory_recall import contains_entity
 from .memory_types import MemoryMessage
+from .profile_review import normalize_subject
 
 
 def _digest(value) -> str:
@@ -93,6 +96,11 @@ def evidence_is_current(evidence, memories, results=()) -> bool:
 
 _TOPIC_SWITCH = re.compile(r"다른\s*(?:이야기|얘기|주제)|주제.{0,5}바|new topic|switch\s+topics?|change\s+(?:the\s+)?subject|別の話|話題.{0,5}変", re.I)
 _REFERENCE = re.compile(r"이것|그것|그거|이번|새것|같은\s*(?:방식|방법|조합)|\b(?:it|that|this|same)\b|それ|これ|同じ", re.I)
+_REVISIT = re.compile(
+    r"기억(?:나|해|하|할|했)[가-힣]*|지난번|그때|다시|있었던\s*일[이가은는을]?|"
+    r"\b(?:remember|recall|what happened|last time|again|resume|revisit)\b|"
+    r"覚えて(?:いる|る|います)?|思い出(?:して|せる)|何が(?:あった|起きた)か?|前回|再開|また", re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -110,8 +118,16 @@ def _bounded(text, limit):
     return text[:half] + "[…]" + text[-half:]
 
 
-def build_experience_query(latest_query, recent_memory_messages) -> ExperienceQuery:
-    latest = _bounded(latest_query, 1200)
+def _current_topic(text):
+    return _TOPIC_SWITCH.split(text)[-1]
+
+
+def build_experience_query(latest_query, recent_memory_messages, *, current_topic_only=False) -> ExperienceQuery:
+    def clip(text, limit):
+        # 이름은 발화 안에서 마지막으로 전환한 주제 이후에만 연결한다.
+        return _bounded(_current_topic(text) if current_topic_only else text, limit)
+
+    latest = clip(latest_query, 1200)
     recent = []
     if not _TOPIC_SWITCH.search(latest_query):
         for message in reversed(recent_memory_messages or []):
@@ -126,7 +142,7 @@ def build_experience_query(latest_query, recent_memory_messages) -> ExperienceQu
     remaining = 600
     selected = []
     for identity, text in recent:
-        clipped = _bounded(text, remaining)
+        clipped = clip(text, remaining)
         selected.append((identity, clipped))
         remaining -= len(clipped)
         if remaining < 10:
@@ -140,7 +156,7 @@ def _user_text(messages):
     return "\n".join(message.text for message in messages if message.role == "user")
 
 
-def _experience_window(manager, memory, query):
+def _experience_window(manager, memory, user_overlap):
     """같은 대화 안에서 사용자 발화에 근거한 한 구간만 선택한다."""
     segments = []
     current_messages = []
@@ -155,18 +171,21 @@ def _experience_window(manager, memory, query):
               for chunk in manager.build_raw_chunks(replace(memory, original_messages=messages), chunk_turns=8)]
     eligible = []
     for chunk in chunks:
-        messages = list(chunk.messages)
-        if not _user_text(messages):
-            continue
-        current = manager._create_raw_chunk(memory, messages)
-        overlap = manager._raw_recall_overlap(query, _user_text(messages))
-        eligible.append((overlap, current))
+        messages = []
+        size = 0
+        for message in chunk.messages:
+            size += len(message.text) + len(message.role) + 4
+            if size > 1200:
+                break
+            messages.append(message)
+        if _user_text(messages):
+            eligible.append((user_overlap(memory, messages), manager._create_raw_chunk(memory, messages)))
     return max(eligible, key=lambda item: item[0])[1] if eligible else None
 
 
 async def retrieve_experiences(manager, query, recent_messages, topic_results, primary_memories, *, query_cache=None, trace=None, raw_limit=2):
     """정답이나 분야별 트리거 없이 기존 후보와 사용자 문맥을 결합한다."""
-    from .memory import RequestEmbeddingCache
+    from .memory import RequestEmbeddingCache, _RAW_STOP_WORDS
     started = perf_counter()
     cache = query_cache if query_cache is not None else RequestEmbeddingCache()
     initial_misses = cache.misses
@@ -200,9 +219,59 @@ async def retrieve_experiences(manager, query, recent_messages, topic_results, p
         except Exception:
             if trace is not None:
                 trace.excluded["experience_search"] = "embedding_failed"
+    contextual_reference = bool(frame.evidence_turn_ids and _REFERENCE.search(query))
+    subjects = build_experience_query(query, recent_messages if contextual_reference else (), current_topic_only=True)
+    recent_texts = subjects.expanded_query.removesuffix(subjects.latest_query).splitlines()
+
+    @functools.cache
+    def name_in_query(name, latest):
+        name = normalize_subject(name)
+        if name in _RAW_STOP_WORDS or _REFERENCE.fullmatch(name):
+            return False
+        return contains_entity(subjects.latest_query, name) or (
+            not latest and any(contains_entity(text, name) for text in recent_texts)
+        )
+
+    def shares_clue(text, source):
+        words = manager._tokenize_overlap_text(text) - _RAW_STOP_WORDS
+        return bool(words & manager._tokenize_overlap_text(source)) or manager._raw_recall_overlap(text, source) >= .12
+
+    # 앞 문장의 취소나 지난 화제는 마지막 요청이 묻는 세부 내용의 근거가 아니다.
+    clauses = [part for part in re.split(r"[.!?。！？\n]+", subjects.latest_query) if part.strip()]
+    last_clause = normalize_subject(clauses[-1]) if clauses else ""
+
+    def user_overlap(memory, messages, latest=False, candidate=False):
+        source = _user_text(messages)
+        overlap = manager._raw_recall_overlap(query if latest else frame.expanded_query, source)
+        if overlap >= .7:
+            return overlap
+        user_lines = [_current_topic(m.text) for m in messages if m.role == "user"]
+        names = [name for name in (*memory.entity_names, *memory.aliases) if name_in_query(name, latest)
+                 and any(contains_entity(line, name) for line in user_lines)]
+        if not names:
+            return overlap
+        if candidate:
+            return .7
+        # 같은 대상의 다른 사건·미확인 속성에는 이름만으로 점수를 주지 않는다.
+        rest, user_rest = last_clause, normalize_subject("\n".join(user_lines))
+        for name in sorted(map(normalize_subject, names), key=len, reverse=True):
+            rest, user_rest = rest.replace(name, " "), user_rest.replace(name, " ")
+        if shares_clue(rest, user_rest):
+            return .7
+        if _REVISIT.search(rest) and not (manager._tokenize_overlap_text(_REVISIT.sub(" ", rest)) - _RAW_STOP_WORDS):
+            return .7
+        # 최근 사용자가 그 대상을 다시 꺼냈고, 과거 사용자도 바로 앞 교환에 구체적으로 반응했다.
+        if any(_REVISIT.search(line) and any(contains_entity(line, name) for name in names) for line in recent_texts):
+            for first, reply, result in zip(messages, messages[1:], messages[2:]):
+                if ((first.role, reply.role, result.role) == ("user", "assistant", "user")
+                        and any(contains_entity(_current_topic(first.text), name) for name in names)
+                        and shares_clue(_current_topic(result.text), _current_topic(first.text) + "\n" + reply.text)):
+                    return .7
+        return overlap
+
     # 의미 검색이 불가능한 환경에서도 현재 사용자 단어에 근거한 후보만 보완한다.
     for memory in memories:
-        overlap = manager._raw_recall_overlap(frame.expanded_query, _user_text(memory.original_messages))
+        overlap = user_overlap(memory, memory.original_messages, candidate=True)
         if overlap >= .35:
             candidates.setdefault(memory.id, (memory, overlap))
 
@@ -210,7 +279,7 @@ async def retrieve_experiences(manager, query, recent_messages, topic_results, p
         memory, score = item
         semantic = (manager._cosine_if_available(query_vector, memory.embedding)
                     if manager._embedding_matches_current_source(memory) else 0.0)
-        lexical = manager._raw_recall_overlap(frame.expanded_query, _user_text(memory.original_messages))
+        lexical = user_overlap(memory, memory.original_messages, candidate=True)
         return max(semantic, lexical) + min(1.0, score) * .15
 
     ranked_memories = sorted(candidates.values(), key=candidate_score, reverse=True)[:24]
@@ -218,41 +287,31 @@ async def retrieve_experiences(manager, query, recent_messages, topic_results, p
         trace.candidates["experience_memories"] = [memory.id for memory, _ in ranked_memories]
     windows = []
     for memory, score in ranked_memories if raw_limit > 0 else []:
-        chunk = _experience_window(manager, memory, frame.expanded_query)
+        chunk = _experience_window(manager, memory, user_overlap)
         if chunk is not None:
             user_chunk = manager._create_raw_chunk(memory, [m for m in chunk.messages if m.role == "user"])
             windows.append((memory, chunk, user_chunk, candidate_score((memory, score)), memory_revision(memory)))
-    windows.sort(key=lambda item: item[3] + manager._raw_recall_overlap(frame.expanded_query, item[2].text), reverse=True)
+    windows.sort(key=lambda item: item[3] + user_overlap(item[0], item[1].messages), reverse=True)
     windows = windows[:6]
     chunk_inputs = sum(manager._raw_chunk_cache_key(item[2]) not in manager._raw_chunk_embedding_cache for item in windows)
     if generator:
         await manager._ensure_chunk_embeddings([item[2] for item in windows])
     evidence = []
     for memory, chunk, user_chunk, _, source_revision in windows:
-        lexical = manager._raw_recall_overlap(frame.expanded_query, _user_text(chunk.messages))
-        latest_lexical = manager._raw_recall_overlap(query, _user_text(chunk.messages))
+        lexical = user_overlap(memory, chunk.messages)
+        latest_lexical = user_overlap(memory, chunk.messages, latest=True)
         semantic = manager._cosine_if_available(query_vector, user_chunk.embedding)
         latest_semantic = manager._cosine_if_available(latest_vector, user_chunk.embedding)
         if trace is not None:
             trace.experience_scores[memory.id] = {"user_lexical": lexical, "user_semantic": semantic,
                                                  "latest_lexical": latest_lexical, "latest_semantic": latest_semantic}
         # 최근 문맥만 맞고 현재 질문에서 멀어진 자료는 제외한다.
-        contextual_reference = bool(frame.evidence_turn_ids and _REFERENCE.search(query))
         relevant = max(lexical, semantic) >= .35 and (max(latest_lexical, latest_semantic) >= .12 or contextual_reference)
         if not relevant:
             if trace is not None:
                 trace.excluded["experience:" + memory.id] = "insufficient_user_evidence"
             continue
-        selected_messages = []
-        size = 0
-        for message in chunk.messages:
-            line_size = len(message.text) + len(message.role) + 4
-            if size + line_size > 1200:
-                break
-            selected_messages.append(replace(message))
-            size += line_size
-        if not _user_text(selected_messages):
-            continue
+        selected_messages = [replace(message) for message in chunk.messages]
         prior = history_by_id.get(memory.id)
         ref = (replace(prior.refs[0], turn_indexes=tuple(m.turn_index for m in selected_messages)) if prior
                else EvidenceRef(memory.id, chunk.conversation_id, tuple(m.turn_index for m in selected_messages), None, None, source_revision))
