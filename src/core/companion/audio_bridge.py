@@ -164,13 +164,13 @@ class CompanionAudioBridge(QObject):
         )
         return target != "phone"
 
-    def _block_stream(self, intent, reason="phone_unavailable"):
+    def _block_stream(self, intent, expected, reason="phone_unavailable"):
         self._stream_terminal = True
         self._set_status("none", "stopped", reason)
         if intent is not None:
             self._stop_worker(intent)
             self._release(intent)
-        self.owner._flush_pending_response_if_any()
+        self.owner._flush_pending_response_if_any(expected)
         self._refresh_status()
         return True
 
@@ -393,7 +393,7 @@ class CompanionAudioBridge(QObject):
         self.pc_started(self._playing[1] if self._playing else None)
         self.owner._play_pc_wave(raw, self._wave_lips)
 
-    def stream_format(self, sample_rate, channels, sample_width):
+    def stream_format(self, sample_rate, channels, sample_width, *, expected):
         if self._pc_bypass:
             return False
         if self._stream_claim is not None or self._pending_stream is not None or self._stream_terminal:
@@ -402,14 +402,14 @@ class CompanionAudioBridge(QObject):
         reason = self._ineligible_reason(intent)
         if reason is not None:
             if not self.allows_pc(intent):
-                return self._block_stream(intent, reason)
+                return self._block_stream(intent, expected, reason)
             self._set_status("none", "preparing", reason)
             return False
         try:
             format = PcmFormat(sample_rate, channels, sample_width)
         except AudioBufferError:
             if not self.allows_pc(intent):
-                return self._block_stream(intent, "unsupported_format")
+                return self._block_stream(intent, expected, "unsupported_format")
             self._set_status("none", "preparing", "unsupported_format")
             return False
         self._held = intent
@@ -430,17 +430,17 @@ class CompanionAudioBridge(QObject):
                 return True
             if type(data) is not bytes or len(data) > MAX_CHUNK or len(data) % candidate.format.frame_bytes:
                 self.cancel("invalid_pcm")
-                self.owner._flush_pending_response_if_any()
+                self.owner._flush_pending_response_if_any(candidate.intent.completion)
                 return True
             # 공개 처리 중 완료가 먼저 풀리지 않도록 형식 수신 때 확보한 소유권을 유지한다.
-            self.owner._flush_pending_response_if_any()
+            self.owner._flush_pending_response_if_any(candidate.intent.completion)
             self._pending_stream = None
             ref = self._reference(candidate.intent, candidate.context)
             if ref is None or not self.coordinator.begin_stream(
                 ref, candidate.format, allow_pc_fallback=self.allows_pc(candidate.intent)
             ):
                 if not self.allows_pc(candidate.intent):
-                    return self._block_stream(candidate.intent)
+                    return self._block_stream(candidate.intent, candidate.intent.completion)
                 self.start(candidate.format)
                 self._release(candidate.intent)
                 return False
@@ -470,7 +470,7 @@ class CompanionAudioBridge(QObject):
     def _pc_call(self, method, *args):
         self._pc_bypass = True
         try:
-            method(*args)
+            method(*args, expected=self._playing[1].completion if self._playing else None)
         finally:
             self._pc_bypass = False
 

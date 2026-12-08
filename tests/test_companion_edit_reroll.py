@@ -281,7 +281,7 @@ def test_reroll_display_events_keep_frontend_button_available(admission, deferre
     assert response["state"] == "accepted"
     bridge.worker.reply("가상 원뿔의 새 배치를 완료했습니다.", spoken="가상 음성 안내")
     if deferred_tts:
-        bridge._flush_pending_response_if_any()
+        bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
     assert [message.id for message in state(bridge).messages] == [
         message["id"] for message in snapshot["messages"]
     ]

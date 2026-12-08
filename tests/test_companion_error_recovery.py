@@ -83,7 +83,7 @@ def test_failed_request_can_be_retried_without_losing_previous_turns(
     worker.reply("가상 이동을 완료했습니다.", spoken="가상 음성 안내")
     if deferred_tts:
         assert state(bridge).messages[-1] == before[-1]
-        bridge._flush_pending_response_if_any()
+        bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
     after = state(bridge).messages
     assert [message.id for message in after] == [message.id for message in before]
     assert after[:len(previous)] == previous
@@ -320,7 +320,7 @@ def test_successful_reply_retry_failure_never_leaves_extra_chat_bubbles(
         else:
             bridge.worker.reply(reply, spoken="가상 음성 안내")
             if deferred_tts:
-                bridge._flush_pending_response_if_any()
+                bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
         assert len(state(bridge).messages) == 2
         assert state(bridge).messages[-1].id == original_id
         expected_texts.append(reply or original_text)

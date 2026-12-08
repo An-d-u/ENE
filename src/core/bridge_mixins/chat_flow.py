@@ -1526,15 +1526,6 @@ class ChatFlowBridgeMixin:
             expected_mood_occurred_at=expected_mood_occurred_at,
             normal_operation_id=normal_operation_id,
         )
-        analysis = {}
-        if analysis_payload:
-            try:
-                parsed = json.loads(analysis_payload)
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                analysis = {str(key): str(value) for key, value in parsed.items()}
-
         resolved_token_usage_payload = self._resolve_token_usage_payload(token_usage_payload)
 
         GoalBridgeMixin._apply_goal_update_payload(self, goal_update_payload)
@@ -1561,7 +1552,7 @@ class ChatFlowBridgeMixin:
 
         # TTS 재생 (읽어줄 텍스트가 있고 TTS가 활성화되어 있으면)
         if tts_text and self.enable_tts and self.tts_client and self.audio_player:
-            print(f"[Bridge] TTS 활성화 - 텍스트 보류 중, TTS 생성 시작")
+            print("[Bridge] TTS 활성화 - 텍스트 보류 중, TTS 생성 시작")
             # 텍스트를 보류하고 TTS 완료 대기
             deferred_completion = self.reply_delivery.register(
                 text, emotion, thought, gesture, token_usage_payload=resolved_token_usage_payload,
@@ -1579,7 +1570,7 @@ class ChatFlowBridgeMixin:
             return
 
         # TTS 비활성화 또는 읽어줄 텍스트 없음 - 즉시 텍스트 전송
-        print(f"[Bridge] TTS 비활성화 - 텍스트 즉시 전송")
+        print("[Bridge] TTS 비활성화 - 텍스트 즉시 전송")
         display = getattr(self, "_display_companion_response", None)
         if callable(display):
             display(

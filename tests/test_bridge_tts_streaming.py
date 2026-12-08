@@ -1,4 +1,7 @@
 import json
+from unittest.mock import Mock
+
+import pytest
 
 from PyQt6.QtCore import QCoreApplication, QTimer
 
@@ -7,6 +10,7 @@ from src.ai.viseme_stream_analyzer import VisemeFrame
 from src.core.bridge import WebBridge
 from src.core.bridge_mixins import chat_flow
 from src.core.model_lip_sync_profile import build_model_lip_sync_profile_from_params
+from src.core.tts_sync_controller import TTSSyncController
 
 
 def _ensure_qt_app():
@@ -14,6 +18,22 @@ def _ensure_qt_app():
     if app is None:
         app = QCoreApplication([])
     return app
+
+
+@pytest.mark.parametrize("minimum", [0, 80])
+@pytest.mark.parametrize("require_viseme", [False, True])
+def test_short_stream_completion_respects_viseme_setting(minimum, require_viseme):
+    _ensure_qt_app()
+    bridge = WebBridge(settings={"viseme_lipsync_enabled": require_viseme})
+    bridge.audio_player = Mock()
+    bridge._sync_controller = TTSSyncController(min_buffer_ms=minimum, max_buffer_ms=120)
+    bridge._sync_controller.mark_viseme_ready_through(0.08)
+    bridge._stream_pending_pcm_chunks = [b"\x01\x00"]
+    bridge._get_stream_sync_elapsed_ms = lambda: 120
+    bridge._on_tts_stream_finished()
+    assert bridge._sync_using_rms_fallback is (not require_viseme)
+    bridge.audio_player.append_stream_pcm.assert_called_once_with(b"\x01\x00")
+    bridge.audio_player.finish_stream.assert_called_once()
 
 
 def test_bridge_tts_error_restores_pending_response_without_logging_content(capsys):

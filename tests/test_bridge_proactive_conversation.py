@@ -619,7 +619,7 @@ def test_on_response_ready_defers_proactive_completion_until_tts_pending_respons
     assert dummy.proactive_manager.updated == []
     assert drained == []
 
-    WebBridge._flush_pending_response_if_any(dummy)
+    WebBridge._flush_pending_response_if_any(dummy, dummy.reply_delivery.completion)
 
     assert dummy.message_received.emitted == [("가볍게 먼저 말을 건 합성 답변입니다.", "smile", "")]
     assert dummy.proactive_manager.updated == [("p1", "completed")]

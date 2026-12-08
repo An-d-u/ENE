@@ -827,6 +827,167 @@ async def _select_memory_excerpts(
     return raw_chunks, experience_block, raw_memory_ids
 
 
+def _format_user_profile_sections(user_profile, labels, query, max_profile_facts, trace) -> list[str]:
+    sections = []
+    if not user_profile:
+        return sections
+    profile_lines = [f"[{labels['master_basic']}]"]
+
+    basic = getattr(user_profile, "basic_info", {}) or {}
+    for key in ("name", "gender", "birthday", "occupation", "major"):
+        if basic.get(key):
+            profile_lines.append(f"- {labels[key]}: {basic[key]}")
+
+    prefs = getattr(user_profile, "preferences", {}) or {}
+    if prefs.get("likes"):
+        profile_lines.append(f"- {labels['likes']}: {', '.join(prefs['likes'])}")
+
+    if len(profile_lines) > 1:
+        sections.append("\n".join(profile_lines))
+        print(f"[LLM] 프로필 정보 포함: {len(profile_lines) - 1}개 항목")
+
+    facts = user_profile.get_all_facts() if hasattr(user_profile, "get_all_facts") else []
+    if facts:
+        from .profile_selection import select_response_facts
+        facts = select_response_facts(facts, query, max_profile_facts)
+        if trace is not None:
+            trace.fact_ids = [str(getattr(fact, "id", "")) for fact in facts]
+        fact_lines = [f"[{labels['master_facts']}]"]
+        for fact in facts:
+            fact_lines.append(f"- [{fact.category}] : {fact.content}")
+            state = getattr(fact, "state", "active")
+            effective_at = getattr(fact, "effective_at", "")
+            if state != "active" or effective_at:
+                fact_lines.append(f"  state: {state}; effective_at: {effective_at}")
+        sections.append("\n".join(fact_lines))
+        print(f"[LLM] facts 포함: {len(facts)}개 항목")
+    return sections
+
+
+def _format_ene_profile_sections(ene_profile, labels, max_profile_facts) -> list[str]:
+    sections = []
+    if not ene_profile:
+        return sections
+    core_profile = getattr(ene_profile, "core_profile", {}) or {}
+    ene_core_lines = [f"[{labels['ene_basic']}]"]
+    for group_name in ("identity", "speaking_style", "relationship_tone"):
+        values = core_profile.get(group_name, []) or []
+        for value in values:
+            text = str(value or "").strip()
+            if text:
+                ene_core_lines.append(f"- {text}")
+    if len(ene_core_lines) > 1:
+        sections.append("\n".join(ene_core_lines))
+        print(f"[LLM] 에네 기본 설정 포함: {len(ene_core_lines) - 1}개 항목")
+
+    raw_ene_facts = list(getattr(ene_profile, "facts", []) or [])
+    if raw_ene_facts:
+        sorted_ene_facts = sorted(
+            raw_ene_facts,
+            key=lambda fact: (
+                0 if getattr(fact, "origin", "") == "manual" and not getattr(fact, "auto_update", True) else
+                1 if getattr(fact, "origin", "") == "manual" else
+                2,
+                str(getattr(fact, "timestamp", "") or ""),
+            ),
+        )
+        ene_fact_lines = [f"[{labels['ene_facts']}]"]
+        for fact in sorted_ene_facts[:max_profile_facts]:
+            category = str(getattr(fact, "category", "") or "").strip()
+            content = str(getattr(fact, "content", "") or "").strip()
+            if not content:
+                continue
+            prefix = f"[{category}] " if category else ""
+            ene_fact_lines.append(f"- {prefix}{content}")
+        if len(ene_fact_lines) > 1:
+            sections.append("\n".join(ene_fact_lines))
+            print(f"[LLM] 에네 facts 포함: {len(ene_fact_lines) - 1}개 항목")
+    return sections
+
+
+def _format_recent_memory_section(recent_memories, labels, prompt_language) -> list[str]:
+    if not recent_memories:
+        return []
+    print(f"[LLM] 최근 기억 {len(recent_memories)}개 사용")
+    lines = [f"[{labels['recent']}]"]
+    for memory in recent_memories:
+        try:
+            dt = datetime.fromisoformat(memory.timestamp)
+            date_str = _format_context_full_date(dt, prompt_language)
+            lines.append(f"- [{date_str}] {memory.summary}")
+        except Exception:
+            lines.append(f"- {memory.summary}")
+        print("[LLM] recent_memory_selected")
+    return lines
+
+
+def _format_raw_chunk_section(raw_chunks, labels) -> tuple[list[str], list[tuple[str, int, int]]]:
+    """표시할 원문과 실제로 표시한 출처 범위를 같은 순서로 반환한다."""
+    if not raw_chunks:
+        return [], []
+    lines = [f"\n[{labels['raw_chunks']}]"]
+    sources = []
+    for index, (chunk, _score, _meta) in enumerate(raw_chunks, start=1):
+        memory_id = getattr(chunk, "memory_id", "")
+        messages = getattr(chunk, "messages", []) or []
+        timestamp = getattr(messages[0], "timestamp", "") if messages else ""
+        lines.append(
+            f"- {labels['chunk']} {index} (turn {chunk.start_turn_index}-{chunk.end_turn_index}) "
+            f"[source: {memory_id}; time: {timestamp}]"
+        )
+        lines.extend(f"  {line}" for line in str(chunk.text or "").splitlines())
+        if memory_id:
+            sources.append((str(memory_id), chunk.start_turn_index, chunk.end_turn_index))
+        print(f"[LLM] raw_chunk_selected index={index}")
+    return lines, sources
+
+
+def _format_calendar_sections(calendar_manager, labels, prompt_language, head_pat_count_before_message) -> list[str]:
+    if not calendar_manager:
+        return []
+    lines = []
+    upcoming = calendar_manager.get_upcoming_events(days=3)
+    if upcoming:
+        print(f"[LLM] 다가오는 일정 {len(upcoming)}개 발견")
+        lines.append(f"\n[{labels['upcoming']}]")
+        for event in upcoming:
+            try:
+                event_date = datetime.fromisoformat(event.date)
+                date_str = _format_context_month_day(event_date, prompt_language)
+                status = f" ✓ {labels['done']}" if event.completed else ""
+                if event.description:
+                    event_info = f"- {date_str}: {event.title} ({event.description}){status}"
+                else:
+                    event_info = f"- {date_str}: {event.title}{status}"
+                lines.append(event_info)
+                print("[LLM] upcoming_event_selected")
+            except Exception:
+                pass
+
+    recent_counts = calendar_manager.get_recent_or_latest_conversation_counts(days=7, exclude_today=True)
+    if recent_counts:
+        lines.append(f"\n[{labels['activity']}]")
+        for date_str, count in recent_counts.items():
+            try:
+                date_obj = datetime.fromisoformat(date_str)
+                date_display = _format_context_month_day(date_obj, prompt_language)
+                lines.append(f"- {date_display}: {count}{labels['times']}")
+            except Exception:
+                pass
+        print(f"[LLM] 최근 대화 횟수 {len(recent_counts)}일 포함")
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_head_pat_count = int(calendar_manager.get_head_pat_count(today_str))
+    if head_pat_count_before_message is None:
+        head_pat_count = int(calendar_manager.get_pending_head_pat_count())
+    else:
+        head_pat_count = int(head_pat_count_before_message)
+    lines.append(f"\n[{labels['interaction']}]")
+    lines.append(f"- {labels['head_pat_today']}: {today_head_pat_count}{labels['times']}")
+    lines.append(f"- {labels['head_pat_before']}: {head_pat_count}{labels['times']}")
+    return lines
+
+
 async def build_memory_context(
     client,
     query: str,
@@ -925,85 +1086,10 @@ async def build_memory_context(
     except (TypeError, ValueError):
         max_profile_facts = 10
 
-    user_profile = getattr(client, "user_profile", None)
-    if user_profile:
-        profile_lines = [f"[{labels['master_basic']}]"]
-
-        basic = getattr(user_profile, "basic_info", {}) or {}
-        if basic.get("name"):
-            profile_lines.append(f"- {labels['name']}: {basic['name']}")
-        if basic.get("gender"):
-            profile_lines.append(f"- {labels['gender']}: {basic['gender']}")
-        if basic.get("birthday"):
-            profile_lines.append(f"- {labels['birthday']}: {basic['birthday']}")
-        if basic.get("occupation"):
-            profile_lines.append(f"- {labels['occupation']}: {basic['occupation']}")
-        if basic.get("major"):
-            profile_lines.append(f"- {labels['major']}: {basic['major']}")
-
-        prefs = getattr(user_profile, "preferences", {}) or {}
-        if prefs.get("likes"):
-            profile_lines.append(f"- {labels['likes']}: {', '.join(prefs['likes'])}")
-
-        if len(profile_lines) > 1:
-            context_parts.append("\n".join(profile_lines))
-            print(f"[LLM] 프로필 정보 포함: {len(profile_lines) - 1}개 항목")
-
-        if hasattr(user_profile, "get_all_facts"):
-            facts = user_profile.get_all_facts()
-            if facts:
-                from .profile_selection import select_response_facts
-                facts = select_response_facts(facts, normalized_query, max_profile_facts)
-                if trace is not None:
-                    trace.fact_ids = [str(getattr(fact, "id", "")) for fact in facts]
-                fact_lines = [f"[{labels['master_facts']}]"]
-                for fact in facts:
-                    fact_lines.append(f"- [{fact.category}] : {fact.content}")
-                    state = getattr(fact, "state", "active")
-                    effective_at = getattr(fact, "effective_at", "")
-                    if state != "active" or effective_at:
-                        fact_lines.append(f"  state: {state}; effective_at: {effective_at}")
-                context_parts.append("\n".join(fact_lines))
-                print(f"[LLM] facts 포함: {len(facts)}개 항목")
-
-    ene_profile = getattr(client, "ene_profile", None)
-    if ene_profile:
-        core_profile = getattr(ene_profile, "core_profile", {}) or {}
-        ene_core_lines = [f"[{labels['ene_basic']}]"]
-        for group_name in ("identity", "speaking_style", "relationship_tone"):
-            values = core_profile.get(group_name, []) or []
-            for value in values:
-                text = str(value or "").strip()
-                if text:
-                    ene_core_lines.append(f"- {text}")
-        if len(ene_core_lines) > 1:
-            context_parts.append("\n".join(ene_core_lines))
-            print(f"[LLM] 에네 기본 설정 포함: {len(ene_core_lines) - 1}개 항목")
-
-        raw_ene_facts = list(getattr(ene_profile, "facts", []) or [])
-        if raw_ene_facts:
-            sorted_ene_facts = sorted(
-                raw_ene_facts,
-                key=lambda fact: (
-                    0 if getattr(fact, "origin", "") == "manual" and not getattr(fact, "auto_update", True) else
-                    1 if getattr(fact, "origin", "") == "manual" else
-                    2,
-                    str(getattr(fact, "timestamp", "") or ""),
-                ),
-            )
-            ene_fact_lines = [f"[{labels['ene_facts']}]"]
-            for fact in sorted_ene_facts[:max_profile_facts]:
-                category = str(getattr(fact, "category", "") or "").strip()
-                content = str(getattr(fact, "content", "") or "").strip()
-                if not content:
-                    continue
-                if category:
-                    ene_fact_lines.append(f"- [{category}] {content}")
-                else:
-                    ene_fact_lines.append(f"- {content}")
-            if len(ene_fact_lines) > 1:
-                context_parts.append("\n".join(ene_fact_lines))
-                print(f"[LLM] 에네 facts 포함: {len(ene_fact_lines) - 1}개 항목")
+    context_parts.extend(_format_user_profile_sections(
+        getattr(client, "user_profile", None), labels, normalized_query, max_profile_facts, trace
+    ))
+    context_parts.extend(_format_ene_profile_sections(getattr(client, "ene_profile", None), labels, max_profile_facts))
 
     if mood_block:
         context_parts.append("\n" + mood_block)
@@ -1096,81 +1182,17 @@ async def build_memory_context(
     if experience_block:
         context_parts.append("\n" + experience_block)
 
-    if raw_chunks:
-        context_parts.append(f"\n[{labels['raw_chunks']}]")
-        for index, (chunk, _score, _score_meta) in enumerate(raw_chunks, start=1):
-            chunk_memory_id = str(getattr(chunk, "memory_id", "") or "")
-            if chunk_memory_id:
-                raw_memory_ids.add(chunk_memory_id)
-            if trace is not None and chunk_memory_id:
-                trace.raw_chunks.append((chunk_memory_id, chunk.start_turn_index, chunk.end_turn_index))
-            chunk_messages = getattr(chunk, "messages", []) or []
-            chunk_time = getattr(chunk_messages[0], "timestamp", "") if chunk_messages else ""
-            context_parts.append(
-                f"- {labels['chunk']} {index} (turn {chunk.start_turn_index}-{chunk.end_turn_index}) "
-                f"[source: {getattr(chunk, 'memory_id', '')}; time: {chunk_time}]"
-            )
-            for line in str(chunk.text or "").splitlines():
-                context_parts.append(f"  {line}")
-            print(f"[LLM] raw_chunk_selected index={index}")
+    raw_lines, sources = _format_raw_chunk_section(raw_chunks, labels)
+    context_parts.extend(raw_lines)
+    raw_memory_ids.update(memory_id for memory_id, _, _ in sources)
+    if trace is not None:
+        trace.raw_chunks.extend(sources)
 
     recent_memories = unique_summaries(memory_manager.get_recent(count=max_recent))
-    if recent_memories:
-        print(f"[LLM] 최근 기억 {len(recent_memories)}개 사용")
-        context_parts.append(f"[{labels['recent']}]")
-        for memory in recent_memories:
-            try:
-                dt = datetime.fromisoformat(memory.timestamp)
-                date_str = _format_context_full_date(dt, prompt_language)
-                context_parts.append(f"- [{date_str}] {memory.summary}")
-                print("[LLM] recent_memory_selected")
-            except Exception:
-                context_parts.append(f"- {memory.summary}")
-                print("[LLM] recent_memory_selected")
-
-    calendar_manager = getattr(client, "calendar_manager", None)
-    if calendar_manager:
-        upcoming = calendar_manager.get_upcoming_events(days=3)
-        if upcoming:
-            print(f"[LLM] 다가오는 일정 {len(upcoming)}개 발견")
-            context_parts.append(f"\n[{labels['upcoming']}]")
-            for event in upcoming:
-                try:
-                    event_date = datetime.fromisoformat(event.date)
-                    date_str = _format_context_month_day(event_date, prompt_language)
-                    status = f" ✓ {labels['done']}" if event.completed else ""
-                    if event.description:
-                        event_info = f"- {date_str}: {event.title} ({event.description}){status}"
-                    else:
-                        event_info = f"- {date_str}: {event.title}{status}"
-                    context_parts.append(event_info)
-                    print("[LLM] upcoming_event_selected")
-                except Exception:
-                    pass
-
-    if calendar_manager:
-        recent_counts = calendar_manager.get_recent_or_latest_conversation_counts(days=7, exclude_today=True)
-        if recent_counts:
-            context_parts.append(f"\n[{labels['activity']}]")
-            for date_str, count in recent_counts.items():
-                try:
-                    date_obj = datetime.fromisoformat(date_str)
-                    date_display = _format_context_month_day(date_obj, prompt_language)
-                    context_parts.append(f"- {date_display}: {count}{labels['times']}")
-                except Exception:
-                    pass
-            print(f"[LLM] 최근 대화 횟수 {len(recent_counts)}일 포함")
-
-    if calendar_manager:
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        today_head_pat_count = int(calendar_manager.get_head_pat_count(today_str))
-        if head_pat_count_before_message is None:
-            head_pat_count = int(calendar_manager.get_pending_head_pat_count())
-        else:
-            head_pat_count = int(head_pat_count_before_message)
-        context_parts.append(f"\n[{labels['interaction']}]")
-        context_parts.append(f"- {labels['head_pat_today']}: {today_head_pat_count}{labels['times']}")
-        context_parts.append(f"- {labels['head_pat_before']}: {head_pat_count}{labels['times']}")
+    context_parts.extend(_format_recent_memory_section(recent_memories, labels, prompt_language))
+    context_parts.extend(_format_calendar_sections(
+        getattr(client, "calendar_manager", None), labels, prompt_language, head_pat_count_before_message
+    ))
 
     if context_parts:
         usage_ids = ({str(getattr(memory, "id", "")) for memory, _ in candidates.related} & included_memory_ids) | raw_memory_ids

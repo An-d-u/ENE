@@ -62,10 +62,10 @@ class PendingReplyDelivery:
         self._current = PendingReply(text, emotion, thought, gesture, token_usage_payload, completion)
         return completion
 
-    def take_for_display(self) -> PendingReply | None:
+    def take_for_display(self, expected: ReplyCompletion | None) -> PendingReply | None:
         """표시 신호가 재진입하기 전에 본문을 꺼내고 완료 권한만 남긴다."""
         reply = self._current
-        if not isinstance(reply, PendingReply):
+        if not isinstance(reply, PendingReply) or reply.completion is not expected:
             return None
         self._current = reply.completion
         return reply

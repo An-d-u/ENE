@@ -59,7 +59,7 @@ def test_reply_is_displayed_and_completed_once_at_delivery(bridge, mode):
     def play(text):
         events.append(("play", text))
         if mode == "synchronous":
-            bridge._flush_pending_response_if_any()
+            bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
 
     bridge._play_tts = play
     bridge._on_response_ready(
@@ -75,7 +75,7 @@ def test_reply_is_displayed_and_completed_once_at_delivery(bridge, mode):
         assert events == expected
         assert bridge.life_record_state.phase == "normal_reply"
         assert bridge._active_promise_id == "synthetic-reminder"
-        bridge._flush_pending_response_if_any()
+        bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
 
     expected.extend([("display", "가상 안내판을 설치했습니다.", "normal", ""), ("pending", False)])
     assert events == expected
@@ -83,7 +83,7 @@ def test_reply_is_displayed_and_completed_once_at_delivery(bridge, mode):
     assert bridge._active_promise_id is None
     assert not bridge.reply_delivery.awaiting_display
     assert bridge.reply_delivery.completion is None
-    bridge._flush_pending_response_if_any()
+    bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
     assert events == expected
 
 
@@ -125,7 +125,7 @@ def test_old_response_cleanup_does_not_cancel_a_new_normal_reply(bridge):
     replacements = []
 
     def play(_text):
-        bridge._flush_pending_response_if_any()
+        bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
         next_operation = _begin_normal_reply(bridge, _Worker())
         replacements.append(bridge.reply_delivery.register("가상 후속 자막", "normal", normal_operation_id=next_operation))
         raise RuntimeError("synthetic late failure")
@@ -435,7 +435,7 @@ def test_pending_response_signal_failure_still_clears_and_finalizes():
     )
 
     with pytest.raises(RuntimeError, match="synthetic signal failure"):
-        TTSBridgeMixin._flush_pending_response_if_any(dummy)
+        TTSBridgeMixin._flush_pending_response_if_any(dummy, dummy.reply_delivery.completion)
 
     assert not dummy.reply_delivery.awaiting_display
     assert dummy.reply_delivery.completion is None

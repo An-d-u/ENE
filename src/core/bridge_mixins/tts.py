@@ -188,7 +188,7 @@ class TTSBridgeMixin:
         self.audio_player.start_stream(sample_rate, channels, sample_width)
         self._stream_audio_output_started = True
 
-    def _start_stream_sync_playback(self) -> None:
+    def _start_stream_sync_playback(self, expected: ReplyCompletion | None) -> None:
         """버퍼링된 메시지, 오디오, 립싱크를 같은 시점에 시작한다."""
         if self._sync_controller.started:
             return
@@ -196,7 +196,7 @@ class TTSBridgeMixin:
         self._streaming_tts_started = True
         self._sync_controller.mark_started(self._get_stream_sync_elapsed_ms())
         self._ensure_stream_audio_output_started()
-        self._flush_pending_response_if_any()
+        self._flush_pending_response_if_any(expected)
         audio_bridge = getattr(self, "_companion_audio", None)
         if audio_bridge is not None:
             audio_bridge.pc_started()
@@ -212,7 +212,7 @@ class TTSBridgeMixin:
             if not self._lip_sync_timer.isActive() and self.lip_sync_data:
                 self._start_lip_sync()
 
-    def _maybe_start_stream_sync(self) -> None:
+    def _maybe_start_stream_sync(self, expected: ReplyCompletion | None) -> None:
         """현재 버퍼 상태로 재생을 시작할지 판단한다."""
         if self._sync_controller.started or not self._should_use_sync_buffer():
             return
@@ -223,7 +223,7 @@ class TTSBridgeMixin:
         self._sync_using_rms_fallback = self._sync_controller.should_use_rms_fallback(
             now_ms, require_viseme=require_viseme
         )
-        self._start_stream_sync_playback()
+        self._start_stream_sync_playback(expected)
 
     def _stop_streaming_lip_sync(self, reset_mouth: bool = True):
         """립싱크 타이머를 멈추고 다음 재생을 위해 버퍼를 비운다."""
@@ -236,20 +236,24 @@ class TTSBridgeMixin:
         if reset_mouth:
             self._emit_mouth_signals(0.0)
     
-    def _recover_tts_start_failure(self, operation_id, exc: BaseException) -> None:
+    def _recover_tts_start_failure(self, operation_id, exc: BaseException, expected) -> None:
         print(
             "[Bridge] tts_start_failed category=local_error "
             f"exception_class={type(exc).__name__}"
         )
+        current = self.reply_delivery.completion
+        if current is not None and current is not expected:
+            return
         if getattr(self, "_observation_tts_workers", None):
             self._observation_tts_workers.discard(self.tts_worker)
         self.tts_worker = None
         self._active_tts_operation = (operation_id, None)
         self._on_tts_error("tts_start_failed", operation_id=operation_id)
 
-    def _create_tts_worker(self, worker_type, text: str, operation_id):
+    def _create_tts_worker(self, worker_type, text: str, operation_id, completion):
         try:
             worker = worker_type(self.tts_client, text)
+            worker.reply_completion = completion
             if getattr(self, "_observation_voice", None) is not None:
                 worker.screen_observation_context = self._observation_voice
                 if not hasattr(self, "_observation_tts_workers"):
@@ -258,7 +262,7 @@ class TTSBridgeMixin:
                 self._observation_tts_workers.add(worker)
             return worker
         except Exception as exc:
-            self._recover_tts_start_failure(operation_id, exc)
+            self._recover_tts_start_failure(operation_id, exc, completion)
             return None
 
     @pyqtSlot()
@@ -267,6 +271,10 @@ class TTSBridgeMixin:
 
     def _play_tts(self, text: str, *, observation_context=None, observation_ref=None):
         """립싱크를 포함한 TTS 재생 (비동기 스레드)"""
+        completion = (
+            self.reply_delivery.completion if observation_context is None
+            else ReplyCompletion(request_ref=observation_ref)
+        )
         if getattr(self, "_observation_voice", None) is not None:
             self.interrupt_tts_for_ptt()
         self._observation_voice = observation_context
@@ -274,9 +282,9 @@ class TTSBridgeMixin:
         if getattr(self.tts_client, "uses_browser_playback", False):
             audio_bridge = getattr(self, "_companion_audio", None)
             allow_pc = audio_bridge is None or audio_bridge.browser_output()
-            self._flush_pending_response_if_any()
+            self._flush_pending_response_if_any(completion)
             if allow_pc:
-                self._play_browser_tts(text)
+                self._play_browser_tts(text, completion)
             return
 
         # 기존 TTS 워커 종료
@@ -290,9 +298,6 @@ class TTSBridgeMixin:
         self._stop_streaming_lip_sync(reset_mouth=False)
         self._streaming_tts_started = False
         self._stream_audio_format = None
-        completion = self.reply_delivery.completion
-        if observation_context is not None:
-            completion = ReplyCompletion(request_ref=observation_ref)
         operation_id = (
             completion.normal_operation_id
             if completion is not None
@@ -305,6 +310,7 @@ class TTSBridgeMixin:
                 StreamingTTSWorker,
                 text,
                 operation_id,
+                completion,
             )
             if self.tts_worker is None:
                 return
@@ -344,13 +350,13 @@ class TTSBridgeMixin:
             try:
                 self.tts_worker.start()
             except Exception as exc:
-                self._recover_tts_start_failure(operation_id, exc)
+                self._recover_tts_start_failure(operation_id, exc, completion)
                 return
             print("[Bridge] 스트리밍 TTS 워커 시작 (백그라운드)")
             return
 
         # 새 TTS 워커 생성
-        self.tts_worker = self._create_tts_worker(TTSWorker, text, operation_id)
+        self.tts_worker = self._create_tts_worker(TTSWorker, text, operation_id, completion)
         if self.tts_worker is None:
             return
         owned_worker = self.tts_worker
@@ -375,10 +381,10 @@ class TTSBridgeMixin:
         try:
             self.tts_worker.start()
         except Exception as exc:
-            self._recover_tts_start_failure(operation_id, exc)
+            self._recover_tts_start_failure(operation_id, exc, completion)
             return
         
-        print(f"[Bridge] TTS 워커 시작 (백그라운드)")
+        print("[Bridge] TTS 워커 시작 (백그라운드)")
 
     def _run_parent_javascript(self, script: str):
         """부모 오버레이의 웹뷰에 자바스크립트를 실행한다."""
@@ -390,14 +396,15 @@ class TTSBridgeMixin:
         except Exception as e:
             print(f"[Bridge] javascript_failed category=local_error exception_class={type(e).__name__}")
 
-    def _play_browser_tts(self, text: str):
+    def _play_browser_tts(self, text: str, expected: ReplyCompletion | None):
         """브라우저 기본 speechSynthesis로 음성을 재생한다."""
         if not self.tts_client:
             return
         try:
             payload = self.tts_client.build_request(text)
         except Exception:
-            self._on_tts_error("tts_error")
+            if self.reply_delivery.completion is expected or self.reply_delivery.completion is None:
+                self._on_tts_error("tts_error")
             return
 
         self.lip_sync_data = None
@@ -412,9 +419,9 @@ class TTSBridgeMixin:
         )
         print("[Bridge] 브라우저 TTS 재생 요청 완료")
 
-    def _flush_pending_response_if_any(self):
+    def _flush_pending_response_if_any(self, expected: ReplyCompletion | None):
         """TTS 대기 중 응답이 있으면 즉시 채팅으로 복구 전송한다."""
-        reply = self.reply_delivery.take_for_display()
+        reply = self.reply_delivery.take_for_display(expected)
         if reply is None:
             return
         text, emotion, thought = reply.text, reply.emotion, reply.thought
@@ -594,7 +601,9 @@ class TTSBridgeMixin:
         if self._should_discard_nonterminal_tts_callback(operation_id, tts_worker):
             return
         try:
-            self._process_tts_stream_format(sample_rate, channels, sample_width)
+            self._process_tts_stream_format(
+                sample_rate, channels, sample_width, expected=self._tts_reply_completion(tts_worker)
+            )
         except Exception as exc:
             _log_tts_callback_exception("tts_stream_format_callback_failed", exc)
 
@@ -603,10 +612,11 @@ class TTSBridgeMixin:
         sample_rate: int,
         channels: int,
         sample_width: int,
+        *, expected: ReplyCompletion | None,
     ) -> None:
         audio_bridge = getattr(self, "_companion_audio", None)
         if audio_bridge is not None and audio_bridge.stream_format(
-            sample_rate, channels, sample_width
+            sample_rate, channels, sample_width, expected=expected
         ):
             return
         if audio_bridge is not None:
@@ -637,7 +647,7 @@ class TTSBridgeMixin:
         if self._should_discard_nonterminal_tts_callback(operation_id, tts_worker):
             return
         try:
-            self._process_tts_stream_chunk(pcm_bytes, mouth_values)
+            self._process_tts_stream_chunk(pcm_bytes, mouth_values, expected=self._tts_reply_completion(tts_worker))
         except Exception as exc:
             _log_tts_callback_exception("tts_stream_chunk_callback_failed", exc)
 
@@ -645,6 +655,7 @@ class TTSBridgeMixin:
         self,
         pcm_bytes: bytes,
         mouth_values: list,
+        *, expected: ReplyCompletion | None,
     ) -> None:
         audio_bridge = getattr(self, "_companion_audio", None)
         if audio_bridge is not None and audio_bridge.stream_chunk(pcm_bytes):
@@ -665,7 +676,7 @@ class TTSBridgeMixin:
                     self._sync_controller.mark_viseme_ready_through(viseme_frames[-1].timestamp + 0.05)
                     self._sync_controller.push_viseme_frames(viseme_frames)
 
-        self._maybe_start_stream_sync()
+        self._maybe_start_stream_sync(expected)
 
         if pcm_bytes:
             if self._sync_controller.started and self.audio_player:
@@ -690,6 +701,10 @@ class TTSBridgeMixin:
         return not self._matches_tts_operation(operation_id, tts_worker)
 
     def _matches_tts_operation(self, operation_id=None, tts_worker=None) -> bool:
+        if hasattr(tts_worker, "reply_completion"):
+            current = self.reply_delivery.completion
+            if current is not None and tts_worker.reply_completion is not current:
+                return False
         context = getattr(tts_worker, "screen_observation_context", None)
         if isinstance(context, tuple):
             return (
@@ -710,6 +725,10 @@ class TTSBridgeMixin:
             return False
         return tts_worker is None or getattr(self, "tts_worker", None) is tts_worker
 
+    def _tts_reply_completion(self, worker) -> ReplyCompletion | None:
+        """워커는 생성 시 받은 응답만, 직접 호출은 호출 시점의 응답만 표시할 수 있다."""
+        return getattr(worker, "reply_completion", self.reply_delivery.completion)
+
     def _clear_tts_operation(self, operation_id=None, tts_worker=None) -> None:
         active_operation = getattr(self, "_active_tts_operation", None)
         if active_operation == (operation_id, tts_worker):
@@ -723,7 +742,7 @@ class TTSBridgeMixin:
         state = getattr(self, "life_record_state", None)
         if getattr(state, "phase", None) != "shutting_down":
             return False
-        self.reply_delivery.cancel(self.reply_delivery.completion)
+        self.reply_delivery.cancel(self._tts_reply_completion(tts_worker))
         self._active_promise_id = None
         self._active_promise_signature = None
         self._active_proactive_id = None
@@ -753,7 +772,7 @@ class TTSBridgeMixin:
             if self.reply_delivery.completion is not expected:
                 return
             if self.reply_delivery.awaiting_display:
-                self._flush_pending_response_if_any()
+                self._flush_pending_response_if_any(expected)
             else:
                 self._finalize_pending_response_completion_if_any(expected)
         except Exception as cleanup_exc:
@@ -765,17 +784,16 @@ class TTSBridgeMixin:
             return
         if not self._matches_tts_operation(operation_id, tts_worker):
             return
-        expected = self.reply_delivery.completion
+        expected = self._tts_reply_completion(tts_worker)
         try:
-            self._complete_tts_stream()
-            if self.reply_delivery.completion is expected:
-                self._flush_pending_response_if_any()
+            self._complete_tts_stream(expected=expected)
+            self._flush_pending_response_if_any(expected)
         except Exception as exc:
             self._recover_tts_callback_exception("tts_stream_callback_failed", exc, expected)
         finally:
             self._clear_tts_operation(operation_id, tts_worker)
 
-    def _complete_tts_stream(self) -> None:
+    def _complete_tts_stream(self, *, expected: ReplyCompletion | None) -> None:
         audio_bridge = getattr(self, "_companion_audio", None)
         if audio_bridge is not None and audio_bridge.stream_finished():
             return
@@ -787,10 +805,12 @@ class TTSBridgeMixin:
                 self._sync_controller.mark_viseme_ready_through(tail_frames[-1].timestamp + 0.05)
                 self._sync_controller.push_viseme_frames(tail_frames)
         if not self._sync_controller.started and self._stream_pending_pcm_chunks:
-            self._sync_using_rms_fallback = self._sync_controller.should_use_rms_fallback(self._get_stream_sync_elapsed_ms())
-            self._start_stream_sync_playback()
+            self._sync_using_rms_fallback = self._sync_controller.should_use_rms_fallback(
+                self._get_stream_sync_elapsed_ms(), require_viseme=self._is_viseme_lipsync_enabled()
+            )
+            self._start_stream_sync_playback(expected)
         elif not self._streaming_tts_started:
-            self._flush_pending_response_if_any()
+            self._flush_pending_response_if_any(expected)
         if self.audio_player:
             self._ensure_stream_audio_output_started()
             self.audio_player.finish_stream()
@@ -838,8 +858,7 @@ class TTSBridgeMixin:
         if observation is not None:
             return
         # 보류 중 텍스트가 있으면 즉시 표시
-        if self.reply_delivery.completion is cancelled_completion:
-            self._flush_pending_response_if_any()
+        self._flush_pending_response_if_any(cancelled_completion)
         if audio_bridge is not None:
             self._finalize_pending_response_completion_if_any(cancelled_completion)
         print(f"[Bridge] PTT로 TTS 중단 처리 완료 (skip_next={self._tts_interrupted_for_ptt})")
@@ -856,9 +875,9 @@ class TTSBridgeMixin:
             return
         if not self._matches_tts_operation(operation_id, tts_worker):
             return
-        expected = self.reply_delivery.completion
+        expected = self._tts_reply_completion(tts_worker)
         try:
-            self._complete_tts_ready(audio_data, lip_sync_data)
+            self._complete_tts_ready(audio_data, lip_sync_data, expected)
         except Exception as exc:
             self._recover_tts_callback_exception("tts_ready_callback_failed", exc, expected)
         finally:
@@ -868,6 +887,7 @@ class TTSBridgeMixin:
         self,
         audio_data: bytes,
         lip_sync_data: list,
+        expected: ReplyCompletion | None,
     ):
         """비동기 TTS 완료 후 오디오 재생"""
         audio_bytes = len(audio_data) if type(audio_data) is bytes else 0
@@ -880,7 +900,7 @@ class TTSBridgeMixin:
             self._stop_streaming_lip_sync(reset_mouth=False)
         finally:
             # 보류된 텍스트가 있으면 이제 전송 (텍스트 + 음성 동시 제공)
-            self._flush_pending_response_if_any()
+            self._flush_pending_response_if_any(expected)
         
         # PTT로 끊긴 경우, 이번 오디오는 재생하지 않는다.
         if self._tts_interrupted_for_ptt:
@@ -918,18 +938,17 @@ class TTSBridgeMixin:
             return
         if not self._matches_tts_operation(operation_id, tts_worker):
             return
-        expected = self.reply_delivery.completion
+        expected = self._tts_reply_completion(tts_worker)
         try:
-            self._complete_tts_error()
+            self._complete_tts_error(expected)
         except Exception as exc:
             self._recover_tts_callback_exception("tts_error_callback_failed", exc, expected)
         finally:
             self._clear_tts_operation(operation_id, tts_worker)
 
-    def _complete_tts_error(self) -> None:
+    def _complete_tts_error(self, cancelled_completion: ReplyCompletion | None) -> None:
         print("[Bridge] tts_failed category=tts_error")
         audio_bridge = getattr(self, "_companion_audio", None)
-        cancelled_completion = self.reply_delivery.completion
         if audio_bridge is not None:
             audio_bridge.cancel("tts_failed", release=False)
         try:
@@ -937,8 +956,7 @@ class TTSBridgeMixin:
         finally:
             try:
                 # TTS 실패 시 보류 중이던 텍스트를 즉시 복구 전송한다.
-                if self.reply_delivery.completion is cancelled_completion:
-                    self._flush_pending_response_if_any()
+                self._flush_pending_response_if_any(cancelled_completion)
             finally:
                 if audio_bridge is not None:
                     self._finalize_pending_response_completion_if_any(cancelled_completion)
@@ -961,7 +979,7 @@ class TTSBridgeMixin:
         
         self._lip_sync_timer.start(10)
         
-        print(f"[Bridge] 립싱크 타이머 시작")
+        print("[Bridge] 립싱크 타이머 시작")
     
     def _update_lip_sync(self):
         """립싱크 업데이트 (타이머 콜백)"""
@@ -1011,4 +1029,4 @@ class TTSBridgeMixin:
                 return
             self._lip_sync_timer.stop()
             self._emit_mouth_signals(0.0)  # 입 닫기
-            print(f"[Bridge] 립싱크 완료")
+            print("[Bridge] 립싱크 완료")

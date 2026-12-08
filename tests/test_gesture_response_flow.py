@@ -119,7 +119,7 @@ def test_bridge_flushes_pending_gesture_when_tts_response_becomes_visible():
     bridge.gesture_requested.connect(lambda gesture: gestures.append(gesture))
     bridge.token_usage_ready.connect(lambda payload: token_payloads.append(json.loads(payload)))
 
-    bridge._flush_pending_response_if_any()
+    bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
 
     assert received == [("실시간 응답", "happy", "곧 보여줄 생각")]
     assert gestures == ["tilt"]

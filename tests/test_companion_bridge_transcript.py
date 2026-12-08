@@ -83,7 +83,7 @@ def test_tts_waits_for_display_and_failure_publishes_once(bridge):
     worker.reply(spoken="합성 음성 출력")
     assert [message.role for message in capture(bridge).messages] == ["user"]
     bridge._on_tts_error("합성 생성 오류", operation_id=bridge.life_record_state.operation_id)
-    bridge._flush_pending_response_if_any()
+    bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
     assert [message.role for message in capture(bridge).messages] == ["user", "assistant"]
 
 
@@ -125,7 +125,7 @@ def test_reset_discards_old_tts_pending_publication(bridge):
     _, worker = commit(bridge)
     worker.reply(spoken="합성 음성 출력")
     bridge.clear_conversation()
-    bridge._flush_pending_response_if_any()
+    bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
     assert capture(bridge).messages == ()
 
 

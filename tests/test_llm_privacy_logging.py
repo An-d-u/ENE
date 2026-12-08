@@ -316,8 +316,8 @@ def test_provider_exception_string_hook_is_never_invoked(capsys, browser, secret
     fail = Mock(side_effect=LeakyError(secret))
     if browser:
         callback = Mock()
-        bridge = SimpleNamespace(tts_client=SimpleNamespace(build_request=fail), _on_tts_error=callback)
-        TTSBridgeMixin._play_browser_tts(bridge, "safe tts input")
+        bridge = SimpleNamespace(tts_client=SimpleNamespace(build_request=fail), _on_tts_error=callback, reply_delivery=SimpleNamespace(completion=None))
+        TTSBridgeMixin._play_browser_tts(bridge, "safe tts input", None)
         callback.assert_called_once_with("tts_error")
     else:
         worker = AIWorker(SimpleNamespace(send_message=fail), "safe input", use_memory=False)

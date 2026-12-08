@@ -90,7 +90,7 @@ def test_tts_wait_keeps_request_accepted_until_text_display(admission):
     bridge.submit_mobile_text(context, message)
     bridge.worker.reply(spoken="가상 음성")
     assert bridge.submit_mobile_text(context, message).state == "accepted"
-    bridge._flush_pending_response_if_any()
+    bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
     assert bridge.submit_mobile_text(context, message).state == "completed"
     assert bridge.chat_state.public_transcript.capture().processing.phase == "idle"
 
@@ -223,7 +223,7 @@ def test_completion_callback_cannot_clear_processing_for_new_request(admission):
             new_results.append(bridge.submit_mobile_text(context, next_message))
 
     bridge.companion_admission_result.connect(submit_next)
-    bridge._flush_pending_response_if_any()
+    bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
     assert len(new_results) == 1 and new_results[0].state == "accepted"
     processing = bridge.chat_state.public_transcript.capture().processing
     assert processing.phase == "responding"
@@ -265,7 +265,7 @@ def test_shutdown_discards_pending_tts_display(admission):
     result = bridge.submit_mobile_text(context, mobile_message(bridge))
     bridge.worker.reply(spoken="가상 대기 음성")
     bridge.begin_shutdown()
-    bridge._flush_pending_response_if_any()
+    bridge._flush_pending_response_if_any(bridge.reply_delivery.completion)
     assert len(bridge.chat_state.public_transcript.capture().messages) == 1
     assert (
         bridge.chat_state.request_ledger.lookup(result.request_ref.key).state

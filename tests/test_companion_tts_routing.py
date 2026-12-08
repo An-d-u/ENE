@@ -102,7 +102,7 @@ def test_old_audio_release_cannot_finish_replacement_with_same_request(routed_br
     replacement = bridge.reply_delivery.register(
         "새 합성 자막", "normal", normal_operation_id=old.normal_operation_id, request_ref=old.request_ref,
     )
-    bridge.reply_delivery.take_for_display()
+    bridge.reply_delivery.take_for_display(bridge.reply_delivery.completion)
     bridge._companion_audio._release(old_intent)
     assert bridge.reply_delivery.completion is replacement
 
@@ -115,6 +115,47 @@ def start_reply(bridge, *, file_result=False):
         "가상 도형 두 개를 나란히 놓았습니다.", spoken="가상의 음성 안내입니다."
     )
     return result
+
+
+@pytest.mark.parametrize("callback", ["wave", "stream_end", "error"])
+def test_old_tts_worker_cannot_display_replacement(routed_bridge, callback):
+    bridge, _, jobs, _, _ = routed_bridge
+    bridge.tts_output_target = "pc"
+    bridge.tts_streaming_enabled = callback == "stream_end"
+    start_reply(bridge)
+    old = bridge.reply_delivery.completion
+    replacement = bridge.reply_delivery.register(
+        "별도 합성 자막", "normal", normal_operation_id=old.normal_operation_id,
+        request_ref=old.request_ref,
+    )
+    if callback == "stream_end":
+        jobs[0].stream_finished.emit()
+    elif callback == "wave":
+        jobs[0].ready(wav())
+    else:
+        jobs[0].error_occurred.emit("synthetic_error")
+    assert bridge.reply_delivery.awaiting_display
+    assert bridge.reply_delivery.completion is replacement
+    assert len(bridge.chat_state.public_transcript.capture().messages) == 1
+
+
+def test_wave_cleanup_cannot_display_reply_registered_during_callback(routed_bridge, monkeypatch):
+    bridge, _, jobs, _, _ = routed_bridge
+    bridge.tts_output_target = "pc"
+    start_reply(bridge)
+    old = bridge.reply_delivery.completion
+    stop = bridge._stop_streaming_lip_sync
+
+    def replace_on_stop(*args, **kwargs):
+        stop(*args, **kwargs)
+        bridge.reply_delivery.register("합성 교체 자막", "normal", normal_operation_id=old.normal_operation_id,
+                                       request_ref=old.request_ref)
+
+    monkeypatch.setattr(bridge, "_stop_streaming_lip_sync", replace_on_stop)
+    jobs[0].ready(wav())
+    assert bridge.reply_delivery.awaiting_display
+    assert bridge.reply_delivery.completion is not old
+    assert len(bridge.chat_state.public_transcript.capture().messages) == 1
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "unsupported", "private", "rejected"])
@@ -200,7 +241,7 @@ def test_manual_phone_browser_never_builds_or_plays_request(routed_bridge, monke
     bridge.tts_output_target = "phone"
     bridge.tts_client.uses_browser_playback = True
     browser = []
-    monkeypatch.setattr(bridge, "_play_browser_tts", browser.append)
+    monkeypatch.setattr(bridge, "_play_browser_tts", lambda text, expected: browser.append(text))
     start_reply(bridge)
     assert browser == jobs == transfers == played == []
     assert bridge.life_record_state.phase == "idle"
@@ -392,7 +433,7 @@ def stream_reply(routed_bridge, *, published):
         bridge.chat_state.public_assistant_ids[result.request_ref.key] = (
             event.message.id
         )
-        bridge.reply_delivery.take_for_display()
+        bridge.reply_delivery.take_for_display(bridge.reply_delivery.completion)
     jobs[0].stream_format_ready.emit(24000, 1, 2)
     return result
 
@@ -591,7 +632,7 @@ def test_browser_and_disabled_tts_do_not_offer_phone(routed_bridge, monkeypatch)
     bridge, _, jobs, transfers, played = routed_bridge
     browser = []
     bridge.tts_client.uses_browser_playback = True
-    monkeypatch.setattr(bridge, "_play_browser_tts", browser.append)
+    monkeypatch.setattr(bridge, "_play_browser_tts", lambda text, expected: browser.append(text))
     start_reply(bridge)
     assert len(browser) == 1 and jobs == [] and transfers == [] and played == []
     bridge.enable_tts = False
