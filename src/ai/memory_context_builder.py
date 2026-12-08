@@ -7,18 +7,24 @@ from __future__ import annotations
 from collections.abc import Mapping
 import json
 import inspect
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 import math
 from pathlib import Path
 from time import perf_counter
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from .life_record_types import LifeRecord
-from .memory_recall import assess_narrow_recall, collect_known_entities, is_narrow_recall_query, memory_matches_recall
+from .memory_recall import FollowupRecall, assess_narrow_recall, collect_known_entities, is_narrow_recall_query, memory_matches_recall
 from .mood_engine import AFFECTS, RELATION_CATEGORIES
 from .mood_policy import allowed_stances
 from .persona_names import resolve_prompt_persona_names
 from .prompt_language import resolve_prompt_language
+
+if TYPE_CHECKING:
+    from .memory import RequestEmbeddingCache
+    from .memory_types import MemoryContextTrace, MemoryEntry
 
 
 ENGLISH_MONTH_NAMES = (
@@ -603,6 +609,224 @@ def _format_minimal_mood_context_block(loaded: object, language: str) -> str:
     return "\n".join(str(line) for line in lines)
 
 
+@dataclass(frozen=True)
+class _MemorySearchRequest:
+    """후보 검색과 원문 검색이 같은 요청의 원문 한도·캐시·추적 기록을 공유한다."""
+
+    query: str
+    recent_context: str
+    recent_messages: list[dict] | None
+    raw_limit: int
+    query_cache: RequestEmbeddingCache | None
+    trace: MemoryContextTrace | None
+
+    def options_for(self, method, stage=None):
+        parameters = inspect.signature(method).parameters
+        values = {}
+        if self.query_cache is not None and "query_cache" in parameters:
+            values["query_cache"] = self.query_cache
+        if self.trace is not None and "trace" in parameters:
+            values["trace"] = self.trace
+            if stage and "trace_stage" in parameters:
+                values["trace_stage"] = stage
+        return values
+
+
+@dataclass(frozen=True)
+class _MemoryCandidates:
+    """원문 검색에 쓰는 최초·보완 후보와 요약에 표시할 최종 순서를 구분한다."""
+
+    primary: list[tuple[MemoryEntry, float]]
+    supplemental: list[tuple[MemoryEntry, float]]
+    related: list[tuple[MemoryEntry, float]]
+    activated_ids: set[str]
+    recall_plan: FollowupRecall | None
+    unresolved: bool
+
+
+def _merge_recall_candidates(memory_manager, query, primary, supplemental, limit):
+    """현재 질문에 직접 부합하는 기억을 먼저 유지하고 같은 기억을 한 번만 선택한다."""
+    overlap = getattr(memory_manager, "_raw_recall_overlap", lambda *args: 0.0)
+    grounded = [item for item in primary if overlap(query, item[0].summary) >= 0.35]
+    merged = []
+    seen = set()
+    for memory, score in [*grounded, *supplemental, *primary]:
+        identity = str(getattr(memory, "id", "")) or id(memory)
+        if identity not in seen:
+            merged.append((memory, score))
+            seen.add(identity)
+    return merged[:limit]
+
+
+async def _find_memory_candidates(
+    client, memory_manager, request: _MemorySearchRequest, settings_config,
+) -> _MemoryCandidates:
+    """기본 검색을 수행하고, 최근 사용자 발화에서 대상이 확인되면 검색어를 보완한다."""
+    trace = request.trace
+    max_similar = settings_config.get("max_similar_memories", 3)
+    min_sim = settings_config.get("min_similarity", 0.35)
+    activation_enabled = normalize_bool_setting(
+        settings_config.get("memory_activation_enabled", True),
+        default=True,
+    )
+    max_activated = normalize_int_setting(
+        settings_config.get("max_activated_memories", max_similar),
+        default=max_similar,
+        min_value=0,
+        max_value=10,
+    )
+    activation_expand_hops = normalize_int_setting(
+        settings_config.get("memory_activation_expand_hops", 1),
+        default=1,
+        min_value=0,
+        max_value=1,
+    )
+    similar_memories = []
+    activated_ids = set()
+    activation_attempted = False
+    try:
+        if activation_enabled and max_activated > 0 and hasattr(memory_manager, "find_activated"):
+            activation_attempted = True
+            activated_results = await memory_manager.find_activated(
+                request.query, recent_context=request.recent_context,
+                top_k=max_activated, min_similarity=min_sim,
+                expand_hops=activation_expand_hops, mark_retrieved=False,
+                **request.options_for(memory_manager.find_activated, "primary"),
+            )
+            similar_memories = [(result.memory, result.activation_score) for result in activated_results]
+            activated_ids = {str(getattr(result.memory, "id", "")) for result in activated_results} - {""}
+        else:
+            similar_memories = await memory_manager.find_similar(
+                request.query, top_k=max_similar, min_similarity=min_sim, mark_retrieved=False,
+                **request.options_for(memory_manager.find_similar),
+            )
+    except Exception as error:
+        print(f"[LLM] memory_search category=memory_search_failed exception_class={type(error).__name__}")
+        if activation_attempted:
+            try:
+                similar_memories = await memory_manager.find_similar(
+                    request.query, top_k=max_similar, min_similarity=min_sim, mark_retrieved=False,
+                    **request.options_for(memory_manager.find_similar),
+                )
+            except Exception as error:
+                print(f"[LLM] memory_search category=memory_fallback_failed exception_class={type(error).__name__}")
+    primary_memories = list(similar_memories)
+    supplemental_memories = []
+    recall_plan = None
+    unresolved_recall = False
+    if trace is not None:
+        trace.candidates["primary"] = [str(getattr(memory, "id", "")) for memory, _ in primary_memories]
+        trace.calls["primary_search"] = 1
+    selection_limit = max_activated if activation_attempted else max_similar
+    # 사용자가 이전 발화를 검색에서 제외했다면 빈 목록은 실제 대화에 대상이 없다는 증거가 아니다.
+    has_history_input = request.recent_messages is not None and (bool(request.recent_messages) or normalize_int_setting(
+        settings_config.get("memory_search_recent_turns", 2) or 0, default=2, min_value=0, max_value=50) > 0)
+    if has_history_input and is_narrow_recall_query(request.query):
+        topics = getattr(getattr(client, "knowledge_map_manager", None), "topics", [])
+        entities = collect_known_entities(getattr(memory_manager, "memories", []), topics)
+        recall_plan, unresolved_recall = assess_narrow_recall(request.query, request.recent_messages, entities)
+
+    if recall_plan is not None and request.raw_limit > 0 and selection_limit > 0:
+        try:
+            if trace is not None:
+                trace.calls["supplemental_search"] = 1
+            if activation_attempted:
+                extra = await memory_manager.find_activated(
+                    recall_plan.expanded_query, top_k=selection_limit,
+                    min_similarity=min_sim, expand_hops=0, mark_retrieved=False,
+                    **request.options_for(memory_manager.find_activated, "supplemental"),
+                )
+                supplemental_memories = [(result.memory, result.activation_score) for result in extra
+                                         if memory_matches_recall(result.memory, recall_plan)]
+                activated_ids.update(memory.id for memory, _ in supplemental_memories)
+            else:
+                extra = await memory_manager.find_similar(
+                    recall_plan.expanded_query, top_k=selection_limit,
+                    min_similarity=min_sim, mark_retrieved=False,
+                    **request.options_for(memory_manager.find_similar),
+                )
+                supplemental_memories = [(memory, score) for memory, score in extra
+                                         if memory_matches_recall(memory, recall_plan)]
+            similar_memories = _merge_recall_candidates(
+                memory_manager, request.query, primary_memories, supplemental_memories, selection_limit,
+            )
+        except Exception as error:
+            supplemental_memories = []
+            recall_plan = None
+            similar_memories = primary_memories
+            print(f"[LLM] memory_search category=supplement_failed exception_class={type(error).__name__}")
+    if trace is not None:
+        trace.candidates["supplemental"] = [memory.id for memory, _ in supplemental_memories]
+    return _MemoryCandidates(
+        primary=primary_memories, supplemental=supplemental_memories, related=similar_memories,
+        activated_ids=activated_ids, recall_plan=recall_plan, unresolved=unresolved_recall,
+    )
+
+
+async def _select_memory_excerpts(
+    memory_manager, request: _MemorySearchRequest, candidates: _MemoryCandidates, *,
+    raw_chunk_turns: int, experience_enabled: bool, knowledge, topic_results,
+):
+    """일반 원문과 경험 인용을 한도 안에서 고르고, 경험 인용의 출처 ID도 반환한다."""
+    trace = request.trace
+    raw_memory_ids = set()
+    experience_block = ""
+    raw_chunks = []
+    if request.raw_limit > 0 and hasattr(memory_manager, "find_relevant_raw_chunks"):
+        try:
+            raw_chunks = await memory_manager.find_relevant_raw_chunks(
+                request.query,
+                candidates.primary,
+                **({"supplemental_memories": candidates.supplemental, "recall_plan": candidates.recall_plan} if candidates.recall_plan else {}),
+                recent_context=request.recent_context,
+                top_k=request.raw_limit,
+                chunk_turns=raw_chunk_turns,
+                **request.options_for(memory_manager.find_relevant_raw_chunks),
+            )
+        except Exception as e:
+            print(f"[LLM] raw_chunk_search category=raw_chunk_error exception_class={type(e).__name__}")
+
+    if not experience_enabled or candidates.unresolved or not hasattr(memory_manager, "memories"):
+        return raw_chunks, experience_block, raw_memory_ids
+
+    from .experience_memory import retrieve_experiences, render_experiences, allocate_raw_budget, memory_revision, is_experience_followup
+    from .knowledge_map_types import TopicMemorySearchResult
+    raw_ids = {row[0].memory_id for row in raw_chunks}
+    raw_revisions = {memory.id: memory_revision(memory) for memory in memory_manager.memories if memory.id in raw_ids}
+    experience_followup = is_experience_followup(request.query, request.recent_messages)
+    def current_raw(rows):
+        sources = {memory.id: memory for memory in memory_manager.memories if memory.id in raw_ids}
+        return [row for row in rows if row[0].memory_id in sources
+                and memory_revision(sources[row[0].memory_id]) == raw_revisions.get(row[0].memory_id)]
+    try:
+        experiences = await retrieve_experiences(
+            memory_manager, request.query, request.recent_messages, topic_results, candidates.primary,
+            query_cache=request.query_cache, trace=trace, raw_limit=request.raw_limit,
+        )
+        raw_chunks = current_raw(raw_chunks)
+        # 검색 중 주제 객체가 교체됐을 수 있으므로 현재 저장 객체로 출처를 검증한다.
+        current_topics = [TopicMemorySearchResult(topic) for topic in getattr(knowledge, "topics", [])]
+        _, valid_experiences = render_experiences(experiences, memory_manager.memories, current_topics, followup=experience_followup)
+        allocated_raw, allocated_experiences = allocate_raw_budget(raw_chunks, valid_experiences, request.raw_limit)
+        experience_block, selected_experiences = render_experiences(allocated_experiences, memory_manager.memories, current_topics, followup=experience_followup)
+        if experience_block:
+            raw_chunks = allocated_raw
+            trace.experience_chars = len(experience_block)
+            for experience in selected_experiences:
+                for ref in experience.refs:
+                    trace.experience_refs.append(asdict(ref))
+                    raw_memory_ids.add(ref.memory_id)
+                    if ref.turn_indexes:
+                        trace.raw_chunks.append((ref.memory_id, min(ref.turn_indexes), max(ref.turn_indexes)))
+    except Exception as error:
+        trace.excluded["experience"] = type(error).__name__
+        print(f"[LLM] experience_memory_failed exception_class={type(error).__name__}")
+    finally:
+        raw_chunks = current_raw(raw_chunks)
+
+    return raw_chunks, experience_block, raw_memory_ids
+
+
 async def build_memory_context(
     client,
     query: str,
@@ -804,25 +1028,7 @@ async def build_memory_context(
         print("[LLM] 지난 일정 컨텍스트 포함")
 
     max_important = settings_config.get("max_important_memories", 3)
-    max_similar = settings_config.get("max_similar_memories", 3)
-    min_sim = settings_config.get("min_similarity", 0.35)
     max_recent = settings_config.get("max_recent_memories", 2)
-    activation_enabled = normalize_bool_setting(
-        settings_config.get("memory_activation_enabled", True),
-        default=True,
-    )
-    max_activated = normalize_int_setting(
-        settings_config.get("max_activated_memories", max_similar),
-        default=max_similar,
-        min_value=0,
-        max_value=10,
-    )
-    activation_expand_hops = normalize_int_setting(
-        settings_config.get("memory_activation_expand_hops", 1),
-        default=1,
-        min_value=0,
-        max_value=1,
-    )
     max_raw_chunks = normalize_int_setting(
         settings_config.get("max_raw_chunks_in_context", 2),
         default=2,
@@ -859,167 +1065,36 @@ async def build_memory_context(
     else:
         print("[LLM] 중요 기억 없음")
 
-    similar_memories = []
-    def trace_kwargs(method, stage=None):
-        parameters = inspect.signature(method).parameters
-        values = {}
-        if query_cache is not None and "query_cache" in parameters:
-            values["query_cache"] = query_cache
-        if trace is not None and "trace" in parameters:
-            values["trace"] = trace
-            if stage and "trace_stage" in parameters:
-                values["trace_stage"] = stage
-        return values
-    activated_ids = set()
-    raw_memory_ids = set()
-    activation_attempted = False
-    try:
-        if activation_enabled and max_activated > 0 and hasattr(memory_manager, "find_activated"):
-            activation_attempted = True
-            activated_results = await memory_manager.find_activated(
-                normalized_query, recent_context=normalized_recent_context,
-                top_k=max_activated, min_similarity=min_sim,
-                expand_hops=activation_expand_hops, mark_retrieved=False,
-                **trace_kwargs(memory_manager.find_activated, "primary"),
-            )
-            similar_memories = [(result.memory, result.activation_score) for result in activated_results]
-            activated_ids = {str(getattr(result.memory, "id", "")) for result in activated_results} - {""}
-        else:
-            similar_memories = await memory_manager.find_similar(
-                normalized_query, top_k=max_similar, min_similarity=min_sim, mark_retrieved=False,
-                **trace_kwargs(memory_manager.find_similar),
-            )
-    except Exception as error:
-        print(f"[LLM] memory_search category=memory_search_failed exception_class={type(error).__name__}")
-        if activation_attempted:
-            try:
-                similar_memories = await memory_manager.find_similar(
-                    normalized_query, top_k=max_similar, min_similarity=min_sim, mark_retrieved=False,
-                    **trace_kwargs(memory_manager.find_similar),
-                )
-            except Exception as error:
-                print(f"[LLM] memory_search category=memory_fallback_failed exception_class={type(error).__name__}")
-    primary_memories = list(similar_memories)
-    supplemental_memories = []
-    recall_plan = None
-    unresolved_recall = False
-    if trace is not None:
-        trace.candidates["primary"] = [str(getattr(memory, "id", "")) for memory, _ in primary_memories]
-        trace.calls["primary_search"] = 1
-    selection_limit = max_activated if activation_attempted else max_similar
-    # 사용자가 이전 발화를 검색에서 제외했다면 빈 목록은 실제 대화에 대상이 없다는 증거가 아니다.
-    has_history_input = recent_memory_messages is not None and (bool(recent_memory_messages) or normalize_int_setting(
-        settings_config.get("memory_search_recent_turns", 2) or 0, default=2, min_value=0, max_value=50) > 0)
-    if has_history_input and is_narrow_recall_query(normalized_query):
-        topics = getattr(getattr(client, "knowledge_map_manager", None), "topics", [])
-        entities = collect_known_entities(getattr(memory_manager, "memories", []), topics)
-        recall_plan, unresolved_recall = assess_narrow_recall(normalized_query, recent_memory_messages, entities)
-        if unresolved_recall:
-            # 보완 검색만 차단하면 기존 프로필·기억을 보고 답변 모델이 대상을 다시 추측할 수 있다.
-            context_parts.append(
-                "\n[MEMORY_REFERENCE_UNRESOLVED]\n"
-                "최근 사용자 발화만으로 이번 생략 질문의 대상을 하나로 확인하지 못했다. "
-                "검색된 기억이나 조수가 먼저 언급한 대상만으로 질문의 대상을 확정하지 않는다. "
-                "먼저 어떤 대상인지 확인 질문을 하고, 확인 전에는 특정 대상의 값을 이번 질문의 정답으로 제시하지 않는다."
-            )
-        if recall_plan is not None and max_raw_chunks > 0 and selection_limit > 0:
-            try:
-                if trace is not None:
-                    trace.calls["supplemental_search"] = 1
-                if activation_attempted:
-                    extra = await memory_manager.find_activated(
-                        recall_plan.expanded_query, top_k=selection_limit,
-                        min_similarity=min_sim, expand_hops=0, mark_retrieved=False,
-                        **trace_kwargs(memory_manager.find_activated, "supplemental"),
-                    )
-                    supplemental_memories = [(result.memory, result.activation_score) for result in extra
-                                             if memory_matches_recall(result.memory, recall_plan)]
-                    activated_ids.update(memory.id for memory, _ in supplemental_memories)
-                else:
-                    extra = await memory_manager.find_similar(
-                        recall_plan.expanded_query, top_k=selection_limit,
-                        min_similarity=min_sim, mark_retrieved=False,
-                        **trace_kwargs(memory_manager.find_similar),
-                    )
-                    supplemental_memories = [(memory, score) for memory, score in extra
-                                             if memory_matches_recall(memory, recall_plan)]
-                # 최신 질문에 직접 근거가 있는 원래 후보를 먼저 유지한다.
-                overlap = getattr(memory_manager, "_raw_recall_overlap", lambda *args: 0.0)
-                grounded = [item for item in primary_memories if overlap(normalized_query, item[0].summary) >= 0.35]
-                merged = []
-                seen = set()
-                for memory, score in [*grounded, *supplemental_memories, *primary_memories]:
-                    identity = str(getattr(memory, "id", "")) or id(memory)
-                    if identity not in seen:
-                        merged.append((memory, score))
-                        seen.add(identity)
-                similar_memories = merged[:selection_limit]
-            except Exception as error:
-                supplemental_memories = []
-                recall_plan = None
-                similar_memories = primary_memories
-                print(f"[LLM] memory_search category=supplement_failed exception_class={type(error).__name__}")
-    if trace is not None:
-        trace.candidates["supplemental"] = [memory.id for memory, _ in supplemental_memories]
-    related_summaries = unique_summaries(memory for memory, _ in similar_memories)
+    request = _MemorySearchRequest(
+        query=normalized_query,
+        recent_context=normalized_recent_context,
+        recent_messages=recent_memory_messages,
+        raw_limit=max_raw_chunks,
+        query_cache=query_cache,
+        trace=trace,
+    )
+    candidates = await _find_memory_candidates(client, memory_manager, request, settings_config)
+    if candidates.unresolved:
+        # 보완 검색만 차단하면 기존 프로필·기억을 보고 답변 모델이 대상을 다시 추측할 수 있다.
+        context_parts.append(
+            "\n[MEMORY_REFERENCE_UNRESOLVED]\n"
+            "최근 사용자 발화만으로 이번 생략 질문의 대상을 하나로 확인하지 못했다. "
+            "검색된 기억이나 조수가 먼저 언급한 대상만으로 질문의 대상을 확정하지 않는다. "
+            "먼저 어떤 대상인지 확인 질문을 하고, 확인 전에는 특정 대상의 값을 이번 질문의 정답으로 제시하지 않는다."
+        )
+    related_summaries = unique_summaries(memory for memory, _ in candidates.related)
     if related_summaries:
         context_parts.append(f"\n[{labels['related']}]")
         for memory in related_summaries:
             context_parts.append(f"- {memory.summary}")
             print("[LLM] similar_memory_selected")
 
-    raw_chunks = []
-    if max_raw_chunks > 0 and hasattr(memory_manager, "find_relevant_raw_chunks"):
-        try:
-            raw_chunks = await memory_manager.find_relevant_raw_chunks(
-                normalized_query,
-                primary_memories,
-                **({"supplemental_memories": supplemental_memories, "recall_plan": recall_plan} if recall_plan else {}),
-                recent_context=normalized_recent_context,
-                top_k=max_raw_chunks,
-                chunk_turns=raw_chunk_turns,
-                **trace_kwargs(memory_manager.find_relevant_raw_chunks),
-            )
-        except Exception as e:
-            print(f"[LLM] raw_chunk_search category=raw_chunk_error exception_class={type(e).__name__}")
-
-    if experience_enabled and not unresolved_recall and hasattr(memory_manager, "memories"):
-        from .experience_memory import retrieve_experiences, render_experiences, allocate_raw_budget, memory_revision, is_experience_followup
-        from .knowledge_map_types import TopicMemorySearchResult
-        raw_ids = {row[0].memory_id for row in raw_chunks}
-        raw_revisions = {memory.id: memory_revision(memory) for memory in memory_manager.memories if memory.id in raw_ids}
-        experience_followup = is_experience_followup(normalized_query, recent_memory_messages)
-        def current_raw(rows):
-            sources = {memory.id: memory for memory in memory_manager.memories if memory.id in raw_ids}
-            return [row for row in rows if row[0].memory_id in sources
-                    and memory_revision(sources[row[0].memory_id]) == raw_revisions.get(row[0].memory_id)]
-        try:
-            experiences = await retrieve_experiences(
-                memory_manager, normalized_query, recent_memory_messages, topic_results, primary_memories,
-                query_cache=query_cache, trace=trace, raw_limit=max_raw_chunks,
-            )
-            raw_chunks = current_raw(raw_chunks)
-            # 검색 중 주제 객체가 교체됐을 수 있으므로 현재 저장 객체로 출처를 검증한다.
-            current_topics = [TopicMemorySearchResult(topic) for topic in getattr(knowledge, "topics", [])]
-            _, valid_experiences = render_experiences(experiences, memory_manager.memories, current_topics, followup=experience_followup)
-            allocated_raw, allocated_experiences = allocate_raw_budget(raw_chunks, valid_experiences, max_raw_chunks)
-            experience_block, selected_experiences = render_experiences(allocated_experiences, memory_manager.memories, current_topics, followup=experience_followup)
-            if experience_block:
-                raw_chunks = allocated_raw
-                context_parts.append("\n" + experience_block)
-                trace.experience_chars = len(experience_block)
-                from dataclasses import asdict
-                for experience in selected_experiences:
-                    for ref in experience.refs:
-                        trace.experience_refs.append(asdict(ref))
-                        raw_memory_ids.add(ref.memory_id)
-                        if ref.turn_indexes:
-                            trace.raw_chunks.append((ref.memory_id, min(ref.turn_indexes), max(ref.turn_indexes)))
-        except Exception as error:
-            trace.excluded["experience"] = type(error).__name__
-            print(f"[LLM] experience_memory_failed exception_class={type(error).__name__}")
-        finally:
-            raw_chunks = current_raw(raw_chunks)
+    raw_chunks, experience_block, raw_memory_ids = await _select_memory_excerpts(
+        memory_manager, request, candidates, raw_chunk_turns=raw_chunk_turns,
+        experience_enabled=experience_enabled, knowledge=knowledge, topic_results=topic_results,
+    )
+    if experience_block:
+        context_parts.append("\n" + experience_block)
 
     if raw_chunks:
         context_parts.append(f"\n[{labels['raw_chunks']}]")
@@ -1098,10 +1173,10 @@ async def build_memory_context(
         context_parts.append(f"- {labels['head_pat_before']}: {head_pat_count}{labels['times']}")
 
     if context_parts:
-        usage_ids = ({str(getattr(memory, "id", "")) for memory, _ in similar_memories} & included_memory_ids) | raw_memory_ids
+        usage_ids = ({str(getattr(memory, "id", "")) for memory, _ in candidates.related} & included_memory_ids) | raw_memory_ids
         record_usage = getattr(memory_manager, "record_context_usage", None)
         if callable(record_usage):
-            recorded = record_usage(usage_ids, activated_ids & usage_ids, memory_request_id)
+            recorded = record_usage(usage_ids, candidates.activated_ids & usage_ids, memory_request_id)
             if trace is not None:
                 trace.usage_recorded = recorded
         result = "\n".join([memory_rules, *context_parts])

@@ -39,6 +39,53 @@ def _begin_normal_reply(bridge: WebBridge, worker: _Worker) -> int:
     return operation_id
 
 
+@pytest.mark.parametrize(
+    "mode", ["disabled", "empty_text", "no_client", "no_player", "deferred", "synchronous"],
+)
+def test_reply_is_displayed_and_completed_once_at_delivery(bridge, mode):
+    worker = _Worker()
+    operation_id = _begin_normal_reply(bridge, worker)
+    bridge.enable_tts = mode != "disabled"
+    bridge.tts_client = None if mode == "no_client" else object()
+    bridge.audio_player = None if mode == "no_player" else object()
+    bridge._active_promise_id = "synthetic-reminder"
+    spoken = "" if mode == "empty_text" else "가상 안내 음성"
+    events = []
+    bridge.calendar_manager = SimpleNamespace(add_event=lambda **item: events.append(("saved", item["title"])))
+    bridge.message_received.connect(lambda text, emotion, thought: events.append(("display", text, emotion, thought)))
+    bridge.request_pending_changed.connect(lambda active: events.append(("pending", active)))
+
+    def play(text):
+        events.append(("play", text))
+        if mode == "synchronous":
+            bridge._flush_pending_response_if_any()
+
+    bridge._play_tts = play
+    bridge._on_response_ready(
+        "가상 안내판을 설치했습니다.", "normal", spoken,
+        [{"date": "2099-01-01", "title": "가상 안내판 점검"}],
+        response_worker=worker, operation_id=operation_id,
+    )
+
+    expected = [("saved", "가상 안내판 점검")]
+    if mode in {"deferred", "synchronous"}:
+        expected.append(("play", spoken))
+    if mode == "deferred":
+        assert events == expected
+        assert bridge.life_record_state.phase == "normal_reply"
+        assert bridge._active_promise_id == "synthetic-reminder"
+        bridge._flush_pending_response_if_any()
+
+    expected.extend([("display", "가상 안내판을 설치했습니다.", "normal", ""), ("pending", False)])
+    assert events == expected
+    assert bridge.life_record_state.phase == "idle"
+    assert bridge._active_promise_id is None
+    assert bridge.pending_response is None
+    assert getattr(bridge, "_pending_response_completion", None) is None
+    bridge._flush_pending_response_if_any()
+    assert events == expected
+
+
 def test_stale_and_shutdown_reply_callbacks_have_no_side_effects():
     _ensure_qt_app()
     bridge = WebBridge()

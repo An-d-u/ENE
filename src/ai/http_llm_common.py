@@ -8,7 +8,6 @@ import asyncio
 import base64
 import binascii
 import copy
-from datetime import datetime
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -22,7 +21,6 @@ import threading
 from types import MappingProxyType
 from typing import Callable, Dict, List, Mapping, Tuple
 from urllib.parse import urlsplit
-from uuid import UUID
 
 import requests
 
@@ -51,7 +49,7 @@ from .response_envelope import (
     get_response_repair_schema,
 )
 from .mood_policy import build_mood_policy_retry_appendix
-from .response_pipeline import ResponseAttempt, execute_final_response
+from .response_pipeline import ResponseAttempt, _mood_policy_callbacks, execute_final_response
 from .response_protocol import (
     ChatRequestHTTPError,
     ImageRequestHTTPError,
@@ -114,61 +112,6 @@ SUMMARY_MIN_OUTPUT_TOKENS = 4096
 
 LLM_RESPONSE_TUPLE = Tuple[str, str, str | None, List[Dict], Dict[str, str], List[Dict], str, Dict[str, str], List[Dict], str, Dict[str, object] | None]
 _CONTEXT_FINGERPRINT_KEY = secrets.token_bytes(32)
-
-
-def _mood_policy_callbacks(
-    client,
-    *,
-    enabled: bool,
-    mood_event_context: Mapping[str, str] | None = None,
-):
-    if not enabled:
-        return None, None
-    try:
-        mood_manager = getattr(client, "mood_manager", None)
-    except Exception:
-        mood_manager = None
-    try:
-        peek_snapshot = getattr(mood_manager, "peek_snapshot", None)
-    except Exception:
-        peek_snapshot = None
-    try:
-        preview_event = getattr(mood_manager, "preview_event", None)
-    except Exception:
-        preview_event = None
-
-    snapshot_provider = peek_snapshot if callable(peek_snapshot) else None
-    if not callable(preview_event):
-        return snapshot_provider, None
-    try:
-        if not isinstance(mood_event_context, Mapping):
-            return snapshot_provider, None
-        if set(mood_event_context) != {"event_id", "occurred_at_utc"}:
-            return snapshot_provider, None
-        preview_event_id = mood_event_context.get("event_id")
-        occurred_at_utc = mood_event_context.get("occurred_at_utc")
-        if type(preview_event_id) is not str or type(occurred_at_utc) is not str:
-            return snapshot_provider, None
-        parsed_event_id = UUID(preview_event_id)
-        parsed_time = datetime.fromisoformat(occurred_at_utc)
-        if (
-            parsed_event_id.version != 4
-            or str(parsed_event_id) != preview_event_id
-            or len(occurred_at_utc) != 25
-            or not occurred_at_utc.endswith("+00:00")
-            or parsed_time.utcoffset() is None
-            or parsed_time.utcoffset().total_seconds() != 0
-            or parsed_time.microsecond != 0
-            or parsed_time.isoformat(timespec="seconds") != occurred_at_utc
-        ):
-            return snapshot_provider, None
-    except Exception:
-        return snapshot_provider, None
-
-    def preview(analysis):
-        return preview_event(preview_event_id, analysis, occurred_at_utc)
-
-    return snapshot_provider, preview
 
 
 def _fingerprint_payload(value) -> str:

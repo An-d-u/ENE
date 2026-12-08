@@ -5,7 +5,7 @@ import pytest
 
 from src.ai.memory import MemoryManager
 from src.ai.memory_context_builder import build_memory_context
-from src.ai.memory_types import MemoryContextTrace
+from src.ai.memory_types import MemoryContextTrace, MemoryEntry
 from tests.test_experience_memory import memory
 
 
@@ -57,9 +57,13 @@ def test_zero_raw_budget_does_not_inject_raw_experiences(tmp_path):
 
 def test_unresolved_recall_cannot_be_answered_by_experience_bypass(tmp_path):
     client = client_for(tmp_path)
-    context = asyncio.run(build_memory_context(client, "그건 무슨 색이었지?", recent_memory_messages=[
+    trace = MemoryContextTrace()
+    context = asyncio.run(build_memory_context(client, "그건 무슨 색이었지?", trace=trace, recent_memory_messages=[
         {"role": "assistant", "text": "나무 모빌 이야기였어", "turn_id": "a"}]))
     assert "MEMORY_REFERENCE_UNRESOLVED" in context
+    assert "확인 질문" in context
+    assert not trace.calls.get("supplemental_search")
+    assert not trace.experience_refs
     assert "[과거 대화 경험]" not in context
 
 
@@ -99,6 +103,24 @@ def test_rendered_raw_blocks_share_one_budget(tmp_path):
     asyncio.run(build_memory_context(client, "나무 모빌 균형", trace=trace))
     assert len(trace.raw_chunks) == 1
     assert len(trace.experience_refs) == 1
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2])
+def test_raw_limit_applies_to_quotes_in_final_context(tmp_path, limit):
+    client = client_for(tmp_path, raw_limit=limit)
+    quotes = [
+        "가상 회전판의 균형을 맞추려고 청색 추를 달았다.",
+        "가상 회전판의 균형을 맞추려고 녹색 추를 달았다.",
+    ]
+    client.memory_manager.memories = [
+        MemoryEntry(f"wheel-{i}", "회전판 조립 기록", [{"role": "user", "text": quote}],
+                    "2099-01-01", entity_names=["가상 회전판"])
+        for i, quote in enumerate(quotes)
+    ]
+    result = asyncio.run(build_memory_context(client, "가상 회전판 균형"))
+    counts = [result.count(quote) for quote in quotes]
+    assert max(counts) <= 1
+    assert sum(counts) == limit
 
 
 @pytest.mark.parametrize("change", ["delete", "edit"])

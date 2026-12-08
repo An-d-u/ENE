@@ -1484,40 +1484,9 @@ class ChatFlowBridgeMixin:
         completed_proactive_id = str(getattr(self, "_active_proactive_id", "") or "").strip()
         proactive_enabled = getattr(self, "_is_proactive_conversation_enabled", None)
         if completed_proactive_id and callable(proactive_enabled) and not proactive_enabled():
-            print("[Bridge] 선제 대화 설정이 꺼져 활성 선제 응답을 폐기합니다.")
-            try:
-                proactive_manager = getattr(self, "proactive_manager", None)
-                if proactive_manager:
-                    try:
-                        proactive_manager.delete_item(completed_proactive_id)
-                    except Exception as exc:
-                        print(
-                            "[Bridge] proactive_discard_failed category=local_error "
-                            f"exception_class={type(exc).__name__}"
-                        )
-                refresh_history = getattr(
-                    self,
-                    "_refresh_llm_history_from_visible_conversation",
-                    None,
-                )
-                if callable(refresh_history):
-                    try:
-                        refresh_history()
-                    except Exception as exc:
-                        print(
-                            "[Bridge] history_refresh_failed category=local_error "
-                            f"exception_class={type(exc).__name__}"
-                        )
-            finally:
-                self._active_proactive_id = None
-                self._active_proactive_signature = None
-                if type(normal_operation_id) is int:
-                    self._finish_normal_operation(normal_operation_id)
-                else:
-                    try:
-                        ChatFlowBridgeMixin._emit_request_pending_changed(self, False)
-                    finally:
-                        ChatFlowBridgeMixin._invoke_worker_finished_queue_drain(self)
+            ChatFlowBridgeMixin._discard_inactive_proactive_response(
+                self, completed_proactive_id, normal_operation_id,
+            )
             return
         text = sanitize_visible_response_text(text, ("normal", emotion))
         prepare_retry = getattr(self, "_prepare_companion_retry_response", None)
@@ -1584,63 +1553,12 @@ class ChatFlowBridgeMixin:
         remember_thought(thought)
         self._refresh_llm_history_from_visible_conversation()
         
-        # 일정 저장 (CalendarManager가 있으면)
-        if (
-            events
-            and is_schedule_recognition_enabled(getattr(self, "settings", None))
-            and hasattr(self, 'calendar_manager')
-            and self.calendar_manager
-        ):
-            for event_data in events:
-                try:
-                    self.calendar_manager.add_event(
-                        date=event_data['date'],
-                        title=event_data['title'],
-                        description=event_data.get('description', ''),
-                        source="ai_extracted"
-                    )
-                    print("[Bridge] schedule_event category=schedule_add_success")
-                except Exception as e:
-                    print(
-                        "[Bridge] schedule_event category=schedule_add_failed "
-                        f"exception_class={type(e).__name__}"
-                    )
-
-        stored_promise_ids: list[str] = []
-        llm_promises = list(scheduled_promises or [])
-        promises_authoritative = (
-            type(response_metadata) is ResponseDeliveryMetadata
-            and response_metadata.promises_authoritative is True
+        ChatFlowBridgeMixin._store_response_calendar_events(self, events)
+        ChatFlowBridgeMixin._store_response_followups(
+            self, text, scheduled_promises, proactive_conversations,
+            response_metadata=response_metadata, completed_proactive_id=completed_proactive_id,
         )
-        use_fallback = not llm_promises and not promises_authoritative
-        store_promises = getattr(self, "_store_scheduled_promises", None)
-        if callable(store_promises):
-            stored = store_promises(llm_promises)
-            stored_promise_ids.extend(self._collect_promise_ids(stored))
-        maybe_store_user_promises = getattr(self, "_maybe_store_user_promise_candidates", None)
-        if callable(maybe_store_user_promises) and use_fallback:
-            stored = maybe_store_user_promises(llm_promises)
-            stored_promise_ids.extend(self._collect_promise_ids(stored))
-        maybe_store_assistant_promises = getattr(self, "_maybe_store_assistant_promise_candidates", None)
-        if callable(maybe_store_assistant_promises) and use_fallback:
-            stored = maybe_store_assistant_promises(text)
-            stored_promise_ids.extend(self._collect_promise_ids(stored))
-        self._remember_tracked_promise_ids(stored_promise_ids)
 
-        stored_proactive_ids: list[str] = []
-        store_proactive = getattr(self, "_store_proactive_conversations", None)
-        if callable(store_proactive):
-            stored_proactive = store_proactive(
-                list(proactive_conversations or []),
-                suppress=bool(llm_promises) or bool(completed_proactive_id),
-            )
-            collect_proactive_ids = getattr(self, "_collect_proactive_ids", None)
-            if callable(collect_proactive_ids):
-                stored_proactive_ids.extend(collect_proactive_ids(stored_proactive))
-        remember_proactive = getattr(self, "_remember_tracked_proactive_ids", None)
-        if callable(remember_proactive):
-            remember_proactive(stored_proactive_ids)
-        
         # TTS 재생 (읽어줄 텍스트가 있고 TTS가 활성화되어 있으면)
         deferred_completion = False
         if tts_text and self.enable_tts and self.tts_client and self.audio_player:
@@ -1695,6 +1613,111 @@ class ChatFlowBridgeMixin:
         finally:
             if normal_operation_id is not None:
                 self._finish_normal_operation(normal_operation_id)
+
+    def _discard_inactive_proactive_response(
+        self, completed_proactive_id: str, normal_operation_id: int | None,
+    ) -> None:
+        """선제 대화가 꺼졌을 때 응답을 표시하지 않고 기록과 요청 상태를 정리한다."""
+        print("[Bridge] 선제 대화 설정이 꺼져 활성 선제 응답을 폐기합니다.")
+        try:
+            proactive_manager = getattr(self, "proactive_manager", None)
+            if proactive_manager:
+                try:
+                    proactive_manager.delete_item(completed_proactive_id)
+                except Exception as exc:
+                    print(
+                        "[Bridge] proactive_discard_failed category=local_error "
+                        f"exception_class={type(exc).__name__}"
+                    )
+            refresh_history = getattr(
+                self,
+                "_refresh_llm_history_from_visible_conversation",
+                None,
+            )
+            if callable(refresh_history):
+                try:
+                    refresh_history()
+                except Exception as exc:
+                    print(
+                        "[Bridge] history_refresh_failed category=local_error "
+                        f"exception_class={type(exc).__name__}"
+                    )
+        finally:
+            self._active_proactive_id = None
+            self._active_proactive_signature = None
+            if type(normal_operation_id) is int:
+                self._finish_normal_operation(normal_operation_id)
+            else:
+                try:
+                    ChatFlowBridgeMixin._emit_request_pending_changed(self, False)
+                finally:
+                    ChatFlowBridgeMixin._invoke_worker_finished_queue_drain(self)
+
+
+    def _store_response_calendar_events(self, events: list | None) -> None:
+        """일정 인식이 켜져 있으면 응답에서 추출한 일정을 개별 저장한다."""
+        if (
+            events
+            and is_schedule_recognition_enabled(getattr(self, "settings", None))
+            and hasattr(self, 'calendar_manager')
+            and self.calendar_manager
+        ):
+            for event_data in events:
+                try:
+                    self.calendar_manager.add_event(
+                        date=event_data['date'],
+                        title=event_data['title'],
+                        description=event_data.get('description', ''),
+                        source="ai_extracted"
+                    )
+                    print("[Bridge] schedule_event category=schedule_add_success")
+                except Exception as e:
+                    print(
+                        "[Bridge] schedule_event category=schedule_add_failed "
+                        f"exception_class={type(e).__name__}"
+                    )
+
+
+    def _store_response_followups(
+        self, text: str, scheduled_promises: list | None, proactive_conversations: list | None,
+        *, response_metadata: ResponseDeliveryMetadata | None, completed_proactive_id: str,
+    ) -> None:
+        """새 약속과 선제 대화를 저장하고, 응답을 다시 생성할 때 정리할 ID를 남긴다."""
+        stored_promise_ids: list[str] = []
+        llm_promises = list(scheduled_promises or [])
+        promises_authoritative = (
+            type(response_metadata) is ResponseDeliveryMetadata
+            and response_metadata.promises_authoritative is True
+        )
+        use_fallback = not llm_promises and not promises_authoritative
+        store_promises = getattr(self, "_store_scheduled_promises", None)
+        if callable(store_promises):
+            stored = store_promises(llm_promises)
+            stored_promise_ids.extend(self._collect_promise_ids(stored))
+        maybe_store_user_promises = getattr(self, "_maybe_store_user_promise_candidates", None)
+        if callable(maybe_store_user_promises) and use_fallback:
+            stored = maybe_store_user_promises(llm_promises)
+            stored_promise_ids.extend(self._collect_promise_ids(stored))
+        maybe_store_assistant_promises = getattr(self, "_maybe_store_assistant_promise_candidates", None)
+        if callable(maybe_store_assistant_promises) and use_fallback:
+            stored = maybe_store_assistant_promises(text)
+            stored_promise_ids.extend(self._collect_promise_ids(stored))
+        self._remember_tracked_promise_ids(stored_promise_ids)
+
+        stored_proactive_ids: list[str] = []
+        store_proactive = getattr(self, "_store_proactive_conversations", None)
+        if callable(store_proactive):
+            stored_proactive = store_proactive(
+                list(proactive_conversations or []),
+                suppress=bool(llm_promises) or bool(completed_proactive_id),
+            )
+            collect_proactive_ids = getattr(self, "_collect_proactive_ids", None)
+            if callable(collect_proactive_ids):
+                stored_proactive_ids.extend(collect_proactive_ids(stored_proactive))
+        remember_proactive = getattr(self, "_remember_tracked_proactive_ids", None)
+        if callable(remember_proactive):
+            remember_proactive(stored_proactive_ids)
+
 
     def _normalize_response_gesture(self, gesture: str) -> str:
         """LLM 응답에서 온 제스처 키를 런타임 허용 목록으로 제한한다."""
