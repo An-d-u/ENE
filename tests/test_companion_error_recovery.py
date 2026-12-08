@@ -239,10 +239,10 @@ def test_failed_attachment_request_preserves_local_attachment_on_retry(admission
         "status": "ready", "text": "가상 문서 내용",
     }])))
     fail_worker(bridge)
-    record = deepcopy(bridge._message_attachment_records[submitted["message_id"]])
+    record = deepcopy(bridge.attachment_session.message_attachment_records[submitted["message_id"]])
     assert json.loads(bridge.reroll_companion_message(command(bridge, "assistant")))["state"] == "accepted"
     bridge.worker.reply("가상 첨부를 확인했습니다.")
-    assert bridge._message_attachment_records[submitted["message_id"]] == record
+    assert bridge.attachment_session.message_attachment_records[submitted["message_id"]] == record
     assert state(bridge).messages[0].attachment_unsupported
     assert len(state(bridge).messages) == 2
 

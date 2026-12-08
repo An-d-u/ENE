@@ -409,7 +409,7 @@ def test_busy_send_slots_reject_before_any_side_effect(offline_chat_bridge, monk
     bridge = offline_chat_bridge
     bridge.calendar_manager = _Calendar()
     bridge.life_record_state.phase = "auto_generating"
-    session = bridge._attachment_session
+    session = bridge.attachment_session
     parsed = Mock(return_value=[])
     worker_start = Mock()
     monkeypatch.setattr("src.core.bridge_mixins.attachments.json.loads", parsed)
@@ -421,9 +421,9 @@ def test_busy_send_slots_reject_before_any_side_effect(offline_chat_bridge, monk
     worker_start.assert_not_called()
     assert bridge.calendar_manager.conversation_count == 0
     assert bridge.calendar_manager.pending_head_pats == 3
-    assert bridge._attachment_session is session
-    assert bridge._pending_attachment_cache == {}
-    assert bridge._message_attachment_records == {}
+    assert bridge.attachment_session is session
+    assert bridge.attachment_session.pending_attachment_cache == {}
+    assert bridge.attachment_session.message_attachment_records == {}
     assert bridge.conversation_buffer == []
     assert bridge.life_record_state.life_gate_open is True
 
@@ -550,7 +550,7 @@ def test_busy_attachment_management_slots_have_zero_side_effects(
 ) -> None:
     bridge = WebBridge()
     bridge.life_record_state.phase = phase
-    bridge._message_attachment_records = {
+    bridge.attachment_session.message_attachment_records = {
         "synthetic-message": {
             "attachments": [{
                 "id": "synthetic-image",
@@ -560,7 +560,7 @@ def test_busy_attachment_management_slots_have_zero_side_effects(
             }]
         }
     }
-    original_records = bridge._message_attachment_records
+    original_records = bridge.attachment_session.message_attachment_records
     parsed = []
     previews = []
     bridge.attachment_preview_ready.connect(previews.append)
@@ -578,7 +578,7 @@ def test_busy_attachment_management_slots_have_zero_side_effects(
     assert parsed == []
     assert item["deleted"] is False
     assert item["dataUrl"] == "data:image/png;base64,synthetic"
-    assert bridge._pending_attachment_cache == {}
+    assert bridge.attachment_session.pending_attachment_cache == {}
     assert bridge.conversation_buffer == []
     assert previews == []
 

@@ -1476,24 +1476,18 @@ def test_complete_conversation_clear_resets_state_and_watermark():
     dummy.reset_public_calls = 0
     dummy.attachment_clear_calls = 0
     dummy.away_cancel_calls = 0
-    dummy.sync_calls = 0
     dummy.llm_client = _ReviewLLMClient()
     dummy._reset_companion_conversation = lambda: setattr(
         dummy,
         "reset_public_calls",
         dummy.reset_public_calls + 1,
     )
-    dummy._get_attachment_session = lambda: types.SimpleNamespace(
+    dummy.attachment_session = types.SimpleNamespace(
         clear=lambda: setattr(
             dummy,
             "attachment_clear_calls",
             dummy.attachment_clear_calls + 1,
         )
-    )
-    dummy._sync_attachment_session_aliases = lambda: setattr(
-        dummy,
-        "sync_calls",
-        dummy.sync_calls + 1,
     )
     dummy._cancel_away_pipeline = lambda: setattr(
         dummy,
@@ -1513,7 +1507,6 @@ def test_complete_conversation_clear_resets_state_and_watermark():
     assert dummy._is_rerolling is False
     assert dummy.reset_public_calls == 1
     assert dummy.attachment_clear_calls == 1
-    assert dummy.sync_calls == 1
     assert dummy.away_cancel_calls == 1
     assert dummy.llm_client.clear_context_calls == 1
     assert dummy.next_auto_summary_count == 4

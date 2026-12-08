@@ -65,7 +65,7 @@ class CompanionChatImagesBridge:
         if (record is None or record[:2] != (registration, captured.conversation_id)
                 or not any(item.id == message_id and item.role == "user" for item in captured.messages)):
             return None, ()
-        current = getattr(self.owner, "_message_attachment_records", {}).get(message_id, {})
+        current = self.owner.attachment_session.message_attachment_records.get(message_id, {})
         items = tuple(item for item in current.get("attachments", ()) if item.get("id") in record[2]
                       and item.get("category") == "image" and item.get("status") == "ready"
                       and not item.get("deleted") and item.get("dataUrl"))

@@ -53,8 +53,6 @@ class TTSBridgeState:
     streaming_emit_message_on_first_chunk: bool = True
     streaming_started: bool = False
     stream_lip_sync_next_timestamp: float = 0.0
-    stream_lip_sync_values: list[float] = field(default_factory=list)
-    stream_lip_sync_timer: Any = None
     stream_lip_sync_finished: bool = False
     stream_audio_format: Any = None
     stream_audio_output_started: bool = False
@@ -63,13 +61,10 @@ class TTSBridgeState:
     stream_pending_lip_sync_data: list[Any] = field(default_factory=list)
     stream_viseme_analyzer: Any = None
     sync_controller: TTSSyncController = field(default_factory=TTSSyncController)
-    sync_started: bool = False
     sync_using_rms_fallback: bool = False
-    stream_future_viseme_frames: list[Any] = field(default_factory=list)
     model_lip_sync_profile: Any = None
     model_lip_sync_profile_key: Any = None
     lip_sync_data: Any = None
-    lip_sync_timer: Any = None
     lip_sync_start_time: Any = None
     lip_sync_index: int = 0
     interrupted_for_ptt: bool = False
@@ -146,13 +141,6 @@ class AwayBridgeState:
     additional_retry_limit: int = 0
     enabled: bool = True
     timer: Any = None
-
-
-@dataclass
-class AttachmentBridgeState:
-    """첨부 세션 상태 객체."""
-
-    session: AttachmentSession = field(default_factory=AttachmentSession)
 
 
 LifeRecordPhase = Literal[
@@ -310,8 +298,6 @@ BRIDGE_STATE_ALIASES = {
     "tts_streaming_emit_message_on_first_chunk": ("tts_state", "streaming_emit_message_on_first_chunk"),
     "_streaming_tts_started": ("tts_state", "streaming_started"),
     "_stream_lip_sync_next_timestamp": ("tts_state", "stream_lip_sync_next_timestamp"),
-    "_stream_lip_sync_values": ("tts_state", "stream_lip_sync_values"),
-    "_stream_lip_sync_timer": ("tts_state", "stream_lip_sync_timer"),
     "_stream_lip_sync_finished": ("tts_state", "stream_lip_sync_finished"),
     "_stream_audio_format": ("tts_state", "stream_audio_format"),
     "_stream_audio_output_started": ("tts_state", "stream_audio_output_started"),
@@ -320,13 +306,10 @@ BRIDGE_STATE_ALIASES = {
     "_stream_pending_lip_sync_data": ("tts_state", "stream_pending_lip_sync_data"),
     "_stream_viseme_analyzer": ("tts_state", "stream_viseme_analyzer"),
     "_sync_controller": ("tts_state", "sync_controller"),
-    "_sync_started": ("tts_state", "sync_started"),
     "_sync_using_rms_fallback": ("tts_state", "sync_using_rms_fallback"),
-    "_stream_future_viseme_frames": ("tts_state", "stream_future_viseme_frames"),
     "_model_lip_sync_profile": ("tts_state", "model_lip_sync_profile"),
     "_model_lip_sync_profile_key": ("tts_state", "model_lip_sync_profile_key"),
     "lip_sync_data": ("tts_state", "lip_sync_data"),
-    "lip_sync_timer": ("tts_state", "lip_sync_timer"),
     "lip_sync_start_time": ("tts_state", "lip_sync_start_time"),
     "lip_sync_index": ("tts_state", "lip_sync_index"),
     "_tts_interrupted_for_ptt": ("tts_state", "interrupted_for_ptt"),
@@ -364,7 +347,6 @@ BRIDGE_STATE_ALIASES = {
     "away_additional_retry_limit": ("away_state", "additional_retry_limit"),
     "enable_away_nudge": ("away_state", "enabled"),
     "away_timer": ("away_state", "timer"),
-    "_attachment_session": ("attachment_state", "session"),
 }
 
 
@@ -381,7 +363,7 @@ class BridgeStateAliasMixin:
         self.promise_state = PromiseBridgeState()
         self.proactive_state = ProactiveBridgeState()
         self.away_state = AwayBridgeState()
-        self.attachment_state = AttachmentBridgeState()
+        self.attachment_session = AttachmentSession()
         self.life_record_state = LifeRecordBridgeState()
 
 

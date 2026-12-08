@@ -24,4 +24,19 @@ def test_sync_controller_never_rewrites_past_frames():
     controller.record_played_until(0.15)
     controller.push_viseme_frames([VisemeFrame(timestamp=0.10, viseme="A", confidence=0.9)])
 
-    assert controller.dequeue_future_visemes() == []
+    assert controller.take_viseme_at(0.20) is None
+
+
+def test_take_viseme_at_keeps_future_frames_and_consumes_each_frame_once():
+    controller = TTSSyncController()
+    first, second, third = [
+        VisemeFrame(timestamp, shape, 0.9)
+        for timestamp, shape in [(0.05, "A"), (0.10, "I"), (0.15, "U")]
+    ]
+    controller.push_viseme_frames([first, second])
+    assert controller.take_viseme_at(0.04) is None
+    controller.push_viseme_frames([third])
+    assert controller.take_viseme_at(0.0995) is second
+    assert controller.take_viseme_at(0.10) is None
+    assert controller.take_viseme_at(0.15) is third
+    assert controller.take_viseme_at(0.3) is None

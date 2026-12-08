@@ -1404,8 +1404,7 @@ class MemorySummaryBridgeMixin:
         self._last_request_payload = None
         self._last_assistant_response = None
         self._is_rerolling = False
-        self._get_attachment_session().clear()
-        self._sync_attachment_session_aliases()
+        self.attachment_session.clear()
         life_state = getattr(self, "life_record_state", None)
         if life_state is not None:
             life_state.last_chat_activity_at = None

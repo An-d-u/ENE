@@ -131,10 +131,11 @@ class WebBridge(
         self._settings_dialog_opener = None
         self._init_bridge_states(checked_files=self.obs_settings.get_checked_files())
         self.companion_event.connect(self._emit_pc_processing)
+        self._lip_sync_timer = QTimer(self)
+        self._lip_sync_timer.timeout.connect(self._update_lip_sync)
         self.obs_tree_retry_timer = QTimer(self)
         self.obs_tree_retry_timer.setSingleShot(True)
         self.obs_tree_retry_timer.timeout.connect(self._retry_obs_tree_refresh)
-        self._sync_attachment_session_aliases()
         
         self.promise_timer = QTimer(self)
         self.promise_timer.setInterval(10_000)

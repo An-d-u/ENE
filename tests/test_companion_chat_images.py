@@ -7,7 +7,7 @@ import json
 import pytest
 
 from src.core.companion.extension_protocol import ExtensionContext
-from src.core.companion.input_uploads import UploadStore
+from src.core.companion.input_uploads import InputError, UploadStore
 from src.core.companion.protocol import decode_message, encode_message
 from tests.companion_helpers import sample_id
 from tests.test_companion_admission import admission  # noqa: F401
@@ -75,7 +75,7 @@ def test_photo_only_uses_existing_default_and_known_nonvision_blocks(admission):
 def test_mobile_photo_failure_keeps_pc_preview_cache_unchanged(admission, monkeypatch, outcome):
     owner, _, _, _ = admission
     owner._cache_prepared_attachments([{"id": sample_id(98), "name": "preview.png"}])
-    original = dict(owner._pending_attachment_cache)
+    original = dict(owner.attachment_session.pending_attachment_cache)
     message, store = images_request(admission)
     if outcome == "rejected":
         monkeypatch.setattr(owner, "_dispatch_general_request", lambda _request: False)
@@ -85,7 +85,7 @@ def test_mobile_photo_failure_keeps_pc_preview_cache_unchanged(admission, monkey
 
         monkeypatch.setattr(owner, "_build_memory_search_inputs", fail)
     assert submit(admission, message, store).state == outcome
-    assert owner._pending_attachment_cache == original
+    assert owner.attachment_session.pending_attachment_cache == original
 
 
 def test_deferred_mobile_images_keep_verified_sizes_out_of_pc_preview_cache(admission):
@@ -95,13 +95,13 @@ def test_deferred_mobile_images_keep_verified_sizes_out_of_pc_preview_cache(admi
     enable_preparation(owner)
     message, store = images_request(admission, count=2)
     assert submit(admission, message, store).state == "reserved"
-    assert not owner._pending_attachment_cache
+    assert not owner.attachment_session.pending_attachment_cache
     state = owner.life_record_state
     state.worker_error = "generation_failed"
     owner._finalize_life_record_operation(state.operation_id)
     result = submit(admission, message, store)
-    assert result.state == "accepted" and not owner._pending_attachment_cache
-    items = owner._message_attachment_records[result.message_id]["attachments"]
+    assert result.state == "accepted" and not owner.attachment_session.pending_attachment_cache
+    items = owner.attachment_session.message_attachment_records[result.message_id]["attachments"]
     assert [(item["width"], item["height"], item["tokenEstimate"]) for item in items] == [(16, 12, 256), (17, 12, 256)]
 
 
@@ -113,7 +113,7 @@ def test_pc_attachment_size_is_read_from_pixels_even_with_preview_fields(admissi
                       dataUrl="data:image/webp;base64," + b64encode(data).decode("ascii"))
     result = owner.submit_chat_request("합성 표면 색상", request_type="attachments", attachments=[attachment])
     assert result.state == "accepted"
-    item, = owner._message_attachment_records[result.message_id]["attachments"]
+    item, = owner.attachment_session.message_attachment_records[result.message_id]["attachments"]
     assert (item["width"], item["height"], item["tokenEstimate"]) == (129, 513, 512)
 
 
@@ -134,7 +134,8 @@ def test_changed_image_content_conflicts_before_busy(admission):
     assert submit(admission, changed, second).code == "request_conflict"
 
 
-def test_metadata_contains_only_registered_mobile_images_and_deletion_invalidates(admission):
+@pytest.mark.parametrize("clear_session", [False, True], ids=["delete_image", "clear_session"])
+def test_metadata_excludes_deleted_or_cleared_mobile_images(admission, clear_session):
     owner, _, context, _ = admission
     message, store = images_request(admission)
     result = submit(admission, message, store)
@@ -146,10 +147,15 @@ def test_metadata_contains_only_registered_mobile_images_and_deletion_invalidate
     assert len(images["images"]) == 1
     assert owner._companion_images.metadata(context.registration_generation + 1, query)["images"] == []
     image_id = images["images"][0]["id"]
-    owner.delete_message_attachment(result.message_id, image_id)
+    if clear_session:
+        owner.attachment_session.clear()
+    else:
+        owner.delete_message_attachment(result.message_id, image_id)
     deleted = owner._companion_images.metadata(context.registration_generation, query)
     assert deleted["images"] == []
     assert deleted["attachment_revision"] > images["attachment_revision"]
+    with pytest.raises(InputError, match="image_unavailable"):
+        owner._companion_images.capture(context.registration_generation, result.message_id, image_id)
 
 
 def test_untrusted_mobile_attachment_dict_is_still_rejected(admission):

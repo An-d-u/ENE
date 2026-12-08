@@ -11,6 +11,7 @@ google_module.genai = genai_module
 sys.modules.setdefault("google", google_module)
 sys.modules.setdefault("google.genai", genai_module)
 
+from src.core.attachment_session import AttachmentSession
 from src.core.reply_delivery import PendingReplyDelivery
 from src.ai import http_llm_common, llm_client
 from src.core.bridge import WebBridge
@@ -807,7 +808,7 @@ def test_attachment_user_message_cancels_pending_proactive_conversations():
     dummy.calendar_manager = None
     dummy.mood_manager = None
     dummy.conversation_buffer = []
-    dummy._message_attachment_records = {}
+    dummy.attachment_session = AttachmentSession()
     dummy._is_rerolling = False
     cancelled = []
     dummy._cancel_pending_proactive_conversations_for_user_message = lambda: cancelled.append("cancelled")

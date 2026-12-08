@@ -10,7 +10,6 @@ class TTSSyncController:
         self.min_buffer_ms = max(0, int(min_buffer_ms))
         self.max_buffer_ms = max(self.min_buffer_ms, int(max_buffer_ms))
         self.buffered_audio_ms = 0
-        self.started = False
         self.started_at_ms: int | None = None
         self.viseme_ready_through = 0.0
         self.played_until = 0.0
@@ -23,22 +22,27 @@ class TTSSyncController:
     def mark_viseme_ready_through(self, timestamp_sec: float) -> None:
         self.viseme_ready_through = max(self.viseme_ready_through, float(timestamp_sec))
 
-    def should_start(self, now_ms: int) -> bool:
+    @property
+    def started(self) -> bool:
+        return self.started_at_ms is not None
+
+    def should_start(self, now_ms: int, *, require_viseme: bool = True) -> bool:
         if self.started:
             return False
         if (
             int(now_ms) >= self.min_buffer_ms
             and self.buffered_audio_ms >= self.min_buffer_ms
-            and self.viseme_ready_through >= (self.min_buffer_ms / 1000.0)
+            and (not require_viseme or self.viseme_ready_through >= self.min_buffer_ms / 1000.0)
         ):
             return True
         return int(now_ms) >= self.max_buffer_ms
 
-    def should_use_rms_fallback(self, now_ms: int) -> bool:
-        return int(now_ms) >= self.max_buffer_ms and self.viseme_ready_through < (self.min_buffer_ms / 1000.0)
+    def should_use_rms_fallback(self, now_ms: int, *, require_viseme: bool = True) -> bool:
+        return int(now_ms) >= self.max_buffer_ms and (
+            not require_viseme or self.viseme_ready_through < self.min_buffer_ms / 1000.0
+        )
 
     def mark_started(self, at_ms: int) -> None:
-        self.started = True
         self.started_at_ms = int(at_ms)
 
     def record_played_until(self, timestamp_sec: float) -> None:
@@ -49,7 +53,15 @@ class TTSSyncController:
             if float(frame.timestamp) > self.played_until:
                 self._future_visemes.append(frame)
 
-    def dequeue_future_visemes(self) -> list[VisemeFrame]:
-        frames = list(self._future_visemes)
-        self._future_visemes.clear()
-        return frames
+    def take_viseme_at(self, timestamp_sec: float) -> VisemeFrame | None:
+        """재생 시각에 도달한 마지막 입 모양을 꺼내고 이후 프레임은 보관한다."""
+        cutoff = float(timestamp_sec) + 0.001
+        matched = None
+        future = []
+        for frame in self._future_visemes:
+            if frame.timestamp <= cutoff:
+                matched = frame
+            else:
+                future.append(frame)
+        self._future_visemes = future
+        return matched

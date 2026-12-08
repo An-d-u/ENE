@@ -8,7 +8,6 @@ from PyQt6.QtCore import pyqtSlot
 
 from ...ai.prompt_language import resolve_prompt_language
 from ..attachment_session import (
-    AttachmentSession,
     build_active_image_payload,
     build_attachment_preview_payload,
     compose_attachment_history_message,
@@ -27,42 +26,17 @@ class AttachmentBridgeMixin:
             return ""
         return str(getattr(self.llm_client, "model_name", "") or "")
 
-    def _get_attachment_session(self) -> AttachmentSession:
-        """기존 테스트 더미와 실제 브릿지 모두에서 첨부 세션을 얻는다."""
-        session = getattr(self, "_attachment_session", None)
-        if not isinstance(session, AttachmentSession):
-            session = AttachmentSession()
-            if hasattr(self, "_pending_attachment_cache"):
-                session.pending_attachment_cache = getattr(self, "_pending_attachment_cache") or {}
-            if hasattr(self, "_session_attachment_documents"):
-                session.session_attachment_documents = getattr(self, "_session_attachment_documents") or []
-            if hasattr(self, "_message_attachment_records"):
-                session.message_attachment_records = getattr(self, "_message_attachment_records") or {}
-            self._attachment_session = session
-        self._sync_attachment_session_aliases()
-        return session
-
-    def _sync_attachment_session_aliases(self) -> None:
-        """기존 내부 속성명을 세션 상태 객체와 같은 참조로 유지한다."""
-        session = getattr(self, "_attachment_session", None)
-        if not isinstance(session, AttachmentSession):
-            return
-        self._pending_attachment_cache = session.pending_attachment_cache
-        self._session_attachment_documents = session.session_attachment_documents
-        self._message_attachment_records = session.message_attachment_records
-
     def _prepare_attachment_payload(self, attachments_data: list[dict]) -> list[dict]:
         """첨부 원본 페이로드를 분석 가능한 메타데이터로 변환한다."""
         return prepare_attachments(attachments_data, model_name=self._attachment_model_name())
 
     def _cache_prepared_attachments(self, prepared_attachments: list[dict]):
         """프리뷰 단계에서 준비한 첨부 메타데이터를 임시 캐시에 저장한다."""
-        self._get_attachment_session().cache_prepared_attachments(prepared_attachments)
-        self._sync_attachment_session_aliases()
+        self.attachment_session.cache_prepared_attachments(prepared_attachments)
 
     def _resolve_prepared_attachments(self, attachments_data: list[dict]) -> list[dict]:
         """캐시가 있으면 재사용하고, 없으면 즉시 분석한다."""
-        return self._get_attachment_session().resolve_prepared_attachments(
+        return self.attachment_session.resolve_prepared_attachments(
             attachments_data,
             self._prepare_attachment_payload,
         )
@@ -91,11 +65,6 @@ class AttachmentBridgeMixin:
     def _find_attachment_conversation_index(self, record: dict) -> int:
         """첨부 상태 레코드와 연결된 사용자 대화 버퍼 인덱스를 찾는다."""
         return find_attachment_conversation_index(self.conversation_buffer, record)
-
-    def _upsert_session_documents(self, prepared_attachments: list[dict]):
-        """전송이 완료된 문서 첨부를 현재 세션 참고 자료로 유지한다."""
-        self._get_attachment_session().upsert_session_documents(prepared_attachments)
-        self._sync_attachment_session_aliases()
 
     @pyqtSlot(str, str)
     def send_to_ai_with_images(self, message: str, images_json: str):
@@ -255,7 +224,7 @@ class AttachmentBridgeMixin:
         attachments_data = request.attachment_copies()
         verified_sizes = getattr(request, "verified_image_sizes", ()) if mobile else ()
         if verified_sizes:
-            prepared_attachments = self._get_attachment_session().resolve_prepared_attachments(
+            prepared_attachments = self.attachment_session.resolve_prepared_attachments(
                 attachments_data, self._prepare_attachment_payload, verified_image_sizes=verified_sizes
             )
         else:
@@ -345,14 +314,7 @@ class AttachmentBridgeMixin:
             "attachment_note": attachment_note,
             "attachment_context": attachment_context,
         }
-        get_session = getattr(self, "_get_attachment_session", None)
-        if callable(get_session):
-            session = get_session()
-            session.message_attachment_records[message_id] = record
-            session.upsert_session_documents(runtime_attachments)
-            self._sync_attachment_session_aliases()
-        else:
-            self._message_attachment_records[message_id] = record
+        self.attachment_session.record_message(message_id, record)
         images_bridge = getattr(self, "_companion_images", None)
         if images_bridge is not None:
             images_bridge.register(request_ref, message_id, runtime_attachments)
@@ -423,7 +385,7 @@ class AttachmentBridgeMixin:
         if not normalized_message_id or not normalized_attachment_id:
             return
 
-        record = self._message_attachment_records.get(normalized_message_id)
+        record = self.attachment_session.message_attachment_records.get(normalized_message_id)
         if not isinstance(record, dict):
             return
 

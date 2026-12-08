@@ -238,7 +238,7 @@ def test_attachment_only_pc_input_uses_public_id_for_attachment_record(admission
         )
     )
     assert result["state"] == "accepted"
-    assert result["message_id"] in bridge._message_attachment_records
+    assert result["message_id"] in bridge.attachment_session.message_attachment_records
     assert state(bridge).messages[0].attachment_unsupported is True
 
 

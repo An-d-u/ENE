@@ -157,7 +157,7 @@ class CompanionPCBridgeMixin:
     def get_companion_chat_state(self):
         messages = []
         for message in self.chat_state.pc_messages.values():
-            record = self._message_attachment_records.get(message["id"])
+            record = self.attachment_session.message_attachment_records.get(message["id"])
             if isinstance(record, dict):
                 message = {
                     **message,
@@ -431,7 +431,7 @@ class CompanionPCBridgeMixin:
             deepcopy(self._loaded_topic_memory_context_buffer),
             deepcopy(self._last_request_payload),
             deepcopy(self._last_assistant_response),
-            deepcopy(self._message_attachment_records),
+            deepcopy(self.attachment_session.message_attachment_records),
         )
         state.retry_operations[operation_id] = retry
         state.operation_requests[operation_id] = ref
@@ -498,8 +498,8 @@ class CompanionPCBridgeMixin:
         self._loaded_topic_memory_context_buffer = retry.topics
         self._last_request_payload = retry.payload
         self._last_assistant_response = retry.assistant
-        self._message_attachment_records.clear()
-        self._message_attachment_records.update(retry.attachment_records)
+        self.attachment_session.message_attachment_records.clear()
+        self.attachment_session.message_attachment_records.update(retry.attachment_records)
         state.last_request_ref = retry.previous_ref
         state.public_user_ids.pop(retry.ref.key, None)
         self._refresh_llm_history_from_visible_conversation()

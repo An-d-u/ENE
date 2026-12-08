@@ -544,12 +544,32 @@ def test_wave_fallback_preserves_existing_pc_lip_sync(
     raw = wav()
     jobs[0].tts_ready.emit(raw, lips)
     if not immediate:
+        assert bridge.lip_sync_data is None and starts == [] and played == []
         offer = next(item for item in transfers if item.kind == "offer")
         bridge.submit_extension(
             context, wire(offer.ref, "audio_rejected", reason="focus_denied")
         )
     assert played == [raw]
     assert starts == [lips] and bridge.lip_sync_data == lips
+
+
+def test_phone_wave_never_installs_its_frames_on_pc_during_reply_display(routed_bridge):
+    bridge, context, jobs, transfers, played = routed_bridge
+    bridge.tts_output_target = "phone"
+    start_reply(bridge)
+    displayed = []
+
+    def on_event(event):
+        if getattr(event, "message", None) is not None:
+            displayed.append(bridge.lip_sync_data)
+
+    bridge.companion_event.connect(on_event)
+    jobs[0].tts_ready.emit(wav(), [(0.0, 0.25)])
+    offer = next(item for item in transfers if item.kind == "offer")
+    bridge.submit_extension(context, wire(offer.ref, "audio_rejected", reason="focus_denied"))
+    assert displayed == [None]
+    assert played == [] and bridge.lip_sync_data is None
+    assert bridge.life_record_state.phase == "idle"
 
 
 def test_phone_permission_never_replays_pc_after_wave_disconnect(routed_bridge):

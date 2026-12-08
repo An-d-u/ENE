@@ -194,7 +194,7 @@ def test_camera_then_desktop_then_phone_without_camera(bridge, qt_app, tmp_path,
         assert not await desktop.run(lambda: bool(owner._ambient_context()))
 
     run_paired_exchange(owner, qt_app, tmp_path, "camera_v1", exercise)
-    assert not owner._message_attachment_records
+    assert not owner.attachment_session.message_attachment_records
     assert len(owner.chat_state.public_transcript.capture().messages) == 6
 
 def test_paired_phone_and_pc_share_persisted_intervals_without_camera(bridge, qt_app, tmp_path):

@@ -22,6 +22,11 @@ class AttachmentSession:
         self.session_attachment_documents = []
         self.message_attachment_records = {}
 
+    def record_message(self, message_id: str, record: dict) -> None:
+        """메시지 첨부 기록과 그 안의 세션 참고 문서를 함께 등록한다."""
+        self.message_attachment_records[message_id] = record
+        self.upsert_session_documents(record["attachments"])
+
     def cache_prepared_attachments(self, prepared_attachments: list[dict]) -> None:
         """프리뷰 단계에서 준비한 첨부 메타데이터를 임시 캐시에 저장한다."""
         for item in prepared_attachments or []:

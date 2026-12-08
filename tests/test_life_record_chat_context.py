@@ -21,6 +21,7 @@ from src.ai.http_llm_common import _CommonMixin
 from src.ai.llm_client import GeminiClient
 from src.ai.llm_provider import LLMClientProtocol
 from src.ai.memory_context_builder import build_life_record_context_block, build_memory_context
+from src.core.attachment_session import AttachmentSession
 from src.core.bridge_workers import AIWorker
 from src.core.bridge_mixins.attachments import AttachmentBridgeMixin
 from src.core.bridge_mixins.chat_flow import ChatFlowBridgeMixin
@@ -229,7 +230,7 @@ class _AttachmentBridge(AttachmentBridgeMixin):
         self.calendar_manager = None
         self.mood_manager = None
         self.conversation_buffer = []
-        self._message_attachment_records = {}
+        self.attachment_session = AttachmentSession()
         self.started = []
 
     def _resolve_prepared_attachments(self, _attachments):

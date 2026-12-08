@@ -1,3 +1,4 @@
+from src.core.attachment_session import AttachmentSession
 from src.core.bridge import WebBridge
 
 
@@ -19,7 +20,8 @@ def test_delete_message_attachment_updates_history_and_recent_payload():
         ),
         ("assistant", "확인할게.", "2026-04-07 14:11"),
     ]
-    dummy._message_attachment_records = {
+    dummy.attachment_session = AttachmentSession()
+    dummy.attachment_session.message_attachment_records = {
         "msg-1": {
             "message": "사진 봐줘",
             "timestamp": "2026-04-07 14:10",
@@ -71,7 +73,7 @@ def test_delete_message_attachment_updates_history_and_recent_payload():
     ]
     assert dummy._last_request_payload["attachment_note"] == " [이미지:첫장.png | [사진이 삭제되었습니다.]]"
     assert "[사진이 삭제되었습니다.]" in dummy._last_request_payload["attachment_context"]
-    assert dummy._message_attachment_records["msg-1"]["attachments"][1]["deleted"] is True
+    assert dummy.attachment_session.message_attachment_records["msg-1"]["attachments"][1]["deleted"] is True
     assert dummy._refresh_calls == 1
 
 

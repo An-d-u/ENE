@@ -1211,7 +1211,7 @@ class ChatFlowBridgeMixin:
         else:
             self._append_conversation("user", edited_message, timestamp)
 
-        record = self._message_attachment_records.get(message_id) if message_id else None
+        record = self.attachment_session.message_attachment_records.get(message_id) if message_id else None
         if isinstance(record, dict):
             record["message"] = edited_message
             record["timestamp"] = timestamp

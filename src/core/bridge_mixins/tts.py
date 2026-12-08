@@ -144,9 +144,7 @@ class TTSBridgeMixin:
         self._stream_pending_lip_sync_data = []
         self._stream_viseme_analyzer = None
         self._sync_controller = TTSSyncController()
-        self._sync_started = False
         self._sync_using_rms_fallback = False
-        self._stream_future_viseme_frames = []
 
     def _get_stream_sync_elapsed_ms(self) -> int:
         """스트리밍 동기화 게이트가 열린 뒤 경과한 시간을 반환한다."""
@@ -192,10 +190,9 @@ class TTSBridgeMixin:
 
     def _start_stream_sync_playback(self) -> None:
         """버퍼링된 메시지, 오디오, 립싱크를 같은 시점에 시작한다."""
-        if self._sync_started:
+        if self._sync_controller.started:
             return
 
-        self._sync_started = True
         self._streaming_tts_started = True
         self._sync_controller.mark_started(self._get_stream_sync_elapsed_ms())
         self._ensure_stream_audio_output_started()
@@ -212,44 +209,25 @@ class TTSBridgeMixin:
         if self._stream_pending_lip_sync_data:
             self.lip_sync_data = list(self._stream_pending_lip_sync_data)
             self._stream_pending_lip_sync_data = []
-            if not self.lip_sync_timer and self.lip_sync_data:
+            if not self._lip_sync_timer.isActive() and self.lip_sync_data:
                 self._start_lip_sync()
 
     def _maybe_start_stream_sync(self) -> None:
         """현재 버퍼 상태로 재생을 시작할지 판단한다."""
-        if self._sync_started or not self._should_use_sync_buffer():
+        if self._sync_controller.started or not self._should_use_sync_buffer():
             return
         now_ms = self._get_stream_sync_elapsed_ms()
-        if self._is_viseme_lipsync_enabled():
-            if not self._sync_controller.should_start(now_ms):
-                return
-            self._sync_using_rms_fallback = self._sync_controller.should_use_rms_fallback(now_ms)
-        else:
-            min_buffer_ms = self._sync_controller.min_buffer_ms
-            max_buffer_ms = self._sync_controller.max_buffer_ms
-            if not (
-                (int(now_ms) >= min_buffer_ms and self._sync_controller.buffered_audio_ms >= min_buffer_ms)
-                or int(now_ms) >= max_buffer_ms
-            ):
-                return
-            self._sync_using_rms_fallback = int(now_ms) >= max_buffer_ms
+        require_viseme = self._is_viseme_lipsync_enabled()
+        if not self._sync_controller.should_start(now_ms, require_viseme=require_viseme):
+            return
+        self._sync_using_rms_fallback = self._sync_controller.should_use_rms_fallback(
+            now_ms, require_viseme=require_viseme
+        )
         self._start_stream_sync_playback()
 
     def _stop_streaming_lip_sync(self, reset_mouth: bool = True):
-        """스트리밍 립싱크 큐와 타이머를 정리한다."""
-        if self._stream_lip_sync_timer:
-            try:
-                self._stream_lip_sync_timer.stop()
-            except Exception:
-                pass
-            self._stream_lip_sync_timer = None
-        self._stream_lip_sync_values = []
-        if self.lip_sync_timer:
-            try:
-                self.lip_sync_timer.stop()
-            except Exception:
-                pass
-            self.lip_sync_timer = None
+        """립싱크 타이머를 멈추고 다음 재생을 위해 버퍼를 비운다."""
+        self._lip_sync_timer.stop()
         self.lip_sync_data = None
         self.lip_sync_start_time = None
         self._stream_lip_sync_next_timestamp = 0.0
@@ -311,10 +289,7 @@ class TTSBridgeMixin:
 
         self._stop_streaming_lip_sync(reset_mouth=False)
         self._streaming_tts_started = False
-        self._stream_lip_sync_next_timestamp = 0.0
-        self._stream_lip_sync_finished = False
         self._stream_audio_format = None
-        self._reset_stream_sync_state()
         completion = self.reply_delivery.completion
         if observation_context is not None:
             completion = ReplyCompletion(request_ref=observation_ref)
@@ -582,22 +557,6 @@ class TTSBridgeMixin:
 
         return pose
 
-    def _dequeue_stream_viseme_frame(self, timestamp_sec: float):
-        """현재 재생 시점까지 도달한 viseme 프레임 하나를 꺼낸다."""
-        future_frames = self._sync_controller.dequeue_future_visemes()
-        if future_frames:
-            self._stream_future_viseme_frames.extend(future_frames)
-
-        matched_frame = None
-        remaining_frames = []
-        for frame in self._stream_future_viseme_frames:
-            if float(frame.timestamp) <= float(timestamp_sec) + 0.001:
-                matched_frame = frame
-            else:
-                remaining_frames.append(frame)
-        self._stream_future_viseme_frames = remaining_frames
-        return matched_frame
-
     def _emit_mouth_signals(self, mouth_value: float, *, timestamp_sec: float | None = None) -> None:
         """기존 mouth open 시그널과 새 mouth pose 시그널을 함께 보낸다."""
         audio_bridge = getattr(self, "_companion_audio", None)
@@ -610,7 +569,7 @@ class TTSBridgeMixin:
         viseme = None
         confidence = 0.0
         if self._is_viseme_lipsync_enabled() and timestamp_sec is not None and not self._sync_using_rms_fallback:
-            frame = self._dequeue_stream_viseme_frame(timestamp_sec)
+            frame = self._sync_controller.take_viseme_at(timestamp_sec)
             if frame is not None:
                 viseme = frame.viseme
                 confidence = frame.confidence
@@ -709,15 +668,15 @@ class TTSBridgeMixin:
         self._maybe_start_stream_sync()
 
         if pcm_bytes:
-            if self._sync_started and self.audio_player:
+            if self._sync_controller.started and self.audio_player:
                 self._ensure_stream_audio_output_started()
                 self.audio_player.append_stream_pcm(pcm_bytes)
             else:
                 self._stream_pending_pcm_chunks.append(bytes(pcm_bytes))
 
         if mouth_values:
-            self._append_stream_lip_sync_values(mouth_values, target_pending=not self._sync_started)
-            if self._sync_started and not self.lip_sync_timer and self.lip_sync_data:
+            self._append_stream_lip_sync_values(mouth_values, target_pending=not self._sync_controller.started)
+            if self._sync_controller.started and not self._lip_sync_timer.isActive() and self.lip_sync_data:
                 self._start_lip_sync()
 
     def _should_discard_nonterminal_tts_callback(
@@ -827,7 +786,7 @@ class TTSBridgeMixin:
             if tail_frames:
                 self._sync_controller.mark_viseme_ready_through(tail_frames[-1].timestamp + 0.05)
                 self._sync_controller.push_viseme_frames(tail_frames)
-        if not self._sync_started and self._stream_pending_pcm_chunks:
+        if not self._sync_controller.started and self._stream_pending_pcm_chunks:
             self._sync_using_rms_fallback = self._sync_controller.should_use_rms_fallback(self._get_stream_sync_elapsed_ms())
             self._start_stream_sync_playback()
         elif not self._streaming_tts_started:
@@ -835,24 +794,6 @@ class TTSBridgeMixin:
         if self.audio_player:
             self._ensure_stream_audio_output_started()
             self.audio_player.finish_stream()
-
-    def _drain_stream_lip_sync_queue(self):
-        """50ms 간격으로 스트리밍 립싱크 값을 UI에 보낸다."""
-        if self._stream_lip_sync_values:
-            next_value = float(self._stream_lip_sync_values.pop(0))
-            self._emit_mouth_signals(next_value)
-
-        if self._stream_lip_sync_values:
-            if self._stream_lip_sync_timer and not self._stream_lip_sync_timer.isActive():
-                self._stream_lip_sync_timer.start(50)
-            return
-
-        if self._stream_lip_sync_finished:
-            self._stop_streaming_lip_sync(reset_mouth=True)
-            return
-
-        if self._stream_lip_sync_timer:
-            self._stream_lip_sync_timer.stop()
 
     def interrupt_tts_for_ptt(self):
         """PTT 시작 시 현재 음성 출력/립싱크를 즉시 중단한다."""
@@ -885,16 +826,7 @@ class TTSBridgeMixin:
                 print(f"[Bridge] tts_interrupt_failed category=audio_error exception_class={type(e).__name__}")
 
         # 립싱크 중단 및 입 닫기
-        if self.lip_sync_timer:
-            try:
-                self.lip_sync_timer.stop()
-            except Exception:
-                pass
-            self.lip_sync_timer = None
-        self.lip_sync_data = None
-        self.lip_sync_start_time = None
-        self._stop_streaming_lip_sync(reset_mouth=False)
-        self._emit_mouth_signals(0.0)
+        self._stop_streaming_lip_sync(reset_mouth=True)
         self._run_parent_javascript(
             "(function(){"
             "if (typeof window.stopBrowserTTS === 'function') {"
@@ -946,9 +878,6 @@ class TTSBridgeMixin:
         pc_intent = audio_bridge.pc_intent() if audio_bridge is not None else None
         try:
             self._stop_streaming_lip_sync(reset_mouth=False)
-
-            # 립싱크 데이터 저장
-            self.lip_sync_data = lip_sync_data if lip_sync_data else None
         finally:
             # 보류된 텍스트가 있으면 이제 전송 (텍스트 + 음성 동시 제공)
             self._flush_pending_response_if_any()
@@ -956,23 +885,24 @@ class TTSBridgeMixin:
         # PTT로 끊긴 경우, 이번 오디오는 재생하지 않는다.
         if self._tts_interrupted_for_ptt:
             self._tts_interrupted_for_ptt = False
-            self.lip_sync_data = None
             self._emit_mouth_signals(0.0)
             print("[Bridge] PTT 중단 플래그로 오디오 재생 생략")
             return
         
         # 오디오 재생
-        if audio_bridge is not None and audio_bridge.play_wave(candidate):
-            return
         if audio_bridge is not None:
+            if audio_bridge.play_wave(candidate, lip_sync_data):
+                return
             if not audio_bridge.allows_pc(pc_intent):
-                self.lip_sync_data = None
                 self._emit_mouth_signals(0.0)
                 return
             audio_bridge.pc_started(pc_intent)
+        self._play_pc_wave(audio_data, lip_sync_data)
+
+    def _play_pc_wave(self, audio_data: bytes, lip_sync_data: list | None):
+        """PC 출력이 선택된 시점에 음성과 그에 맞는 립싱크를 함께 시작한다."""
+        self.lip_sync_data = lip_sync_data or None
         self.audio_player.play(audio_data)
-        
-        # 립싱크 시작
         if self.lip_sync_data:
             self._start_lip_sync()
     
@@ -1018,15 +948,10 @@ class TTSBridgeMixin:
     
     def _start_lip_sync(self):
         """립싱크 타이머 시작"""
-        from PyQt6.QtCore import QTimer, QTime
+        from PyQt6.QtCore import QTime
         
         if not self.lip_sync_data:
             return
-        
-        # 기존 타이머 정리
-        if self.lip_sync_timer:
-            self.lip_sync_timer.stop()
-            self.lip_sync_timer = None
         
         # 시작 시간 기록
         self.lip_sync_start_time = QTime.currentTime()
@@ -1034,10 +959,7 @@ class TTSBridgeMixin:
         self._lip_actual_position = None
         self._lip_position_advanced_at = time.monotonic()
         
-        # 타이머 생성 (10ms 간격으로 체크)
-        self.lip_sync_timer = QTimer(self)
-        self.lip_sync_timer.timeout.connect(self._update_lip_sync)
-        self.lip_sync_timer.start(10)
+        self._lip_sync_timer.start(10)
         
         print(f"[Bridge] 립싱크 타이머 시작")
     
@@ -1087,7 +1009,6 @@ class TTSBridgeMixin:
         if self.lip_sync_index >= len(self.lip_sync_data) - 1:
             if self._stream_audio_format is not None and not self._stream_lip_sync_finished:
                 return
-            self.lip_sync_timer.stop()
-            self.lip_sync_timer = None
+            self._lip_sync_timer.stop()
             self._emit_mouth_signals(0.0)  # 입 닫기
             print(f"[Bridge] 립싱크 완료")

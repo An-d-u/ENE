@@ -1,6 +1,6 @@
 import json
 
-from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtCore import QCoreApplication, QTimer
 
 from src.ai.tts_client import create_tts_client
 from src.ai.viseme_stream_analyzer import VisemeFrame
@@ -147,7 +147,7 @@ def test_streaming_path_starts_with_rms_fallback_after_max_buffer_timeout():
     bridge.audio_player = DummyAudioPlayer()
     bridge._on_tts_stream_chunk(b"\x02" * 140, [0.4])
 
-    assert bridge._sync_started is True
+    assert bridge._sync_controller.started is True
     assert bridge._sync_using_rms_fallback is True
     assert bridge.audio_player.chunks == [b"\x02" * 140]
 
@@ -181,7 +181,7 @@ def test_streaming_path_disabled_viseme_lipsync_starts_without_viseme_ready():
 
     bridge._on_tts_stream_chunk(b"\x03" * 160, [0.4])
 
-    assert bridge._sync_started is True
+    assert bridge._sync_controller.started is True
     assert bridge.audio_player.started == (1000, 1, 2)
     assert bridge.audio_player.chunks == [b"\x03" * 160]
     assert received == [("비시메 응답", "normal", "")]
@@ -191,14 +191,36 @@ def test_interrupt_tts_for_ptt_resets_sync_buffer_state():
     _ensure_qt_app()
 
     bridge = WebBridge()
-    bridge._sync_started = True
     bridge._sync_controller.mark_started(at_ms=100)
+    bridge._sync_controller.push_viseme_frames([VisemeFrame(0.25, "A", 0.8)])
     bridge.lip_sync_data = [(0.0, 0.5)]
 
     bridge.interrupt_tts_for_ptt()
 
-    assert bridge._sync_started is False
+    assert bridge._sync_controller.started is False
+    assert bridge._sync_controller.take_viseme_at(0.25) is None
     assert bridge.lip_sync_data is None
+
+
+def test_repeated_lip_sync_reuses_one_timer_after_completion_and_interruption():
+    _ensure_qt_app()
+    bridge = WebBridge()
+    timers = set(bridge.findChildren(QTimer))
+    timer = bridge._lip_sync_timer
+    mouths = []
+    bridge.lip_sync_update.connect(mouths.append)
+    for interrupted in (False, True, False):
+        bridge.lip_sync_data = [(0.0, 0.4)]
+        bridge._start_lip_sync()
+        assert timer.isActive()
+        if interrupted:
+            bridge.interrupt_tts_for_ptt()
+        else:
+            bridge._update_lip_sync()
+        assert not timer.isActive()
+        assert mouths[-1] == 0.0
+    assert set(bridge.findChildren(QTimer)) == timers
+    assert mouths.count(0.4) == 2
 
 
 def test_bridge_keeps_tts_block_out_of_rebuilt_visible_llm_history():

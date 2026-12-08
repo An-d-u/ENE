@@ -368,14 +368,13 @@ class CompanionAudioBridge(QObject):
             intent.utterance_id,
         )
 
-    def play_wave(self, candidate):
+    def play_wave(self, candidate, lip_sync_data):
         if candidate is None:
             return False
         ref = self._reference(candidate.intent, candidate.context)
         if ref is not None:
             self._playing = (ref, candidate.intent)
-            self._wave_lips = self.owner.lip_sync_data
-            self.owner.lip_sync_data = None
+            self._wave_lips = lip_sync_data
             if self.coordinator.begin_wave(
                 ref, candidate.source, allow_pc_fallback=self.allows_pc(candidate.intent)
             ):
@@ -383,7 +382,7 @@ class CompanionAudioBridge(QObject):
                     self.timer.start()
                 return True
             self._playing = None
-            self.owner.lip_sync_data, self._wave_lips = self._wave_lips, None
+            self._wave_lips = None
         candidate.source.close()
         self._set_status("none", "stopped" if not self.allows_pc(candidate.intent) else "preparing", "phone_unavailable")
         self._release(candidate.intent)
@@ -391,11 +390,8 @@ class CompanionAudioBridge(QObject):
 
     def play(self, raw):
         """준비 실패 때만 기존 PC 재생기를 호출한다."""
-        self.owner.lip_sync_data = self._wave_lips
         self.pc_started(self._playing[1] if self._playing else None)
-        self.owner.audio_player.play(raw)
-        if self.owner.lip_sync_data:
-            self.owner._start_lip_sync()
+        self.owner._play_pc_wave(raw, self._wave_lips)
 
     def stream_format(self, sample_rate, channels, sample_width):
         if self._pc_bypass:
