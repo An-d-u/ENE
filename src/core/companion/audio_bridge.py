@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from PyQt6.QtCore import QObject, QTimer
 
+from ..reply_delivery import ReplyCompletion
 from .audio_buffer import AudioBufferError, MAX_CHUNK, PcmFormat, WavSource
 from .audio_coordinator import AudioCoordinator, AudioRef, CallbackAudioTransport
 from .audio_route import normalize_output_target
@@ -16,11 +17,9 @@ from .requests import RequestRef
 
 @dataclass(frozen=True)
 class _Intent:
-    request_ref: RequestRef
-    normal_operation_id: int | None
+    completion: ReplyCompletion
     operation_id: str
     utterance_id: str
-    pc_only: bool
     output_target: str
 
 
@@ -74,6 +73,7 @@ class CompanionAudioBridge(QObject):
         self.timer.timeout.connect(self._tick)
 
     def _tick(self):
+        intent = self._held or (self._playing[1] if self._playing else self._pc_pending)
         try:
             self.coordinator.tick()
             self.playback.tick()
@@ -83,7 +83,7 @@ class CompanionAudioBridge(QObject):
                 self.timer.stop()
         except Exception as exc:
             self.owner._recover_tts_callback_exception(
-                "companion_audio_tick_failed", exc
+                "companion_audio_tick_failed", exc, intent.completion if intent is not None else None
             )
 
     def _publish(self, command):
@@ -101,21 +101,19 @@ class CompanionAudioBridge(QObject):
         bounded = getattr(worker, "enable_bounded_delivery", None)
         if callable(bounded):
             bounded(can_deliver=lambda data: self._can_deliver_stream_chunk(worker, data))
-        if not isinstance(completion, dict) or not isinstance(
-            completion.get("request_ref"), RequestRef
+        if completion is None or not isinstance(
+            completion.request_ref, RequestRef
         ):
             return
-        operation = completion.get("normal_operation_id")
+        operation = completion.normal_operation_id
         if type(operation) is not int and not isinstance(
             getattr(worker, "screen_observation_context", None), tuple
         ):
             return
         worker.companion_audio_intent = _Intent(
-            completion["request_ref"],
-            operation,
+            completion,
             str(uuid4()),
             str(uuid4()),
-            bool(completion.get("companion_file_result")),
             normalize_output_target(getattr(self.owner, "tts_output_target", "auto")),
         )
         self._set_status("none", "preparing", "generating")
@@ -140,17 +138,17 @@ class CompanionAudioBridge(QObject):
         intent = getattr(active[1], "companion_audio_intent", None)
         if not isinstance(intent, _Intent):
             return None
-        if intent.normal_operation_id is None:
+        if intent.completion.normal_operation_id is None:
             context = getattr(active[1], "screen_observation_context", None)
             if context is None or context != getattr(self.owner, "_observation_voice", None):
                 return None
         elif not self.owner.life_record_state.matches_operation(
-            intent.normal_operation_id, "normal_reply"
+            intent.completion.normal_operation_id, "normal_reply"
         ):
             return None
         return (
             intent
-            if self.owner._companion_request_is_current(intent.request_ref)
+            if self.owner._companion_request_is_current(intent.completion.request_ref)
             else None
         )
 
@@ -184,14 +182,14 @@ class CompanionAudioBridge(QObject):
         if intent is not None:
             reason = self._diagnostic["reason"] if self._diagnostic else "manual_pc"
             self._set_status("pc", "playing", reason)
-        if intent is None or intent.pc_only or not self.owner._companion_request_is_current(intent.request_ref):
+        if intent is None or intent.completion.companion_file_result or not self.owner._companion_request_is_current(intent.completion.request_ref):
             return
-        message = self.owner.chat_state.public_assistant_ids.get(intent.request_ref.key)
+        message = self.owner.chat_state.public_assistant_ids.get(intent.completion.request_ref.key)
         if message is None:
             return
         self.playback.begin({
-            "server_epoch": intent.request_ref.server_epoch,
-            "conversation_id": intent.request_ref.conversation_id,
+            "server_epoch": intent.completion.request_ref.server_epoch,
+            "conversation_id": intent.completion.request_ref.conversation_id,
             "message_id": message, "utterance_id": intent.utterance_id,
         }, "pc", self.owner.audio_player)
         self.timer.start()
@@ -319,7 +317,7 @@ class CompanionAudioBridge(QObject):
             return None
         if (
             intent is None
-            or intent.pc_only
+            or intent.completion.companion_file_result
             or intent.output_target == "pc"
             or not self.coordinator.available
             or not self.owner.enable_tts
@@ -339,7 +337,7 @@ class CompanionAudioBridge(QObject):
             return "stale_operation"
         if intent.output_target == "pc":
             return "manual_pc"
-        if intent.pc_only:
+        if intent.completion.companion_file_result:
             return "private_result"
         if not self.owner.enable_tts:
             return "tts_disabled"
@@ -351,27 +349,20 @@ class CompanionAudioBridge(QObject):
             return self._phone_reason if self._phone_reason != "ready" else "phone_unavailable"
         return None
 
-    def holds_completion(self, payload):
-        return (
-            isinstance(payload, dict)
-            and self._held is not None
-            and (
-                payload.get("normal_operation_id") == self._held.normal_operation_id
-                and payload.get("request_ref") == self._held.request_ref
-            )
-        )
+    def holds_completion(self, completion):
+        return self._held is not None and self._held.completion is completion
 
     def _reference(self, intent, context):
         message_id = self.owner.chat_state.public_assistant_ids.get(
-            intent.request_ref.key
+            intent.completion.request_ref.key
         )
         if message_id is None or context is None:
             return None
         return AudioRef(
             context.registration_generation,
-            intent.request_ref.server_epoch,
+            intent.completion.request_ref.server_epoch,
             context.connection_generation,
-            intent.request_ref.conversation_id,
+            intent.completion.request_ref.conversation_id,
             message_id,
             intent.operation_id,
             intent.utterance_id,
@@ -517,15 +508,8 @@ class CompanionAudioBridge(QObject):
     def _release(self, intent):
         if self._held is intent:
             self._held = None
-        payload = getattr(self.owner, "_pending_response_completion", None)
-        if (
-            self._release_allowed
-            and not self.owner.pending_response
-            and isinstance(payload, dict)
-            and payload.get("normal_operation_id") == intent.normal_operation_id
-            and payload.get("request_ref") == intent.request_ref
-        ):
-            self.owner._finalize_pending_response_completion_if_any()
+        if self._release_allowed:
+            self.owner._finalize_pending_response_completion_if_any(intent.completion)
 
     def _completed(self, ref, reason):
         playing = self._playing

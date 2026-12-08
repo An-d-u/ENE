@@ -254,8 +254,6 @@ def test_on_response_ready_applies_owned_mood_event_once_and_ignores_legacy_anal
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy.message_received = _DummySignal()
     dummy.token_usage_ready = _DummySignal()
     dummy._is_rerolling = False
@@ -671,8 +669,6 @@ def test_on_response_ready_sanitizes_leaked_analysis_lines_before_emitting():
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy.message_received = _DummySignal()
     dummy.token_usage_ready = _DummySignal()
     dummy._is_rerolling = False
@@ -715,8 +711,6 @@ def test_on_response_ready_sanitizes_leaked_thought_block_alias_before_emitting(
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy.message_received = _DummySignal()
     dummy.token_usage_ready = _DummySignal()
     dummy._is_rerolling = False
@@ -753,8 +747,6 @@ def test_on_response_ready_emits_thought_without_adding_it_to_context():
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy.message_received = _DummySignal()
     dummy.token_usage_ready = _DummySignal()
     dummy._is_rerolling = False
@@ -804,8 +796,6 @@ def test_on_response_ready_remembers_thought_for_optional_context_without_visibl
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy.message_received = _DummySignal()
     dummy.token_usage_ready = _DummySignal()
     dummy._is_rerolling = False
@@ -905,8 +895,6 @@ def test_on_response_ready_hides_thought_when_setting_is_disabled():
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy.message_received = _DummySignal()
     dummy.token_usage_ready = _DummySignal()
     dummy._is_rerolling = False

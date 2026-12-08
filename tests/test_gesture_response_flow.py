@@ -105,10 +105,11 @@ def test_bridge_flushes_pending_gesture_when_tts_response_becomes_visible():
     _ensure_qt_app()
 
     bridge = WebBridge()
-    bridge.pending_response = ("실시간 응답", "happy", "곧 보여줄 생각", "tilt")
-    bridge.pending_token_usage_payload = json.dumps(
-        {"input_tokens": 2, "output_tokens": 4, "total_tokens": 6},
-        ensure_ascii=False,
+    bridge.reply_delivery.register(
+        "실시간 응답", "happy", "곧 보여줄 생각", "tilt", token_usage_payload=json.dumps(
+            {"input_tokens": 2, "output_tokens": 4, "total_tokens": 6},
+            ensure_ascii=False,
+        ),
     )
 
     received = []
@@ -123,7 +124,7 @@ def test_bridge_flushes_pending_gesture_when_tts_response_becomes_visible():
     assert received == [("실시간 응답", "happy", "곧 보여줄 생각")]
     assert gestures == ["tilt"]
     assert token_payloads == [{"input_tokens": 2, "output_tokens": 4, "total_tokens": 6}]
-    assert bridge.pending_response is None
+    assert not bridge.reply_delivery.awaiting_display
 
 
 def test_gesture_playback_signal_follows_only_current_player():

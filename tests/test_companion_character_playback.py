@@ -103,9 +103,7 @@ def test_unpublished_stream_starts_character_only_after_public_text(playback):
 
 def test_private_file_and_cancelled_reply_never_publish_playback(playback):
     (bridge, _, jobs, _, _), _, _, events, _ = playback
-    start_reply(bridge)
-    payload = dict(bridge._pending_response_completion, companion_file_result=True)
-    bridge._companion_audio.bind_worker(jobs[0], payload)
+    start_reply(bridge, file_result=True)
     jobs[0].ready(wav())
     bridge._companion_audio._tick()
     assert not events

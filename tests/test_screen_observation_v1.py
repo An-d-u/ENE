@@ -90,7 +90,9 @@ def test_due_reservation_and_ptt_have_priority_over_both_automatic_features():
             return True
 
     bridge = Bridge()
-    bridge.pending_response = bridge.tts_worker = bridge.worker = bridge.audio_player = None
+    from src.core.reply_delivery import PendingReplyDelivery
+    bridge.reply_delivery = PendingReplyDelivery()
+    bridge.tts_worker = bridge.worker = bridge.audio_player = None
     bridge.proactive_run_queue = []
     bridge.proactive_manager = SimpleNamespace(has_due=lambda: True)
     bridge._start_screen_observation = Mock(return_value=False)

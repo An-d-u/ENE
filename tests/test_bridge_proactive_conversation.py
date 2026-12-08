@@ -11,6 +11,7 @@ google_module.genai = genai_module
 sys.modules.setdefault("google", google_module)
 sys.modules.setdefault("google.genai", genai_module)
 
+from src.core.reply_delivery import PendingReplyDelivery
 from src.ai import http_llm_common, llm_client
 from src.core.bridge import WebBridge
 
@@ -118,7 +119,7 @@ def _attach_proactive_helpers(dummy):
         lambda promise_id="", proactive_id="": WebBridge._finalize_completed_runtime_items(dummy, promise_id, proactive_id)
     )
     dummy._finalize_pending_response_completion_if_any = (
-        lambda: WebBridge._finalize_pending_response_completion_if_any(dummy)
+        lambda completion: WebBridge._finalize_pending_response_completion_if_any(dummy, completion)
     )
     return dummy
 
@@ -455,8 +456,6 @@ def test_on_response_ready_stores_proactive_conversation_when_no_promises():
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._active_proactive_id = ""
@@ -516,8 +515,6 @@ def test_on_response_ready_marks_active_proactive_completed_for_cooldown():
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._active_proactive_id = "p1"
@@ -573,8 +570,7 @@ def test_on_response_ready_defers_proactive_completion_until_tts_pending_respons
     dummy.enable_tts = True
     dummy.tts_client = object()
     dummy.audio_player = object()
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
+    dummy.reply_delivery = PendingReplyDelivery()
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._active_proactive_id = "p1"
@@ -598,7 +594,7 @@ def test_on_response_ready_defers_proactive_completion_until_tts_pending_respons
         lambda promise_id="", proactive_id="": WebBridge._finalize_completed_runtime_items(dummy, promise_id, proactive_id)
     )
     dummy._finalize_pending_response_completion_if_any = (
-        lambda: WebBridge._finalize_pending_response_completion_if_any(dummy)
+        lambda completion: WebBridge._finalize_pending_response_completion_if_any(dummy, completion)
     )
     played = []
     dummy._play_tts = lambda text: played.append(text)
@@ -647,8 +643,6 @@ def test_on_response_ready_does_not_chain_proactive_conversations_from_active_pr
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._active_proactive_id = "p1"
@@ -711,8 +705,6 @@ def test_on_response_ready_drops_active_proactive_reply_when_feature_is_disabled
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._active_proactive_id = "p1"

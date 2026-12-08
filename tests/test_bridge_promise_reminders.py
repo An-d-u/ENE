@@ -125,8 +125,6 @@ def build_promise_bridge_dummy(*, response_metadata=None):
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._active_proactive_id = ""
@@ -291,8 +289,6 @@ def test_response_ready_respects_schedule_recognition_setting_for_direct_events(
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._active_proactive_id = ""
@@ -506,8 +502,6 @@ def test_on_response_ready_stores_assistant_promise_when_user_requested_schedule
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None
@@ -565,8 +559,6 @@ def test_on_response_ready_stores_assistant_promise_when_user_requested_schedule
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None
@@ -626,8 +618,6 @@ def test_on_response_ready_stores_assistant_promise_after_user_accepts_recent_su
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None
@@ -684,8 +674,6 @@ def test_on_response_ready_uses_user_fallback_only_when_llm_returns_no_promises(
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None
@@ -746,8 +734,6 @@ def test_on_response_ready_prefers_llm_promises_over_user_fallback():
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None
@@ -805,8 +791,6 @@ def test_on_response_ready_tracks_new_promise_ids_on_last_request_payload():
     dummy.enable_tts = False
     dummy.tts_client = None
     dummy.audio_player = None
-    dummy.pending_response = None
-    dummy.pending_token_usage_payload = ""
     dummy._is_rerolling = False
     dummy._active_promise_id = ""
     dummy._last_assistant_response = None

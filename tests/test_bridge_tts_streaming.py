@@ -22,7 +22,7 @@ def test_bridge_tts_error_restores_pending_response_without_logging_content(caps
     bridge = WebBridge()
     pending_text = "SYNTHETIC-PENDING-REPLY-SENTINEL"
     raw_error = "SYNTHETIC-TTS-BRIDGE-ERROR-SENTINEL"
-    bridge.pending_response = (pending_text, "normal")
+    bridge.reply_delivery.register(pending_text, "normal")
     bridge._is_rerolling = True
 
     received = []
@@ -33,7 +33,7 @@ def test_bridge_tts_error_restores_pending_response_without_logging_content(caps
     bridge._on_tts_error(raw_error)
 
     assert received == [(pending_text, "normal", "")]
-    assert bridge.pending_response is None
+    assert not bridge.reply_delivery.awaiting_display
     assert bridge._is_rerolling is False
     assert reroll_states and reroll_states[-1] is False
     captured = capsys.readouterr()
@@ -89,10 +89,11 @@ def test_streaming_path_flushes_message_only_when_playback_really_starts():
 
     bridge = WebBridge()
     bridge.audio_player = DummyAudioPlayer()
-    bridge.pending_response = ("실시간 응답", "happy", "곧 보여줄 생각")
-    bridge.pending_token_usage_payload = json.dumps(
-        {"input_tokens": 3, "output_tokens": 5, "total_tokens": 8},
-        ensure_ascii=False,
+    bridge.reply_delivery.register(
+        "실시간 응답", "happy", "곧 보여줄 생각", token_usage_payload=json.dumps(
+            {"input_tokens": 3, "output_tokens": 5, "total_tokens": 8},
+            ensure_ascii=False,
+        ),
     )
     bridge.tts_streaming_enabled = True
 
@@ -117,7 +118,7 @@ def test_streaming_path_flushes_message_only_when_playback_really_starts():
     assert bridge.audio_player.chunks == [b"\x01" * 160]
     assert received == [("실시간 응답", "happy", "곧 보여줄 생각")]
     assert token_payloads == [{"input_tokens": 3, "output_tokens": 5, "total_tokens": 8}]
-    assert bridge.pending_response is None
+    assert not bridge.reply_delivery.awaiting_display
 
 
 def test_streaming_path_starts_with_rms_fallback_after_max_buffer_timeout():
@@ -125,7 +126,7 @@ def test_streaming_path_starts_with_rms_fallback_after_max_buffer_timeout():
 
     bridge = WebBridge()
     bridge.tts_streaming_enabled = True
-    bridge.pending_response = ("지연 응답", "normal")
+    bridge.reply_delivery.register("지연 응답", "normal")
     bridge._on_tts_stream_format(1000, 1, 2)
     bridge._get_stream_sync_elapsed_ms = lambda: 121
 
@@ -171,7 +172,7 @@ def test_streaming_path_disabled_viseme_lipsync_starts_without_viseme_ready():
     bridge = WebBridge(settings={"viseme_lipsync_enabled": False})
     bridge.tts_streaming_enabled = True
     bridge.audio_player = DummyAudioPlayer()
-    bridge.pending_response = ("비시메 응답", "normal")
+    bridge.reply_delivery.register("비시메 응답", "normal")
     bridge._on_tts_stream_format(1000, 1, 2)
     bridge._get_stream_sync_elapsed_ms = lambda: 80
 

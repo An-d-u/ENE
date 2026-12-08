@@ -53,7 +53,7 @@ class ObservationBridgeMixin:
 
     def _ambient_busy(self):
         if (not self._life_operation_accepts_input() or getattr(self, "_screen_ptt_busy", False)
-                or self.pending_response or getattr(self, "_browser_speaking", False)
+                or self.reply_delivery.awaiting_display or getattr(self, "_browser_speaking", False)
                 or self.proactive_run_queue or getattr(self, "_active_proactive_id", None)):
             return True
         manager = getattr(self, "proactive_manager", None)

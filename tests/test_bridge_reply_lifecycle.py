@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from PyQt6.QtCore import QCoreApplication
 
+from src.core.reply_delivery import PendingReplyDelivery
 from src.ai.response_protocol import ResponseDeliveryMetadata
 from src.ai.life_record_prompt import LifeMoodSnapshot
 from src.core.bridge import WebBridge
@@ -80,10 +81,60 @@ def test_reply_is_displayed_and_completed_once_at_delivery(bridge, mode):
     assert events == expected
     assert bridge.life_record_state.phase == "idle"
     assert bridge._active_promise_id is None
-    assert bridge.pending_response is None
-    assert getattr(bridge, "_pending_response_completion", None) is None
+    assert not bridge.reply_delivery.awaiting_display
+    assert bridge.reply_delivery.completion is None
     bridge._flush_pending_response_if_any()
     assert events == expected
+
+
+def test_late_unscoped_tts_worker_cannot_consume_next_reply(bridge):
+    old_worker, current_worker = object(), object()
+    next_reply = bridge.reply_delivery.register("다음 합성 자막", "normal")
+    bridge._active_tts_operation = (None, current_worker)
+    shown = []
+    bridge.message_received.connect(lambda *args: shown.append(args))
+
+    bridge._on_tts_error("synthetic", tts_worker=old_worker)
+
+    assert shown == []
+    assert bridge.reply_delivery.awaiting_display
+    assert bridge.reply_delivery.completion is next_reply
+
+
+def test_failed_display_does_not_flush_reply_registered_by_its_listener(bridge):
+    bridge.reply_delivery.register("첫 합성 자막", "normal")
+    shown = []
+
+    def replace_during_display(text, *args, **kwargs):
+        shown.append(text)
+        bridge.reply_delivery.register("다음 합성 자막", "normal")
+        raise RuntimeError("synthetic display failure")
+
+    bridge._display_companion_response = replace_during_display
+    bridge._on_tts_error("synthetic")
+
+    assert shown == ["첫 합성 자막"]
+    assert bridge.reply_delivery.awaiting_display
+
+
+def test_old_response_cleanup_does_not_cancel_a_new_normal_reply(bridge):
+    worker = _Worker(running=False)
+    operation = _begin_normal_reply(bridge, worker)
+    bridge.enable_tts = True
+    bridge.tts_client = bridge.audio_player = object()
+    replacements = []
+
+    def play(_text):
+        bridge._flush_pending_response_if_any()
+        next_operation = _begin_normal_reply(bridge, _Worker())
+        replacements.append(bridge.reply_delivery.register("가상 후속 자막", "normal", normal_operation_id=next_operation))
+        raise RuntimeError("synthetic late failure")
+
+    bridge._play_tts = play
+    bridge._on_response_ready("가상 도면", "normal", "가상 음성", [], response_worker=worker, operation_id=operation)
+    assert bridge.reply_delivery.awaiting_display
+    assert bridge.reply_delivery.completion is replacements[0]
+    assert bridge.life_record_state.phase == "normal_reply"
 
 
 def test_stale_and_shutdown_reply_callbacks_have_no_side_effects():
@@ -273,8 +324,8 @@ def test_tts_worker_start_failure_falls_back_to_text_and_finalizes(monkeypatch, 
     )
 
     assert received == [("Synthetic text fallback", "normal", "")]
-    assert bridge.pending_response is None
-    assert bridge._pending_response_completion is None
+    assert not bridge.reply_delivery.awaiting_display
+    assert bridge.reply_delivery.completion is None
     assert bridge.life_record_state.phase == "idle"
     assert bridge.tts_worker is None
 
@@ -285,7 +336,6 @@ def test_streaming_tts_ownership_survives_text_completion_then_rejects_late_chun
     worker = object()
     operation_id = 41
     bridge._active_tts_operation = (operation_id, worker)
-    bridge._pending_response_completion = None
 
     bridge._on_tts_stream_format(
         16000,
@@ -368,13 +418,7 @@ def test_pending_response_signal_failure_still_clears_and_finalizes():
     operation_id = state.try_begin_operation("normal_reply")
     assert type(operation_id) is int
     dummy = SimpleNamespace(
-        pending_response=("Synthetic pending reply", "normal"),
-        pending_token_usage_payload="",
-        _pending_response_completion={
-            "promise_id": "",
-            "proactive_id": "",
-            "normal_operation_id": operation_id,
-        },
+        reply_delivery=PendingReplyDelivery(),
         _is_rerolling=False,
         life_record_state=state,
         worker=_Worker(running=False),
@@ -384,17 +428,17 @@ def test_pending_response_signal_failure_still_clears_and_finalizes():
         _resolve_token_usage_payload=lambda _payload: "{}",
         _emit_gesture_requested=lambda _gesture: None,
     )
+    dummy.reply_delivery.register("Synthetic pending reply", "normal", normal_operation_id=operation_id)
     dummy._finish_normal_operation = lambda op: ChatFlowBridgeMixin._finish_normal_operation(dummy, op)
     dummy._finalize_pending_response_completion_if_any = (
-        lambda: ChatFlowBridgeMixin._finalize_pending_response_completion_if_any(dummy)
+        lambda completion: ChatFlowBridgeMixin._finalize_pending_response_completion_if_any(dummy, completion)
     )
 
     with pytest.raises(RuntimeError, match="synthetic signal failure"):
         TTSBridgeMixin._flush_pending_response_if_any(dummy)
 
-    assert dummy.pending_response is None
-    assert dummy.pending_token_usage_payload == ""
-    assert dummy._pending_response_completion is None
+    assert not dummy.reply_delivery.awaiting_display
+    assert dummy.reply_delivery.completion is None
     assert state.phase == "idle"
 
 
@@ -478,13 +522,10 @@ def test_tts_callback_swallows_flush_exception_and_finalizes(
     tts_worker = object()
     bridge.tts_worker = tts_worker
     bridge._active_tts_operation = (operation_id, tts_worker)
-    bridge.pending_response = ("Synthetic fallback reply", "normal")
-    bridge.pending_token_usage_payload = ""
-    bridge._pending_response_completion = {
-        "promise_id": "",
-        "proactive_id": "",
-        "normal_operation_id": operation_id,
-    }
+    bridge.reply_delivery.register(
+        "Synthetic fallback reply", "normal", token_usage_payload="",
+        normal_operation_id=operation_id,
+    )
     received = []
     bridge.message_received.connect(lambda *args: received.append(args))
 
@@ -514,8 +555,8 @@ def test_tts_callback_swallows_flush_exception_and_finalizes(
         )
 
     assert received == [("Synthetic fallback reply", "normal", "")]
-    assert bridge.pending_response is None
-    assert bridge._pending_response_completion is None
+    assert not bridge.reply_delivery.awaiting_display
+    assert bridge.reply_delivery.completion is None
     assert bridge.life_record_state.phase == "idle"
     assert bridge._active_tts_operation is None
     captured = capsys.readouterr()
@@ -534,13 +575,10 @@ def test_tts_callback_during_shutdown_discards_without_external_side_effects(cal
     tts_worker = object()
     bridge.tts_worker = tts_worker
     bridge._active_tts_operation = (operation_id, tts_worker)
-    bridge.pending_response = ("Synthetic shutdown reply", "normal")
-    bridge.pending_token_usage_payload = "{}"
-    bridge._pending_response_completion = {
-        "promise_id": "synthetic-promise-id",
-        "proactive_id": "synthetic-proactive-id",
-        "normal_operation_id": operation_id,
-    }
+    bridge.reply_delivery.register(
+        "Synthetic shutdown reply", "normal", token_usage_payload="{}",
+        promise_id="synthetic-promise-id", proactive_id="synthetic-proactive-id", normal_operation_id=operation_id,
+    )
     bridge._active_promise_id = "synthetic-promise-id"
     bridge._active_proactive_id = "synthetic-proactive-id"
     bridge.promise_manager = _RecordingManager()
@@ -584,8 +622,8 @@ def test_tts_callback_during_shutdown_discards_without_external_side_effects(cal
     assert bridge.proactive_manager.calls == []
     assert bridge.audio_player.played == []
     assert bridge.audio_player.finished == 0
-    assert bridge.pending_response is None
-    assert bridge._pending_response_completion is None
+    assert not bridge.reply_delivery.awaiting_display
+    assert bridge.reply_delivery.completion is None
     assert bridge._active_tts_operation is None
 
 

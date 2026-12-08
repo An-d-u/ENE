@@ -329,6 +329,6 @@ def test_stale_tts_error_cannot_finalize_newer_normal_operation(normal_reply):
 
     bridge._on_tts_error("tts_error", operation_id=operation_id + 1)
     assert bridge.life_record_state.phase == "normal_reply"
-    assert bridge.pending_response is not None
+    assert bridge.reply_delivery.awaiting_display
     bridge._on_tts_error("tts_error", operation_id=operation_id)
     assert bridge.life_record_state.phase == "idle"

@@ -11,6 +11,7 @@ from typing import Any, Literal
 from .attachment_session import AttachmentSession
 from .companion.requests import RequestKey, RequestLedger, RequestRef
 from .companion.transcript import CurrentConversationTranscript
+from .reply_delivery import PendingReplyDelivery
 from .tts_sync_controller import TTSSyncController
 
 
@@ -71,8 +72,6 @@ class TTSBridgeState:
     lip_sync_timer: Any = None
     lip_sync_start_time: Any = None
     lip_sync_index: int = 0
-    pending_response: Any = None
-    pending_token_usage_payload: str = ""
     interrupted_for_ptt: bool = False
 
 
@@ -330,8 +329,6 @@ BRIDGE_STATE_ALIASES = {
     "lip_sync_timer": ("tts_state", "lip_sync_timer"),
     "lip_sync_start_time": ("tts_state", "lip_sync_start_time"),
     "lip_sync_index": ("tts_state", "lip_sync_index"),
-    "pending_response": ("tts_state", "pending_response"),
-    "pending_token_usage_payload": ("tts_state", "pending_token_usage_payload"),
     "_tts_interrupted_for_ptt": ("tts_state", "interrupted_for_ptt"),
     "conversation_buffer": ("chat_state", "conversation_buffer"),
     "_ene_thought_context_buffer": ("chat_state", "ene_thought_context_buffer"),
@@ -377,6 +374,7 @@ class BridgeStateAliasMixin:
     def _init_bridge_states(self, checked_files: list[str] | tuple[str, ...] | None = None) -> None:
         """WebBridge 초기화 초기에 모든 도메인 상태 객체를 만든다."""
         self.obsidian_state = ObsidianBridgeState.initial(checked_files)
+        self.reply_delivery = PendingReplyDelivery()
         self.tts_state = TTSBridgeState()
         self.chat_state = ChatBridgeState()
         self.summary_review_state = SummaryReviewBridgeState()

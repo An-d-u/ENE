@@ -1347,9 +1347,9 @@ class ChatFlowBridgeMixin:
 
     def _cleanup_failed_response_delivery(self, operation_id: int | None) -> None:
         """응답 전달 중 로컬 예외가 나도 소유 상태와 대기열을 해제한다."""
-        self.pending_response = None
-        self.pending_token_usage_payload = ""
-        self._pending_response_completion = None
+        # 표시 신호 중에 다음 응답이 등록됐다면 그 응답의 예약과 작업을 건드리지 않는다.
+        if self.reply_delivery.completion is not None:
+            return
         promise_id = str(getattr(self, "_active_promise_id", "") or "").strip()
         proactive_id = str(getattr(self, "_active_proactive_id", "") or "").strip()
         try:
@@ -1560,49 +1560,46 @@ class ChatFlowBridgeMixin:
         )
 
         # TTS 재생 (읽어줄 텍스트가 있고 TTS가 활성화되어 있으면)
-        deferred_completion = False
         if tts_text and self.enable_tts and self.tts_client and self.audio_player:
             print(f"[Bridge] TTS 활성화 - 텍스트 보류 중, TTS 생성 시작")
             # 텍스트를 보류하고 TTS 완료 대기
-            self.pending_response = (text, emotion, thought, gesture)
-            self.pending_token_usage_payload = resolved_token_usage_payload
-            self._pending_response_completion = {
-                "promise_id": completed_promise_id,
-                "proactive_id": completed_proactive_id,
-                "normal_operation_id": normal_operation_id,
-                "request_ref": request_ref,
-                "companion_file_result": companion_file_result,
-            }
-            deferred_completion = True
-            self._play_tts(tts_text)
+            deferred_completion = self.reply_delivery.register(
+                text, emotion, thought, gesture, token_usage_payload=resolved_token_usage_payload,
+                promise_id=completed_promise_id, proactive_id=completed_proactive_id,
+                normal_operation_id=normal_operation_id, request_ref=request_ref,
+                companion_file_result=companion_file_result,
+            )
+            try:
+                self._play_tts(tts_text)
+                self._check_auto_summarize()
+                ChatFlowBridgeMixin._finalize_pending_response_completion_if_any(self, deferred_completion)
+            except Exception:
+                self.reply_delivery.cancel(deferred_completion)
+                raise
+            return
+
+        # TTS 비활성화 또는 읽어줄 텍스트 없음 - 즉시 텍스트 전송
+        print(f"[Bridge] TTS 비활성화 - 텍스트 즉시 전송")
+        display = getattr(self, "_display_companion_response", None)
+        if callable(display):
+            display(
+                text, emotion, thought, request_ref=request_ref,
+                file_result=companion_file_result,
+            )
         else:
-            # TTS 비활성화 또는 읽어줄 텍스트 없음 - 즉시 텍스트 전송
-            print(f"[Bridge] TTS 비활성화 - 텍스트 즉시 전송")
-            display = getattr(self, "_display_companion_response", None)
-            if callable(display):
-                display(
-                    text, emotion, thought, request_ref=request_ref,
-                    file_result=companion_file_result,
-                )
-            else:
-                self.message_received.emit(text, emotion, thought)
-            ChatFlowBridgeMixin._emit_gesture_requested(self, gesture)
-            self.token_usage_ready.emit(resolved_token_usage_payload)
-            if normal_operation_id is None:
-                ChatFlowBridgeMixin._emit_request_pending_changed(self, False)
-            if self._is_rerolling:
-                self._is_rerolling = False
-                self.reroll_state_changed.emit(False)
-            if tts_text:
-                print(f"[Bridge] tts_skipped tts_chars={_safe_text_length(tts_text)}")
-        
+            self.message_received.emit(text, emotion, thought)
+        ChatFlowBridgeMixin._emit_gesture_requested(self, gesture)
+        self.token_usage_ready.emit(resolved_token_usage_payload)
+        if normal_operation_id is None:
+            ChatFlowBridgeMixin._emit_request_pending_changed(self, False)
+        if self._is_rerolling:
+            self._is_rerolling = False
+            self.reroll_state_changed.emit(False)
+        if tts_text:
+            print(f"[Bridge] tts_skipped tts_chars={_safe_text_length(tts_text)}")
+
         # 자동 요약 확인
         self._check_auto_summarize()
-        if deferred_completion:
-            if self.pending_response:
-                return
-            ChatFlowBridgeMixin._finalize_pending_response_completion_if_any(self)
-            return
         try:
             ChatFlowBridgeMixin._finalize_completed_runtime_items(
                 self,
@@ -1795,25 +1792,24 @@ class ChatFlowBridgeMixin:
         if errors:
             raise errors[0]
 
-    def _finalize_pending_response_completion_if_any(self):
-        """TTS 보류 응답이 실제로 표시된 뒤 예약 완료 처리를 수행한다."""
-        payload = getattr(self, "_pending_response_completion", None)
+    def _finalize_pending_response_completion_if_any(self, completion):
+        """표시를 마친 현재 응답에 한해 예약과 작업을 완료한다."""
+        if completion is None:
+            return
         audio_bridge = getattr(self, "_companion_audio", None)
-        if audio_bridge is not None and audio_bridge.holds_completion(payload):
+        held = audio_bridge is not None and audio_bridge.holds_completion(completion)
+        if not self.reply_delivery.finish(completion, held=held):
             return
-        self._pending_response_completion = None
-        if not isinstance(payload, dict):
-            return
-        operation_id = payload.get("normal_operation_id")
+        operation_id = completion.normal_operation_id
         try:
-            request_ref = payload.get("request_ref")
+            request_ref = completion.request_ref
             is_current = getattr(self, "_companion_request_is_current", None)
             if request_ref is not None and callable(is_current) and not is_current(request_ref):
                 return
             ChatFlowBridgeMixin._finalize_completed_runtime_items(
                 self,
-                str(payload.get("promise_id", "") or "").strip(),
-                str(payload.get("proactive_id", "") or "").strip(),
+                completion.promise_id,
+                completion.proactive_id,
                 drain_queues=type(operation_id) is not int,
             )
         finally:

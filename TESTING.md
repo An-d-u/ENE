@@ -92,6 +92,9 @@ python -m ruff check . --select E9,F63,F7,F82
   - 모델 입 파라미터 자동 감지, override merge, 잘못된 프로파일 폴백 검증
 - `tests/test_bridge_tts_streaming.py`
   - 스트리밍 TTS에서 메시지 표시, 오디오 시작, 립싱크 시작 시점 동기화와 `mouth_pose` 생성 검증
+- `tests/test_pending_reply_delivery.py`, `tests/test_bridge_reply_lifecycle.py`, `tests/test_companion_tts_routing.py`
+  - 보류한 자막과 완료 정보는 [PendingReplyDelivery](src/core/reply_delivery.py)가 소유한다. 자막을 꺼내면 한 번만 표시할 수 있으며, 휴대폰 재생 중에는 완료를 별도로 보류할 수 있다.
+  - 표시 신호 처리 중 다음 응답이 등록되거나 이전 워커의 오류·재생 종료가 늦게 도착해도 새 응답을 표시·완료·취소하지 않는지 검증한다.
 - `tests/test_chat_ui_assets.py`
   - 제스처와 쓰다듬기의 우선순위, 발화 중 입 모양과 발화 종료 후 모델 출력 검증
 - `tests/test_chat_attachment_assets.py`

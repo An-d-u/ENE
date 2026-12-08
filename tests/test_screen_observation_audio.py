@@ -82,7 +82,7 @@ def test_user_interrupts_observation_phone_stream_before_normal_admission(routed
     jobs[0].stream_chunk_ready.emit(b"\0\0" * 1200, [])
     jobs[0].stream_finished.emit()
     bridge.submit_extension(context, wire(offer.ref, "audio_finished", played_frames=2400))
-    assert bridge.pending_response and not played
+    assert bridge.reply_delivery.awaiting_display and not played
     raw = wav()
     jobs[1].ready(raw)
     assert played == [raw] and bridge.life_record_state.phase == "idle"
@@ -126,7 +126,7 @@ def test_slow_observation_worker_drains_without_holding_user_reply(routed_bridge
         assert old in app._collect_shutdown_workers(bridge)
         old.tts_ready.emit(wav(), [])
         old.error_occurred.emit("synthetic_error")
-        assert bridge.pending_response and not played
+        assert bridge.reply_delivery.awaiting_display and not played
         raw = wav()
         jobs[0].ready(raw)
         assert played == [raw] and bridge.life_record_state.phase == "idle"

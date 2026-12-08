@@ -94,9 +94,23 @@ def routed_bridge(request, monkeypatch):
     return bridge, context, jobs, transfers, played
 
 
-def start_reply(bridge):
+def test_old_audio_release_cannot_finish_replacement_with_same_request(routed_bridge):
+    bridge, _, jobs, _, _ = routed_bridge
+    start_reply(bridge)
+    old_intent = jobs[0].companion_audio_intent
+    old = bridge.reply_delivery.completion
+    replacement = bridge.reply_delivery.register(
+        "새 합성 자막", "normal", normal_operation_id=old.normal_operation_id, request_ref=old.request_ref,
+    )
+    bridge.reply_delivery.take_for_display()
+    bridge._companion_audio._release(old_intent)
+    assert bridge.reply_delivery.completion is replacement
+
+
+def start_reply(bridge, *, file_result=False):
     result = bridge.submit_chat_request("가상 정육면체의 배치를 설명합니다.")
     assert result.state == "accepted"
+    bridge.worker.companion_file_result = file_result
     bridge.worker.reply(
         "가상 도형 두 개를 나란히 놓았습니다.", spoken="가상의 음성 안내입니다."
     )
@@ -109,9 +123,7 @@ def test_manual_phone_wave_failure_stays_silent(routed_bridge, failure):
     bridge.tts_output_target = "phone"
     if failure == "unavailable":
         bridge._companion_audio.disconnected()
-    start_reply(bridge)
-    if failure == "private":
-        bridge._companion_audio.bind_worker(jobs[0], dict(bridge._pending_response_completion, companion_file_result=True))
+    start_reply(bridge, file_result=failure == "private")
     jobs[0].ready(b"synthetic-unsupported-audio" if failure == "unsupported" else wav())
     if failure == "rejected":
         offer = next(item for item in transfers if item.kind == "offer")
@@ -380,7 +392,7 @@ def stream_reply(routed_bridge, *, published):
         bridge.chat_state.public_assistant_ids[result.request_ref.key] = (
             event.message.id
         )
-        bridge.pending_response = None
+        bridge.reply_delivery.take_for_display()
     jobs[0].stream_format_ready.emit(24000, 1, 2)
     return result
 
@@ -569,9 +581,7 @@ def test_browser_and_disabled_tts_do_not_offer_phone(routed_bridge, monkeypatch)
 
 def test_private_file_result_cannot_offer_its_audio(routed_bridge):
     bridge, _, jobs, transfers, played = routed_bridge
-    start_reply(bridge)
-    payload = dict(bridge._pending_response_completion, companion_file_result=True)
-    bridge._companion_audio.bind_worker(jobs[0], payload)
+    start_reply(bridge, file_result=True)
     raw = wav()
     jobs[0].ready(raw)
     assert played == [raw] and not any(item.kind == "offer" for item in transfers)

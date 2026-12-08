@@ -109,8 +109,6 @@ class _ResponseReadyBridge:
         self.enable_tts = False
         self.tts_client = None
         self.audio_player = None
-        self.pending_response = None
-        self.pending_token_usage_payload = ""
         self._is_rerolling = False
         self.request_pending_changed = _DummySignal()
         self.request_pending_stage_changed = _DummySignal()
