@@ -599,8 +599,9 @@ def test_provider_summarizes_only_supplied_turns(monkeypatch, wire):
     assert generate.call_args.kwargs == {"request_kind": LLMRequestKind.SUMMARY, "include_sub_prompt": False}
 
 
-def test_provider_summarize_conversation_accepts_loaded_topic_memory_context(monkeypatch):
-    client = make_http_client("openai_chat")
+@pytest.mark.parametrize("wire", HTTP_WIRES)
+def test_provider_summarize_conversation_accepts_loaded_topic_memory_context(monkeypatch, wire):
+    client = make_http_client(wire)
     generate = Mock(return_value=SUMMARY_OUTPUT)
     monkeypatch.setattr(client, "_request_one_shot_raw", generate)
     topic = ("- keyword: Project Lambda\n  subject: rollout status\n  type: status_flow\n"
@@ -795,14 +796,15 @@ def test_repair_is_historyless_and_uses_frozen_turn_context(monkeypatch):
     assert client.get_last_response_delivery_metadata().repair_performed is True
 
 
-def test_memory_path_commits_original_user_message_only(monkeypatch):
-    client = _build_task10_mistral_client()
+@pytest.mark.parametrize("wire", HTTP_WIRES)
+def test_memory_path_commits_original_user_message_only(monkeypatch, wire):
+    client = make_http_client(wire, structured=True)
 
     monkeypatch.setattr(client, "_build_memory_context", AsyncMock(return_value="Synthetic memory context."))
     records = install_client_request_sequence(
         monkeypatch,
         client,
-        "_request_openai",
+        HTTP_WIRES[wire][1],
         [native_final_reply("Visible memory reply.")],
     )
 
@@ -814,7 +816,14 @@ def test_memory_path_commits_original_user_message_only(monkeypatch):
     )
 
     assert payload[0] == "Visible memory reply."
-    assert records[0].context.user_content != "Original synthetic user message."
+    request, = records
+    content = request.context.user_content
+    if wire == "anthropic":
+        block, = content
+        assert block["type"] == "text"
+        content = block["text"]
+    assert "Synthetic memory context." in content
+    assert "Original synthetic user message." in content
     assert client.get_conversation_history() == [
         {"role": "user", "content": "Original synthetic user message."},
         {"role": "assistant", "content": "Visible memory reply."},

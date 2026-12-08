@@ -296,40 +296,6 @@ class AnthropicClient(_ScreenClientMixin):
         text_parts = [p.get("text", "") for p in data.get("content", []) if p.get("type") == "text"]
         return "\n".join(text_parts).strip()
 
-    async def send_message_with_memory(
-        self,
-        message: str,
-        memory_search_text: str | None = None,
-        latest_user_message: str | None = None,
-        recent_memory_context: str | None = None,
-        head_pat_count_before_message: int | None = None,
-        progress_callback=None,
-        include_life_record_context: bool = False,
-        *,
-        recent_memory_messages: list[dict] | None = None,
-        memory_request_id: str | None = None,
-        mood_event_context: Mapping[str, str] | None = None,
-        request_device: str | None = None,
-    ) -> LLM_RESPONSE_TUPLE:
-        enhanced, turn = await self._build_searchable_message(
-            message,
-            memory_search_text=memory_search_text,
-            latest_user_message=latest_user_message,
-            recent_memory_context=recent_memory_context,
-            recent_memory_messages=recent_memory_messages,
-            memory_request_id=memory_request_id,
-            head_pat_count_before_message=head_pat_count_before_message,
-            include_life_record_context=include_life_record_context,
-            progress_callback=progress_callback,
-        )
-        return self.send_message(
-            enhanced,
-            history_user_content=message,
-            **({"_web_search": turn} if turn else {}),
-            **({"request_device": request_device} if request_device is not None else {}),
-            mood_event_context=mood_event_context,
-        )
-
     async def send_message_with_images(
         self,
         message: str,
@@ -415,14 +381,4 @@ class AnthropicClient(_ScreenClientMixin):
             provider_format=self.wire_format,
             web_search=_web_search,
             mood_event_context=mood_event_context,
-        )
-
-    async def summarize_conversation(
-        self,
-        messages: list,
-        loaded_topic_memory_context: str = "",
-    ) -> tuple[str, list[str], list[str], dict, list]:
-        return self._summarize_conversation_from_messages(
-            messages,
-            loaded_topic_memory_context=loaded_topic_memory_context,
         )
