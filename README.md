@@ -105,7 +105,7 @@ ENE launches as a PyQt6 desktop app with a system tray icon. Right-click the tra
 2. Select your LLM provider, model, and API key.
 3. Choose your own Live2D `.model3.json` file (and verify its expression names), or switch to **Image Avatar Mode**.
 4. Fill in the **User Profile** and **ENE Profile** fields so responses feel grounded from the start.
-5. Configure **Voyage** embeddings if you want the most reliably tested memory retrieval setup.
+5. Configure **Google Gemini (`gemini-embedding-2`)** for memory embeddings.
 6. Confirm text chat works cleanly first, then enable and tune TTS.
 7. Enable **Obsidian CLI** integration only if you want ENE to read and update local notes.
 
@@ -117,7 +117,7 @@ If you want a practical starting point that balances chat quality, stable memory
 | :--- | :--- | :--- |
 | **Main LLM** | `Google Gemini` | Start with the default Gemini model after entering your API key |
 | **TTS** | `GPT-SoVITS HTTP` | Best for character-like speech; start your GPT-SoVITS server before testing |
-| **Embeddings** | `Voyage` | Most thoroughly tested provider for ENE's memory embedding workflow |
+| **Embeddings** | `Google Gemini` (`gemini-embedding-2`) | Recommended embedding model for ENE's memory retrieval workflow |
 
 > [!TIP]
 > UI locales are included for **English**, **Korean**, and **Japanese**. Prompt language, response language, and spoken TTS language depend on your chosen provider, prompt files, and model configuration.
