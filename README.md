@@ -1,39 +1,42 @@
-# <p align="center"><img src="assets/icons/tray_icon.png" alt="ENE icon" width="96" /></p>
+<p align="center">
+  <img src="assets/icons/tray_icon.png" alt="ENE icon" width="96" />
+</p>
 
 <h1 align="center">ENE</h1>
 
-> Source-only distribution: Prebuilt APKs, Windows ZIPs, Cubism Core, and model files are not included. Follow the [Core setup and local build guide](docs/source-only-build.md) before running or building ENE.
-
 <p align="center">
-  A memory-aware AI desktop companion with a Live2D presence.
+  <strong>A desktop AI companion with Live2D presence, long-term memory, and screen awareness.</strong>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.ko.md">한국어</a> |
+  <a href="README.md">English</a> ·
+  <a href="README.ko.md">한국어</a> ·
   <a href="README.ja.md">日本語</a>
 </p>
 
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" />
   <img alt="PyQt6" src="https://img.shields.io/badge/PyQt6-Desktop-41CD52?logo=qt&logoColor=white" />
-  <img alt="Live2D" src="https://img.shields.io/badge/Live2D-Overlay-FF6B81" />
-  <img alt="Coverage" src="https://img.shields.io/badge/coverage%20gate-80%25-1f883d" />
+  <img alt="Avatar" src="https://img.shields.io/badge/Avatar-Live2D%20%26%20Image-FF6B81" />
+  <img alt="UI Languages" src="https://img.shields.io/badge/UI-EN%20%7C%20KO%20%7C%20JA-6E56CF" />
+  <img alt="Coverage Gate" src="https://img.shields.io/badge/coverage%20gate-80%25-1f883d" />
   <img alt="Status" src="https://img.shields.io/badge/status-active%20development-1f883d" />
 </p>
 
-ENE is a desktop AI partner that stays with you on your workspace. It combines a Live2D overlay, long-term memory, personalized prompts, voice output, notes, goals, promises, mood state, and proactive context into one companion-style desktop app.
-
-It is not meant to be a generic chat window. ENE is built around presence: a character on your desktop that remembers useful context, reacts through expressions and motion, speaks when configured, and helps with daily workflows such as notes, reminders, diary entries, and follow-up conversations.
-
-> [!NOTE]
-> ENE is a personal project under active development. It is usable, but it has not been hardened across many machines or provider setups yet.
+<p align="center">
+  <a href="#preview">Preview</a> •
+  <a href="#why-ene">Why ENE</a> •
+  <a href="#features-at-a-glance">Features</a> •
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#feature--setup-guides">Guides</a> •
+  <a href="#documentation">Docs</a> •
+  <a href="#development--local-build">Development</a>
+</p>
 
 > [!IMPORTANT]
-> The memory embedding workflow has been tested most reliably with Voyage. Other providers may be added or improved later.
+> **Source-only distribution:** Prebuilt APKs, Windows ZIPs, Cubism Core, and Live2D model files are not included in this repository. Follow the [Core setup and local build guide](docs/en/source-only-build.md) before running or building ENE.
 
-> [!TIP]
-> If you want a practical default setup, the currently recommended combination is `Google Gemini` for the main LLM and `GPT-SoVITS HTTP` for TTS.
+---
 
 ## Preview
 
@@ -41,54 +44,44 @@ It is not meant to be a generic chat window. ENE is built around presence: a cha
 | :---: | :---: |
 | ![ENE desktop preview](docs/screenshots/ene-desktop-preview.png) | ![ENE desktop preview 2](docs/screenshots/ene-desktop-preview-2.png) |
 
-## What ENE Can Do
+---
 
-- Show a persistent Live2D companion overlay with tray-based desktop app behavior.
-- Chat through the on-screen interface with personality, prompt, memory, profile, and mood context.
-- Use image and document attachments as part of a conversation.
-- Store long-term memory with summaries, facts, metadata, and retrieval context.
-- Maintain user and ENE profile information so conversations can become more personal over time.
-- Track ENE mood state across multiple axes and reflect that state in tone, expression guidance, and UI feedback.
-- Track ENE goals with short-term and long-term goal state.
-- Remember conversational promises and bring them back as scheduled follow-up prompts.
-- Save diary-style entries with `/diary`.
-- Run note workflows with `/note`, including Obsidian-oriented planning and execution when configured.
-- Browse checked Obsidian files and include selected context in prompts.
-- Extract calendar-like events and conversation activity signals.
-- Use TTS providers, browser speech, streaming TTS, push-to-talk interruption, and model-aware lip-sync.
-- Leave a quiet chat greeting after inactivity. Away greetings use no screen capture.
-- On Windows, open **Share** from the chat input or overlay to choose a window. Enable screen questions, proactive observations, or both. Voice questions use the frame from the end of recording. The panel shows the receiving model and its location. Stop sharing to end both modes.
-- Configure model, prompt, profile, TTS, theme, hotkeys, memory, Obsidian, goals, and behavior from the settings window.
+## Why ENE?
 
-## Current Status
+ENE is not a generic chat window—it is built around **presence**. It lives on your desktop as an expressive Live2D or image companion that remembers your conversations over time, understands what is on your screen when invited, speaks with lip-synced voice output, and fits naturally into daily workflows like journaling, Obsidian notes, and mobile companion chats.
 
-ENE is in active development with a practical local workflow:
+- **Expressive Desktop Presence** — Always-on Live2D overlay with pose-driven conversation motion, emotion-linked gestures, and model-aware lip-sync, plus a lightweight **Image Avatar Mode** for custom art or generated character sets.
+- **Memory & Continuity** — Multi-layered long-term memory (summaries, topic clues, experience recall, user/ENE profiles), multi-axis mood state, short/long-term goals, scheduled promise follow-ups, **Life Records** between sessions, and conversation calendar statistics (**Time Together**).
+- **Shared Visual Context (PC & Mobile)** — Share specific windows or multiple monitors on Windows for on-demand screen questions or periodic proactive observations, with inspectable scene summaries—and extend the same experience to the paired Android companion app (`ENE_APP`) with camera sharing.
+- **Flexible Providers & Markdown Prompts** — Mix and match LLM, TTS, and embedding providers, enable automatic web search, run `/diary` and `/note` (Obsidian CLI) workflows, and customize ENE's personality through plain Markdown files without touching Python code.
 
-- Model files are not included. Provide your own model that you have permission to use.
-- User-selected model paths are preserved after restart.
-- Image avatar mode is now available alongside Live2D mode, including emotion-based image switching and per-image placement controls.
-- ENE can keep goal state through `ene_goals.json`, so companion behavior can reflect short-term and long-term goal context.
-- LLM provider creation is split into provider-specific modules behind a compatibility facade.
-- App startup responsibilities are separated into focused bootstrap modules.
-- Large bridge responsibilities are being moved into smaller bridge mixins and service boundaries for better reliability.
-- CI runs on Linux and Windows with Python 3.11.
-- The selected CI coverage gate is currently `80%`.
+> [!NOTE]
+> ENE is an actively developed personal open-source project. It is used daily in a local Windows workflow, while onboarding, packaged releases, and cross-environment testing continue to evolve.
 
-The project is still improving in first-run onboarding, packaged releases, settings import/export, and public documentation.
+---
 
-## Supported Languages
+## Features at a Glance
 
-The application UI includes locale files for:
+| Area | Highlights |
+| :--- | :--- |
+| **Avatar & Presence** | Tray-based PyQt6 desktop overlay, Live2D pose-driven conversation motion & emotion gestures, model-aware viseme lip-sync, Image Avatar mode with per-emotion placement |
+| **Memory & State** | Long-term memory summaries & facts, topic memory (`knowledge_map.json`), past experience recall, user & ENE profiles, multi-axis mood engine, short/long-term goals (`ene_goals.json`), promise follow-ups, Life Records, **Memory Manager → Time Together** stats |
+| **Screen & Camera Awareness** | Windows multi-monitor or single-window sharing, screen questions (text & voice), proactive observation with configurable intervals, inspectable **Seen Scene** summaries, lock/UAC/sleep protection, paired Android camera sharing |
+| **Voice (TTS & STT)** | `GPT-SoVITS HTTP` (with streaming), `Genie-TTS HTTP`, `Fish Audio`, `OpenAI Audio Speech` / OpenAI-compatible, `ElevenLabs`, browser TTS, push-to-talk (PTT) with TTS interruption |
+| **Daily Workflows** | Image & document attachments, automatic local web search, `/diary` journaling, `/note` plan-and-execute workflows, Obsidian CLI integration with checked-file context, calendar event extraction, quiet away greetings (no screen capture) |
+| **Providers & Companion** | LLM support for `Google Gemini`, `OpenAI`, `Anthropic Claude`, `OpenRouter`, `DeepSeek`, `Ollama`, and `Custom API`; UI locales in **English**, **Korean**, and **Japanese**; paired mobile companion (`ENE_APP`) sync |
 
-- English
-- Korean
-- Japanese
-
-Prompt language, visible response language, and TTS language can still depend on your provider, prompt settings, and model behavior.
+---
 
 ## Quick Start
 
-### 1. Create a virtual environment
+### Prerequisites
+
+- **Python 3.11+** (Windows recommended for full desktop overlay and screen-sharing features)
+- **Cubism Core for Web** (required for Live2D mode) — install manually via [docs/en/source-only-build.md](docs/en/source-only-build.md)
+- **Your own Live2D model** (`.model3.json`) or an **emotion image folder** for Image Avatar mode
+
+### 1. Create a virtual environment and install dependencies
 
 ```powershell
 python -m venv venv
@@ -104,210 +97,257 @@ pip install -r requirements-dev.txt
 python main.py
 ```
 
-ENE starts as a PyQt desktop app with tray behavior. Right-click the tray icon to open the settings window.
+ENE launches as a PyQt6 desktop app with a system tray icon. Right-click the tray icon to open **Settings**.
 
-### 3. Configure providers and keys
+### 3. Recommended First-Time Setup
 
-ENE stores user-editable runtime files in the user data directory:
+1. Launch ENE with `python main.py` and open **Settings** from the tray icon.
+2. Select your LLM provider, model, and API key.
+3. Choose your own Live2D `.model3.json` file (and verify its expression names), or switch to **Image Avatar Mode**.
+4. Fill in the **User Profile** and **ENE Profile** fields so responses feel grounded from the start.
+5. Configure **Voyage** embeddings if you want the most reliably tested memory retrieval setup.
+6. Confirm text chat works cleanly first, then enable and tune TTS.
+7. Enable **Obsidian CLI** integration only if you want ENE to read and update local notes.
 
-- Windows: `%AppData%/ENE`
+### Recommended Baseline Stack
 
-Common files:
+If you want a practical starting point that balances chat quality, stable memory retrieval, and expressive character voice:
 
-- `config.json` - runtime settings and feature toggles
-- `api_keys.json` - provider keys and other secrets
-- `memory.json` - long-term memory storage
-- `user_profile.json` - user profile facts
-- `ene_goals.json` - ENE goal state
-- `calendar.json`, `mood_state.json`, `obs_config.json` - supporting state
-- `prompts/*.md` - editable prompt files
+| Role | Recommended Provider | Notes |
+| :--- | :--- | :--- |
+| **Main LLM** | `Google Gemini` | Start with the default Gemini model after entering your API key |
+| **TTS** | `GPT-SoVITS HTTP` | Best for character-like speech; start your GPT-SoVITS server before testing |
+| **Embeddings** | `Voyage` | Most thoroughly tested provider for ENE's memory embedding workflow |
 
-> [!WARNING]
-> Keep real secrets in `api_keys.json`. Do not commit personal API keys, private model assets, memory files, or profile files.
+> [!TIP]
+> UI locales are included for **English**, **Korean**, and **Japanese**. Prompt language, response language, and spoken TTS language depend on your chosen provider, prompt files, and model configuration.
 
-## Recommended First-Time Setup
+---
 
-1. Launch ENE with `python main.py`.
-2. Open the settings window from the tray icon.
-3. Select your LLM provider, model, and API key.
-4. Select the `.model3.json` file for your own model.
-5. Check expression names for your selected Live2D model.
-6. Fill in user profile and ENE profile settings.
-7. Configure Voyage embeddings if you want the most reliable memory setup.
-8. Enable and tune TTS only after text chat is working.
-9. Enable Obsidian CLI integration only if you want ENE to work with local notes.
+## Feature & Setup Guides
 
-## Life Records
+Click any section below to expand detailed setup steps, controls, and troubleshooting.
 
-Life records can describe what ENE did in a text-based world between the end of a session containing an approved conversation summary and a later return. The feature is disabled by default. Enable it under `Settings → Behavior → Detection & logs → Life records`; the default minimum time after the session ends is 60 minutes and can be changed there.
+<details>
+<summary><strong>GPT-SoVITS Quick Setup, Streaming & Troubleshooting</strong></summary>
 
-Edit the freeform Markdown world under `Settings → Prompts → Life World`. The runtime file is `%AppData%/ENE/prompts/life_world.md`. If the world is intentionally empty, ENE skips generation and normal chat continues.
+GPT-SoVITS is usually the easiest way to give ENE a personal, character-like voice rather than a generic assistant tone.
 
-An approved, successfully saved summary makes its session eligible to create a time anchor, and automatic summaries also require review before they can be saved. The configured time and the virtual-life interval both start when that session ends. A life record can then be generated on the first normal message of a later run only if that run began with an empty chat and the configured time has elapsed. A normal message sent too early does not consume or move the anchor, but it closes the opportunity for that run; commands do not. Clearing the chat does not reopen it. A later session without a new approved summary also preserves the original unused anchor.
+**Setup Steps**
+1. Start your GPT-SoVITS HTTP server first.
+2. Open **Settings** from the ENE tray icon and go to the TTS section.
+3. Set the provider to `GPT-SoVITS HTTP`.
+4. Enter your server address in `API URL`.
+5. Set a valid reference audio file path in `Reference Audio Path` and its exact transcript in `Reference Text`.
+6. Confirm the reference language and target language, then save.
+7. Verify normal text chat and non-streaming speech playback before enabling extra options.
 
-ENE may make two sequential LLM calls on that first eligible message: one for the life record and one for the normal reply with the newest successful record as temporary context. Reported token usage combines both calls. The virtual-life interval may overlap with real conversations from later runs that did not save another approved summary, because those runs preserve the original session-end anchor. V1 does not automatically promote older app exits that predate this summary-anchor state. Incomplete claims created by the earlier summary-time implementation are reconciled during startup; existing saved records are not rewritten. Rerolling the reply does not regenerate the record.
+> For best results, use a short, clean reference audio clip whose transcript and language settings match the spoken sample exactly. If you want to match ENE's default companion feel quickly, Japanese is the easiest language to start with.
 
-Open `··· → Life records` to browse records by date. Past records are read-only; only the newest record can be regenerated, with the previous version retained if regeneration fails. Corrupt record data or a generation failure never blocks the normal chat reply.
+**Enabling Streaming Mode**
+- Enable `Use GPT-SoVITS streaming TTS` under `Voice settings → Voice output (TTS)` to start speaking earlier during replies.
+- Always confirm standard non-streaming playback is stable before turning on streaming.
 
-Back up these three user-owned files together before moving or restoring ENE data:
+**Common Issues**
+- **No speech at all**: Verify the GPT-SoVITS server is running, `API URL` is accurate, and the active TTS provider is set to `GPT-SoVITS HTTP`.
+- **Text chat works but ENE does not speak**: Check that TTS itself is enabled, not just the provider fields.
+- **Unstable or unnatural voice**: Reference audio, reference text, and language values do not match closely enough.
+- **Streaming cuts out or lags**: Disable streaming first to verify standard playback, then re-enable and compare.
+- **Weak voice quality**: Try a cleaner reference sample with an exact transcript and matching language settings.
+- **Voice works but does not sound like ENE**: Adjust the spoken style in `sub_prompt_body.md` and review TTS settings together.
 
+</details>
+
+<details>
+<summary><strong>Screen Sharing, Proactive Observation & Mobile Camera Sharing</strong></summary>
+
+**Windows Screen Sharing**
+- Open **⋯ → Screen Share** (top-right) to toggle **View screen when asking** and **Proactively speak on screen changes** independently.
+- Choose one or more monitors under the **Full Screen** tab (multiple selected monitors are stitched according to their desktop layout) or choose a single app window under the **Window** tab.
+- Voice questions capture the frame at the moment recording ends.
+- Any API-compatible vision/screen endpoint can attempt screen questions even if the model is new or its metadata cannot be queried.
+
+**Privacy, Lock Handling & Controls**
+- Capture and transmission pause automatically during Windows lock, UAC prompts, and sleep. After resume, sharing continues from fresh frames if the selected target is still valid; if a window closed, monitor layout changed, or the Windows session logged off/disconnected, select the target again.
+- While sharing is active, a small monitor icon appears in the top-left corner. Click it to inspect the shared target, active modes, receiving model, and whether it is local or remote. Click **Stop Sharing** to end both modes together.
+
+**Proactive Observation & Scene Summaries**
+- By default, proactive observation checks for visual changes every **30 seconds** and requests a model judgment at most once every **300 seconds (5 minutes)** when changes are detected. Adjust both values in PC **Settings → Behavior → Detection & logs → Speak proactively by watching screen** or mobile **⋯ → Screen observation settings** (changes sync to both).
+- Replies that include a scene summary display a **photo frame icon**. Click it to open the **Seen Scene** dialog and read the summary. Configure how many subsequent turns reference that summary in the same settings (default: **5 turns**; setting **0** still lets you open the summary on that reply).
+
+**Paired Android App (`ENE_APP`) Camera Sharing**
+- In the paired Android app, open **＋ → Camera Share** to select the front/rear lens and the same two modes.
+- PC questions use the selected PC screen, while mobile questions use the phone camera. Proactive observation follows whichever device asked most recently and stops if disabled on that device.
+
+</details>
+
+<details>
+<summary><strong>Live2D Conversation Motion (Pose-Driven Mode & Gestures)</strong></summary>
+
+Choose **Pose-driven** under PC **Settings → Model Settings → Response Motion → Movement Mode** (default is **Classic ENE**; previous gaze-first selections migrate to Pose-driven).
+
+- **Motion Presets**: Choose from `Default`, `Restrained`, `Lively`, or `Gentle`. In `Restrained`, nods become brief acknowledgments; in `Gentle`, head shakes become softer refusal motions.
+- **Emotion Motions on Expressions**: Enable **Add emotion motion to expressions** so head and body move with the active expression. Select a file under **Model Expressions** to inspect its **Linked emotion motion** (for example, `happy` defaults to **Auto (Joy)**). Assign a specific motion or **Expression only** and save; choosing **Auto** restores filename-based mapping. Mappings are saved per model.
+- **Adding Custom Expressions**: Drop `*.exp3.json` files into the `emotions` folder next to your model and click **Refresh** next to **Model Expressions**. Expressions without an automatic match show only the facial expression until you assign a motion.
+- **Intensity & Multi-Beat Gestures**: Adjust head and body intensity for both emotion motions and response gestures independently from **0% to 200%** (Pose-driven keeps body Z neutral). When **Use response gestures** is enabled, set **Max extra repeats for this model** from **0 to 3** (default `0` plays once; longer spoken replies replay up to the configured count at `100%`, `90%`, and `80%` intensity).
+- **Mobile Sync**: Updating PC ENE and `ENE_APP` together keeps the phone character synced with the current model's expression links, preset, intensity, and repeat count. Returning to the mobile screen restores the current expression and resumes emotion motions on the next reply.
+
+</details>
+
+<details>
+<summary><strong>Image Avatar Mode</strong></summary>
+
+Use **Image Avatar Mode** when you prefer static character art or generated images over a full Live2D rig.
+
+- Put emotion-named image files in a single folder and switch the avatar mode to `image` in **Settings**.
+- A `normal` image is required. Name files using English emotion keys such as `normal.png`, `happy.png`, `sad.png`, or `angry.webp` (supported extensions: `.png`, `.webp`, `.jpg`, `.jpeg`).
+- Registered emotion filenames are automatically fed into the internal prompt so the model selects only emotions present in your folder.
+- In **Settings**, preview each emotion image and independently tune `scale`, `x`, and `y` placement. During TTS playback, speaking is indicated with a gentle vertical bounce rather than mouth-swap frames.
+
+</details>
+
+<details>
+<summary><strong>Life Records (Between-Session Activity)</strong></summary>
+
+**Life Records** describe what ENE did in a text-based world while you were away. The feature is **disabled by default**—enable it under `Settings → Behavior → Detection & logs → Life records` (default minimum elapsed time: **60 minutes**).
+
+- Edit ENE's freeform Markdown world under `Settings → Prompts → Life World` (`%AppData%/ENE/prompts/life_world.md`). Leaving it intentionally empty skips generation while normal chat continues.
+- A session with a user-approved, saved conversation summary establishes a time anchor when that session ends (automatic summaries also require review before saving). On a later run that starts with an empty chat after the configured time elapses, the first normal message can generate a life record and inject it as temporary context for the normal reply (up to two sequential LLM calls, with combined token usage reported).
+- Sending a normal message too early preserves the unused anchor but closes that run's generation window; commands and chat clears do not consume or reopen it. Rerolling a reply does not regenerate the record, and generation or storage errors never block normal chat.
+- Browse saved records by date via `··· → Life records`. Past records are read-only; only the newest record can be regenerated (retaining the previous version if regeneration fails).
+
+**Backup these 3 files together** when moving or restoring ENE data:
 - `%AppData%/ENE/life_records.json`
 - `%AppData%/ENE/life_session_state.json`
 - `%AppData%/ENE/prompts/life_world.md`
 
-See [Life records: operation and recovery](docs/life_records.md) for storage, recovery, privacy, and release checks.
+See [docs/life_records.md](docs/life_records.md) (Korean) for full operation, recovery, and privacy details.
 
-## Recommended Provider Setup
+</details>
 
-If you want a simple starting point that fits ENE well, this is the recommended baseline:
+<details>
+<summary><strong>Voice (TTS / STT), Lip-Sync & Push-to-Talk</strong></summary>
 
-- `LLM provider`: `Google Gemini API`
-- `TTS provider`: `GPT-SoVITS HTTP`
-- `Embedding provider`: `Voyage`
+**Supported TTS Paths**
+- `GPT-SoVITS HTTP` (non-streaming & streaming)
+- `Genie-TTS HTTP`
+- `Fish Audio` — see [docs/fish-audio-tts.md](docs/fish-audio-tts.md) (Korean)
+- `OpenAI Audio Speech` & `OpenAI Compatible Audio Speech`
+- `ElevenLabs`
+- Browser speech synthesis
 
-This combination keeps setup relatively straightforward while still giving ENE strong general chat quality, stable memory behavior, and a more character-like spoken voice path.
+**Lip-Sync & Interruption**
+- ENE synchronizes visible text, audio playback, and Live2D mouth motion. Rich Live2D models use model-aware lip-sync profiles and viseme blending; simpler models fall back to standard mouth-open movement.
+- Push-to-talk (PTT) immediately interrupts active TTS playback so voice input never competes with ENE speaking.
+- Default PC max recording duration is **30 seconds** and can be customized from **1 to 300 seconds** via `stt_max_record_sec` in `%AppData%/ENE/config.json`. Mobile voice input respects the same setting up to **30 seconds**.
 
-For the LLM side, select `Google Gemini API` in the settings window, enter your Gemini API key, and start with the default Gemini model unless you already know you want something else.
+</details>
 
-For the TTS side, make sure your GPT-SoVITS server is already running before you test speech output inside ENE.
+<details>
+<summary><strong>Notes, Diary & Obsidian CLI Integration</strong></summary>
 
-## GPT-SoVITS Quick Setup
+ENE provides two note-oriented slash commands:
+- `/diary` — local diary-style writing and completion follow-up
+- `/note` — structured plan-and-execute note workflows
 
-GPT-SoVITS is a good fit for ENE when you want speech that feels more character-like and more personal than a generic default TTS voice. In practice, it is usually the easiest way to make ENE sound like a companion instead of a plain assistant.
+When **Obsidian CLI** integration is enabled, ENE can browse checked Obsidian files, include selected file context in prompts, and execute controlled note actions. See [docs/obsidian_cli_commands.md](docs/obsidian_cli_commands.md) (Korean) for the supported CLI command reference.
 
-If you want ENE to speak through GPT-SoVITS:
+</details>
 
-1. Start your GPT-SoVITS HTTP server first.
-2. Open ENE and go to the settings window from the tray icon.
-3. In the TTS section, set the provider to `GPT-SoVITS HTTP`.
-4. Fill in the server address in `API URL`.
-5. Set a valid reference voice file path in `Reference Audio Path`.
-6. Add the matching reference transcript in `Reference Text`.
-7. Confirm the reference language and target language values, then save your settings.
-8. Test normal text chat and basic speech playback first before turning on extra options.
+<details>
+<summary><strong>Prompt Files & User Data Directory (<code>%AppData%/ENE</code>)</strong></summary>
 
-For the best first result, use a short and clean reference audio sample with a transcript that matches the spoken content exactly. If the reference audio, transcript, or language settings do not match each other, speech quality usually drops very quickly.
+ENE stores user-editable configuration, state, and Markdown prompts in your local user data directory (`%AppData%/ENE` on Windows):
 
-If you want ENE's spoken replies to stay closer to the current default companion style, Japanese is still the easiest language to start with for GPT-SoVITS in this project.
+| Path | Purpose |
+| :--- | :--- |
+| `config.json` | Runtime settings, feature toggles, and model paths (preserved across restarts) |
+| `api_keys.json` | Provider API keys and secrets (never commit) |
+| `memory.json` | Long-term memory summaries, facts, and metadata |
+| `knowledge_map.json` | Keyword-based topic memory clues |
+| `user_profile.json` | Learned and user-edited profile facts |
+| `ene_goals.json` | ENE short-term and long-term goal state |
+| `calendar.json`, `mood_state.json`, `obs_config.json` | Calendar signals, mood axes, and Obsidian settings |
+| `life_records.json`, `life_session_state.json` | Life Records data and session anchor state |
+| `prompts/base_system_prompt.md` | ENE's core identity, relationship, and behavior |
+| `prompts/sub_prompt_body.md` | Speaking style and extra behavioral rules |
+| `prompts/emotion_guides.md` | Emotion keys and expression usage guidance |
+| `prompts/life_world.md` | Freeform Markdown world used by Life Records |
 
-### Enable Streaming Mode
+Normal chat assembles the base prompt, code-generated analysis/schedule/promise rules, runtime contract, sub-prompt body, and model-aware emotion guidance. `/note` planning uses a tighter, dedicated context.
 
-To enable streaming mode, turn on the `Use GPT-SoVITS streaming TTS` option under `Voice settings → Voice output (TTS)`.
+> [!WARNING]
+> Keep real secrets strictly in `api_keys.json`. Never commit personal API keys, private model assets, voice samples, memory files, profiles, or debug logs to public repositories.
 
-Streaming can make spoken replies feel more immediate because ENE can start speaking earlier instead of waiting for the full result first. It is useful when you want the companion to feel more responsive in back-and-forth conversation.
+</details>
 
-That said, it is still best to confirm that normal GPT-SoVITS playback works first before enabling streaming. Once the basic non-streaming path is stable, then turn on streaming and test again.
+---
 
-### Common GPT-SoVITS Setup Problems
+## Documentation
 
-- `No speech at all`: Usually the GPT-SoVITS server is not running, the `API URL` is wrong, or the selected TTS provider is not actually set to `GPT-SoVITS HTTP`.
-- `Speech sounds wrong or unstable`: The reference audio, reference transcript, and language settings often do not match each other closely enough.
-- `Text chat works but ENE does not speak`: Check that TTS itself is enabled, not only the provider settings.
-- `Streaming feels broken or delayed`: Turn streaming off first and verify that normal playback works. After that, re-enable streaming and test again.
-- `Voice quality is weak`: Try a cleaner reference audio sample, a more accurate transcript, and language values that match the sample exactly.
-- `The voice works but does not feel like ENE`: Adjust the spoken style through `sub_prompt_body.md`, then review the voice settings again.
+> [!NOTE]
+> The essential setup and local build guide is available in English, Korean, and Japanese. Additional operational references below are currently maintained in Korean.
 
-## Image Avatar Mode
+| Document | Language | Topic |
+| :--- | :---: | :--- |
+| [docs/en/source-only-build.md](docs/en/source-only-build.md) | EN / KO / JA | Cubism Core manual setup, hash verification, and PC / Android local builds |
+| [docs/life_records.md](docs/life_records.md) | Korean | Life Records operation, recovery, backup unit, and privacy checks |
+| [docs/debug-mode.md](docs/debug-mode.md) | Korean | Debug logging (`log/`) and redacted diagnostic bundle export |
+| [docs/fish-audio-tts.md](docs/fish-audio-tts.md) | Korean | Fish Audio TTS setup, storage, and error guide |
+| [docs/obsidian_cli_commands.md](docs/obsidian_cli_commands.md) | Korean | Obsidian CLI command reference for `/note` workflows |
+| [TESTING.md](TESTING.md) | Korean | Maintained test guide and focused regression groups |
 
-ENE can use image avatar mode in addition to Live2D models. Place multiple emotion images for the same character in a folder, then switch the avatar mode to `image` in the settings window to show a static-image companion. This is useful for generated-image workflows where keeping a character identical across a full Live2D asset set is difficult.
+---
 
-Prepare the image folder with emotion-based file names. A `normal` image is required, and file names should use English emotion keys such as `normal.png`, `happy.png`, `sad.png`, or `angry.webp`. Supported extensions are `.png`, `.webp`, `.jpg`, and `.jpeg`.
+## Development & Local Build
 
-Registered emotion file names are reflected in the available emotion list used by the internal prompt, so the model can be guided to choose only emotions that exist in the folder.
-
-In the settings window, you can choose the image folder, preview each emotion image, and independently adjust scale, x, and y placement for each image. During TTS playback, ENE expresses speaking with a gentle vertical bounce instead of swapping mouth-open and mouth-closed images.
-
-## Prompt Files
-
-ENE uses Markdown prompt files so character behavior can be edited without changing Python code.
-
-Default location:
-
-- Windows: `%AppData%/ENE/prompts`
-
-Core files:
-
-- `base_system_prompt.md` - ENE's identity, relationship, and core behavior
-- `sub_prompt_body.md` - speaking style and extra behavior rules
-- `emotion_guides.md` - emotion keys and usage guidance
-
-Normal chat prompt assembly uses the base prompt, code-generated analysis/schedule/promise rules, generated runtime contract, sub-prompt body, and model-aware emotion guidance. `/note` planning uses a more constrained context and does not follow the normal sub-prompt path in the same way.
-
-## Voice, TTS, and Lip-Sync
-
-ENE supports several voice paths:
-
-- HTTP TTS providers such as GPT-SoVITS-style endpoints
-- OpenAI-compatible audio speech
-- ElevenLabs
-- browser speech synthesis
-- streaming TTS where supported
-
-The app can synchronize visible responses, audio playback, and Live2D mouth movement. For models with richer mouth parameters, ENE can use model-aware lip-sync profiles and viseme blending. For simpler models, it falls back to basic mouth-open behavior.
-
-Push-to-talk can interrupt active TTS playback so voice input does not compete with ENE speaking.
-
-## Notes and Obsidian
-
-ENE includes two note-oriented command paths:
-
-- `/diary` for diary-style local writing
-- `/note` for plan-and-execute note workflows
-
-When Obsidian CLI integration is enabled, ENE can inspect checked files, include selected context in prompts, and run controlled note operations through the configured workflow.
-
-## Project Structure
+### Project Structure
 
 ```text
 main.py                     PyQt entry point and runtime preload
-src/core/app.py             application composition
-src/core/app_*_bootstrap.py app startup helpers for LLM, memory, TTS, profile
+src/core/app.py             Application composition
+src/core/app_*_bootstrap.py Startup helpers for LLM, memory, TTS, and profile
 src/core/bridge.py          QWebChannel bridge facade
-src/core/bridge_mixins/     bridge feature areas
-src/ai/                     LLM clients, memory, prompts, profiles, goals, mood
-src/ui/                     settings dialogs and desktop UI helpers
-assets/web/                 Live2D web runtime
-assets/live2d_models/       local-only model directory (model files not included)
-scripts/                    setup and release scripts
-tests/                      regression and unit tests
+src/core/bridge_mixins/     Focused bridge feature mixins
+src/ai/                     LLM/TTS clients, memory, web search, prompts, goals, mood
+src/ui/                     Settings dialogs and desktop UI helpers
+assets/web/                 Live2D web runtime (Cubism Core excluded)
+assets/live2d_models/       Local-only model directory (model files not included)
+scripts/                    Setup and Windows release build scripts
+tools/                      Companion character export and validation tools
+tests/                      Unit and regression test suite
 ```
 
-The current architecture keeps `app.py` close to composition code and moves startup responsibilities into focused bootstrap modules. `WebBridge` still acts as the QWebChannel integration point, while feature behavior is split across bridge mixins and service modules.
+### Lint, Tests & Coverage
 
-## Development
-
-Install development dependencies:
+CI runs on **Linux** and **Windows** with **Python 3.11**, enforcing an **80%** coverage gate on `src`.
 
 ```powershell
 pip install -r requirements-dev.txt
-```
 
-Run the fast syntax/lint gate:
-
-```powershell
+# Fast syntax / static check
 python -m ruff check . --select E9,F63,F7,F82
-```
 
-Run the CI-style coverage gate:
-
-```powershell
+# CI-style coverage gate
 python -m coverage run --source=src -m pytest -q
 python -m coverage report --show-missing --skip-empty --precision=6 --fail-under=80
 ```
 
-See [TESTING.md](TESTING.md) for the maintained test guide and focused regression groups.
+See [TESTING.md](TESTING.md) (Korean) for focused test groups and verification workflows.
 
-## Web Runtime Assets
+### Debug Logging
 
-The repository includes the web runtime source and libraries, but not Cubism Core. Install Core manually by following the [Core setup guide](docs/source-only-build.md). The command below prepares only the two redistributable libraries; it does not download Core.
+For troubleshooting, enable `Settings → Behavior → Detection & logs → Debug → Save debug logs` (off by default). ENE writes prompt payloads, LLM/TTS models, latency, and raw errors to `log/` inside the ENE run directory. Because logs may contain conversations and personal data, use the built-in redacted diagnostic export when sharing issues—see [docs/debug-mode.md](docs/debug-mode.md) (Korean).
+
+### Web Runtime Assets & Portable Windows Build
+
+The repository includes the web runtime source and redistributable libraries, **not** Cubism Core. Follow [docs/en/source-only-build.md](docs/en/source-only-build.md) to install Core manually. The command below prepares only the two redistributable libraries and does not download Core:
 
 ```powershell
 python scripts/setup_web_libs.py
 ```
 
-## Windows Release Build
-
-Build a portable Windows release locally:
+Build a portable Windows release locally (includes `ENE.exe`, `assets/icons`, and `assets/web` under `release/`):
 
 ```powershell
 python -m pip install --upgrade pip
@@ -315,24 +355,22 @@ pip install -r requirements-dev.txt
 python scripts/build_windows_release.py --version v0.1.0
 ```
 
-The build creates a zip under `release/` containing `ENE.exe` and bundled runtime files.
+> [!CAUTION]
+> The generated ZIP is for **local use only**. Never upload Cubism Core, SDK archives, model files, personal audio, API keys, conversations, settings, or compiled binaries to public repositories or releases.
 
-Assets included in local builds:
-
-- `assets/icons`
-- `assets/web`
-
-The generated ZIP is for local use only. Do not upload Core, SDK archives, model files, personal audio, API keys, conversations, settings, or compiled binaries to public repositories or releases.
+---
 
 ## Roadmap
 
 - Improve first-run onboarding and setup validation.
 - Polish packaged desktop releases.
 - Add import/export for settings, prompts, profiles, and memory.
-- Improve memory controls and eventually move Memory 2.0 storage from JSON to SQLite.
-- Improve expression selection and proactive conversation timing.
-- Add richer provider setup guidance.
-- Continue reducing large bridge/runtime surfaces only where it improves reliability.
+- Improve memory controls and migrate Memory 2.0 storage from JSON to SQLite.
+- Refine expression selection and proactive conversation timing.
+- Expand provider setup guidance.
+- Continue trimming large bridge/runtime surfaces where it improves reliability.
+
+---
 
 ## Third-Party Licenses
 

@@ -1,5 +1,7 @@
 # 소스 공개와 로컬 빌드
 
+[English](en/source-only-build.md) · [한국어](source-only-build.md) · [日本語](ja/source-only-build.md)
+
 공개 저장소는 자체 소스, 재배포 가능한 라이브러리·라이선스 고지와 빌드 안내를 제공한다. 완성 APK·Windows ZIP·Cubism Core·SDK 압축파일·모델 데이터는 제공하지 않는다. 기존 로컬 파일을 삭제할 필요는 없다.
 
 Core 분리는 출시 허가나 라이선스 면제를 뜻하지 않는다. ENE는 사용자가 모델을 추가할 수 있는 확장성 앱에 해당할 가능성을 전제로 하며, [공식 확장성 앱 정책](https://www.live2d.com/en/sdk/license/expandable/)에 따른 별도 확인이 필요하다.
