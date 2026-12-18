@@ -173,6 +173,8 @@ class OpenAIEmbeddingGenerator:
 class GeminiEmbeddingGenerator:
     """Google Gemini Embeddings API를 사용하는 임베딩 생성기."""
 
+    supports_parallel_retrieval = True
+
     def __init__(
         self,
         api_key: str,

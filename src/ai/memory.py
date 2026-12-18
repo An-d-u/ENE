@@ -3,6 +3,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -84,6 +86,10 @@ class MemoryActivationResult:
     direct_match_score: float = 0.0
 
 
+class MemorySearchChanged(RuntimeError):
+    """임베딩 대기 중 생성기 또는 검색 대상 원본이 변경됐다."""
+
+
 class RequestEmbeddingCache:
     """요청 하나에서 같은 제공자·모델·용도의 입력만 재사용한다."""
 
@@ -91,14 +97,38 @@ class RequestEmbeddingCache:
         self.values = {}
         self.hits = 0
         self.misses = 0
+        self.prefetch_query = ""
+        self._prepared = {}
+        self._failed = set()
+
+    @staticmethod
+    def _key(generator, text, purpose="query"):
+        return (getattr(generator, "provider", ""), getattr(generator, "model", ""), purpose, text)
+
+    def pending_queries(self, generator, recent):
+        texts = dict.fromkeys((recent, self.prefetch_query))
+        known = self.values.keys() | self._prepared.keys() | self._failed
+        return [text for text in texts if text and self._key(generator, text) not in known]
+
+    def prepare(self, generator, text, vector):
+        # 사용 시점에만 misses를 집계하고, 실패한 질의도 같은 요청에서 다시 보내지 않는다.
+        self._prepared[self._key(generator, text)] = vector
 
     async def embed(self, generator, text, purpose="query"):
-        key = (getattr(generator, "provider", ""), getattr(generator, "model", ""), purpose, text)
+        key = self._key(generator, text, purpose)
         if key in self.values:
             self.hits += 1
             return self.values[key]
+        if key in self._failed:
+            raise RuntimeError("병렬 질의 임베딩 실패")
         self.misses += 1
-        value = await generator.embed(text)
+        if key in self._prepared:
+            value = self._prepared.pop(key)
+            if value is None:
+                self._failed.add(key)
+                raise RuntimeError("병렬 질의 임베딩 실패")
+        else:
+            value = await generator.embed(text)
         self.values[key] = value
         return value
 
@@ -1034,6 +1064,15 @@ class MemoryManager:
                                    else await self.embedding_generator.embed(normalized_query))
             except Exception as error:
                 print(f"[Memory] 최신 메시지 chunk 검색 임베딩 실패: {error}")
+        chunks = [chunk for chunk, _ in all_chunks]
+        prepare_together = (
+            query_cache is not None and bool(query_embedding)
+            and getattr(self.embedding_generator, "supports_parallel_retrieval", False) is True
+        )
+        if prepare_together:
+            await self._ensure_chunk_embeddings(
+                chunks, query_cache=query_cache, recent=normalized_recent, dimension=len(query_embedding),
+            )
         if self.embedding_generator and normalized_recent:
             try:
                 recent_embedding = (await query_cache.embed(self.embedding_generator, normalized_recent) if query_cache is not None
@@ -1041,7 +1080,8 @@ class MemoryManager:
             except Exception as error:
                 print(f"[Memory] 최근 문맥 chunk 검색 임베딩 실패: {error}")
 
-        await self._ensure_chunk_embeddings([chunk for chunk, _ in all_chunks])
+        if not prepare_together:
+            await self._ensure_chunk_embeddings(chunks)
         if self.embedding_generator and supplemental_query:
             try:
                 supplemental_embedding = (await query_cache.embed(self.embedding_generator, supplemental_query) if query_cache is not None
@@ -1173,7 +1213,50 @@ class MemoryManager:
             return max(0.7, score)
         return score
 
-    async def _ensure_chunk_embeddings(self, chunks: List[MemoryChunk]):
+    async def _fetch_retrieval_embeddings(self, chunks, uncached_texts, queries, query_cache, dimension):
+        """최대 두 질의와 원문 한 배치를 독립적으로 실행하고, 검증 뒤에만 결과를 공개한다."""
+        from .experience_memory import memory_revision
+
+        generator = self.embedding_generator
+        source = self._current_embedding_source()
+        ids = {chunk.memory_id for chunk in chunks}
+
+        def revisions():
+            return {m.id: (id(m), memory_revision(m)) for m in self.memories if m.id in ids}
+
+        before = revisions()
+        if before.keys() != ids:
+            raise MemorySearchChanged
+        calls = [generator.embed(text) for text in queries]
+        if uncached_texts:
+            calls.append(generator.embed_batch(uncached_texts))
+        if len(calls) == 1:
+            try:
+                results = [await calls[0]]
+            except Exception:
+                results = [None]
+        else:
+            results = await asyncio.gather(*calls, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException) and not isinstance(result, Exception):
+                    raise result
+        if (self.embedding_generator is not generator or self._current_embedding_source() != source
+                or before != revisions()):
+            raise MemorySearchChanged
+
+        def valid(vector):
+            return (isinstance(vector, list) and (dimension is None or len(vector) == dimension)
+                    and all(isinstance(x, (int, float)) and math.isfinite(x) for x in vector))
+
+        for text, vector in zip(queries, results[:len(queries)], strict=True):
+            query_cache.prepare(generator, text, vector if valid(vector) else None)
+        if uncached_texts:
+            batch = results[-1]
+            if isinstance(batch, list) and len(batch) == len(uncached_texts) and all(map(valid, batch)):
+                return batch
+        return []
+
+    async def _ensure_chunk_embeddings(self, chunks: List[MemoryChunk], *, query_cache=None, recent="", dimension=None):
         """아직 임베딩이 없는 raw chunk만 lazy 생성해서 캐시에 저장한다."""
         if not self.embedding_generator:
             return
@@ -1191,19 +1274,25 @@ class MemoryManager:
             uncached_texts.append(chunk.text)
             uncached_keys.append(cache_key)
 
-        if not uncached_chunks:
+        queries = query_cache.pending_queries(self.embedding_generator, recent) if query_cache else []
+        if not uncached_chunks and not queries:
             return
-
-        try:
-            if hasattr(self.embedding_generator, "embed_batch"):
-                embeddings = await self.embedding_generator.embed_batch(uncached_texts)
-            else:
-                embeddings = []
-                for text in uncached_texts:
-                    embeddings.append(await self.embedding_generator.embed(text))
-        except Exception as error:
-            print(f"[Memory] raw chunk 임베딩 생성 실패: {error}")
-            return
+        if getattr(self.embedding_generator, "supports_parallel_retrieval", False) is True:
+            # 경험 검색의 마지막 원문 요청도 대기 중에 삭제된 기억을 되살리지 않도록 검사한다.
+            embeddings = await self._fetch_retrieval_embeddings(chunks, uncached_texts, queries, query_cache, dimension)
+            if not uncached_chunks:
+                return
+        else:
+            try:
+                if hasattr(self.embedding_generator, "embed_batch"):
+                    embeddings = await self.embedding_generator.embed_batch(uncached_texts)
+                else:
+                    embeddings = []
+                    for text in uncached_texts:
+                        embeddings.append(await self.embedding_generator.embed(text))
+            except Exception as error:
+                print(f"[Memory] raw chunk 임베딩 생성 실패: {error}")
+                return
 
         if len(embeddings) != len(uncached_chunks) or any(not vector for vector in embeddings):
             print("[Memory] raw chunk 임베딩 배치가 불완전해 캐시에 저장하지 않습니다.")

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from .life_record_types import LifeRecord
+from .memory import MemorySearchChanged
 from .memory_recall import FollowupRecall, assess_narrow_recall, collect_known_entities, is_narrow_recall_query, memory_matches_recall
 from .mood_engine import AFFECTS, RELATION_CATEGORIES
 from .mood_policy import allowed_stances
@@ -773,6 +774,13 @@ async def _select_memory_excerpts(
     experience_block = ""
     raw_chunks = []
     if request.raw_limit > 0 and hasattr(memory_manager, "find_relevant_raw_chunks"):
+        generator = getattr(memory_manager, "embedding_generator", None)
+        if (experience_enabled and not candidates.unresolved and request.query_cache is not None
+                and getattr(generator, "supports_parallel_retrieval", False) is True):
+            from .experience_memory import build_experience_query
+            frame = build_experience_query(request.query, request.recent_messages)
+            if frame.evidence_turn_ids:
+                request.query_cache.prefetch_query = frame.expanded_query
         try:
             raw_chunks = await memory_manager.find_relevant_raw_chunks(
                 request.query,
@@ -783,6 +791,8 @@ async def _select_memory_excerpts(
                 chunk_turns=raw_chunk_turns,
                 **request.options_for(memory_manager.find_relevant_raw_chunks),
             )
+        except MemorySearchChanged:
+            raise
         except Exception as e:
             print(f"[LLM] raw_chunk_search category=raw_chunk_error exception_class={type(e).__name__}")
 
@@ -818,6 +828,8 @@ async def _select_memory_excerpts(
                     raw_memory_ids.add(ref.memory_id)
                     if ref.turn_indexes:
                         trace.raw_chunks.append((ref.memory_id, min(ref.turn_indexes), max(ref.turn_indexes)))
+    except MemorySearchChanged:
+        raise
     except Exception as error:
         trace.excluded["experience"] = type(error).__name__
         print(f"[LLM] experience_memory_failed exception_class={type(error).__name__}")
@@ -1175,10 +1187,14 @@ async def build_memory_context(
             context_parts.append(f"- {memory.summary}")
             print("[LLM] similar_memory_selected")
 
-    raw_chunks, experience_block, raw_memory_ids = await _select_memory_excerpts(
-        memory_manager, request, candidates, raw_chunk_turns=raw_chunk_turns,
-        experience_enabled=experience_enabled, knowledge=knowledge, topic_results=topic_results,
-    )
+    try:
+        raw_chunks, experience_block, raw_memory_ids = await _select_memory_excerpts(
+            memory_manager, request, candidates, raw_chunk_turns=raw_chunk_turns,
+            experience_enabled=experience_enabled, knowledge=knowledge, topic_results=topic_results,
+        )
+    except MemorySearchChanged:
+        # 이미 구성한 요약에도 이전 원본이 들어갈 수 있어 이 턴의 기억 문맥을 폐기한다.
+        return ""
     if experience_block:
         context_parts.append("\n" + experience_block)
 
