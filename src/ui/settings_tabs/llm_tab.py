@@ -88,6 +88,15 @@ def build_llm_tab(dialog):
         self.llm_model_edit,
     )
 
+    self.llm_thinking_level_combo = QComboBox()
+    self.llm_thinking_level_combo.currentIndexChanged.connect(self._on_llm_param_changed)
+    self.llm_thinking_level_label = self._add_form_row(
+        model_form,
+        "settings.llm.model_group.thinking_level.label",
+        "추론 수준:",
+        self.llm_thinking_level_combo,
+    )
+
     self.llm_temperature_spin = QDoubleSpinBox()
     self.llm_temperature_spin.setRange(0.0, 2.0)
     self.llm_temperature_spin.setSingleStep(0.1)

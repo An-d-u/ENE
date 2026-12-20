@@ -811,6 +811,17 @@
         "temperature": "Temperature:",
         "top_p": "Top P:",
         "max_tokens": "Max Tokens:",
+        "thinking_level": {
+          "label": "Thinking Level:",
+          "options": {
+            "default": "Model default",
+            "minimal": "Minimal",
+            "low": "Low",
+            "medium": "Medium",
+            "high": "High",
+            "xhigh": "Extra high (xhigh)"
+          }
+        },
         "reasoning_effort": {
           "label": "Reasoning Effort:",
           "options": {

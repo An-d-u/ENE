@@ -809,6 +809,17 @@
         "temperature": "Temperature:",
         "top_p": "Top P:",
         "max_tokens": "Max Tokens:",
+        "thinking_level": {
+          "label": "思考レベル:",
+          "options": {
+            "default": "モデルのデフォルト",
+            "minimal": "最小 (minimal)",
+            "low": "低 (low)",
+            "medium": "中 (medium)",
+            "high": "高 (high)",
+            "xhigh": "非常に高い (xhigh)"
+          }
+        },
         "reasoning_effort": {
           "label": "推論強度:",
           "options": {

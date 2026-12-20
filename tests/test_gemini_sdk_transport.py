@@ -68,7 +68,13 @@ def sdk_server():
         thread.join(timeout=3)
 
 
-def test_installed_sdk_serializes_chat_image_json_async_and_embeddings(monkeypatch, sdk_server):
+@pytest.mark.parametrize("model,level,wire_level", [
+    ("gemini-4-argon", None, None),
+    ("gemini-helium", "minimal", "MINIMAL"),
+    ("gemini-4-hydrogen", "xhigh", "XHIGH"),
+    ("gemini-4-hydrogen", "minimal", None),
+])
+def test_installed_sdk_serializes_chat_image_json_async_and_embeddings(monkeypatch, sdk_server, model, level, wire_level):
     base_url, captured = sdk_server
     real_client = genai.Client
     def create_client(**kwargs):
@@ -79,7 +85,8 @@ def test_installed_sdk_serializes_chat_image_json_async_and_embeddings(monkeypat
         return real_client(**{**kwargs, "http_options": options})
     monkeypatch.setattr(genai, "Client", create_client)
     monkeypatch.setattr("src.ai.llm_client.build_runtime_system_prompt", lambda **kwargs: "합성 지침")
-    client = GeminiClient(api_key="synthetic-key", model_name="gemini-4-argon", settings={
+    params = {"thinking_level": level} if level else {}
+    client = GeminiClient(api_key="synthetic-key", model_name=model, generation_params=params, settings={
         "structured_response_mode": "auto", "ui_language": "ko", "prompt_language": "ko", "tts_language": "ko",
         "enable_response_analysis": False, "enable_schedule_recognition": False,
         "enable_conversation_promises": False, "enable_ene_goals": False,
@@ -110,6 +117,12 @@ def test_installed_sdk_serializes_chat_image_json_async_and_embeddings(monkeypat
         config = payload.get("generationConfig", {})
         assert "temperature" not in config
         assert "topP" not in config
+        if wire_level and "embedcontent" not in path.lower():
+            # SDK 버전에 따라 중첩 키가 thinking_level 또는 thinkingLevel로 직렬화된다.
+            thinking = types.ThinkingConfig.model_validate(config["thinkingConfig"])
+            assert thinking.model_dump(mode="json", by_alias=True, exclude_none=True) == {"thinkingLevel": wire_level}
+        else:
+            assert "thinkingConfig" not in config
     assert "responseJsonSchema" in captured[0][1]["generationConfig"]
     image_contents = captured[1][1]["contents"]
     assert image_contents[1]["parts"] == [{"text": "합성 응답"}]

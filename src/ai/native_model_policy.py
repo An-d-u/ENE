@@ -5,6 +5,32 @@ import re
 
 ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-4-6"
 
+# https://aistudio.google.com/docs/thinking#thinking-levels
+# 같은 세대에도 지원 수준이 달라, 확인된 모델 ID만 허용한다.
+_STANDARD = ("low", "medium", "high")
+_WITH_MINIMAL = ("minimal", *_STANDARD)
+_WITH_XHIGH = (*_STANDARD, "xhigh")
+_GEMINI_THINKING_LEVELS = {
+    "gemini-helium": (*_WITH_MINIMAL, "xhigh"),
+    "gemini-4-hydrogen": _WITH_XHIGH,
+    "gemini-4-neon": _WITH_XHIGH,
+    "gemini-4-carbon": _STANDARD,
+    "gemini-4-argon": _STANDARD,
+    "gemini-3.8-flash": _STANDARD,
+    "gemini-3.6-flash": _WITH_MINIMAL,
+    "gemini-3.5-flash-lite": _WITH_MINIMAL,
+    "gemini-3.1-pro-preview": _STANDARD,
+    "gemini-3.1-pro-preview-customtools": _STANDARD,
+    "gemini-3.1-flash-lite": _WITH_MINIMAL,
+    "gemini-3-flash-preview": _WITH_MINIMAL,
+    "gemini-3-pro-preview": ("low", "high"),
+    "gemini-2.5-flash-lite": _STANDARD,
+    "gemini-robotics-er-2-preview": _WITH_MINIMAL,
+    "gemini-nano-banana-3": ("minimal", "medium", "high"),
+    "gemini-nano-banana-2.1": ("minimal", "medium", "high"),
+    "gemini-3.1-flash-lite-image": ("minimal", "high"),
+}
+
 # 이미지 질문에 쓸 수 없다고 확인된 네이티브 모델만 제외한다.
 _NON_SCREEN_MODELS = {
     "gemini": {"gemini-embedding-001", "gemini-3.8-flash-tts"},
@@ -30,6 +56,17 @@ def resolve_anthropic_model(model_name: str) -> str:
     return model
 
 
+def gemini_thinking_levels(model_name: str) -> tuple[str, ...]:
+    model = str(model_name or "").strip().lower().removeprefix("models/")
+    return _GEMINI_THINKING_LEVELS.get(model, ())
+
+
+def normalize_gemini_thinking_level(model_name: str, value: object) -> str | None:
+    """미지정·미지원 값은 요청에서 생략해 모델 자체의 기본 동작을 유지한다."""
+    level = value.strip().lower() if isinstance(value, str) else ""
+    return level if level and level in gemini_thinking_levels(model_name) else None
+
+
 def supports_native_sampling(provider: str, model_name: str) -> bool:
     """최신 네이티브 모델에서 거부하거나 무시하는 샘플링 값을 생략한다."""
     if provider == "anthropic":
@@ -37,7 +74,7 @@ def supports_native_sampling(provider: str, model_name: str) -> bool:
     if provider != "gemini":
         return True
     model = str(model_name or "").strip().lower().removeprefix("models/")
-    if model.startswith("gemini-") and model.endswith("-latest"):
+    if model == "gemini-helium" or (model.startswith("gemini-") and model.endswith("-latest")):
         return False
     match = re.match(r"^gemini-(\d+)(?:\.(\d+))?(?:-|$)", model)
     if not match:

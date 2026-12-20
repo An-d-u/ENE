@@ -813,6 +813,17 @@
         "temperature": "Temperature:",
         "top_p": "Top P:",
         "max_tokens": "Max Tokens:",
+        "thinking_level": {
+          "label": "추론 수준:",
+          "options": {
+            "default": "모델 기본값",
+            "minimal": "최소 (minimal)",
+            "low": "낮음 (low)",
+            "medium": "보통 (medium)",
+            "high": "높음 (high)",
+            "xhigh": "매우 높음 (xhigh)"
+          }
+        },
         "reasoning_effort": {
           "label": "추론 강도:",
           "options": {

@@ -1036,6 +1036,55 @@ def test_gemini_usage_property_failure_records_one_unknown_attempt(
     assert client.get_last_token_usage() == unknown_usage
 
 
+def test_gemini_thinking_reaches_decision_summary_and_repair(gemini_harness):
+    client = gemini_harness.client([], repair_responses=["합성 결정"])
+    client.model_name = "gemini-helium"
+    client.generation_params["thinking_level"] = "minimal"
+    client._generate_one_shot_text(
+        "합성 입력", request_kind=LLMRequestKind.DECISION, include_sub_prompt=False,
+        decision_system_prompt="합성 판단 기준",
+    )
+    for config in (
+        gemini_harness.repair_calls[-1]["config"],
+        client._build_summary_config(request_kind=LLMRequestKind.SUMMARY),
+        client._build_repair_config(
+            response_mode=ResponseMode.JSON_SCHEMA, schema={"type": "object"},
+            generation_params=client.generation_params,
+        ),
+    ):
+        assert config["thinking_config"] == {"thinking_level": "minimal"}
+        assert "temperature" not in config and "top_p" not in config
+
+
+def test_saved_gemini_level_refreshes_next_chat_without_losing_history(gemini_harness):
+    replies = [valid_envelope_json(reply=reply) for reply in ("첫 답변", "다음 답변", "마지막 답변")]
+    client = gemini_harness.client(replies)
+    client.model_name = "gemini-helium"
+    saved = {"thinking_level": "minimal"}
+    client.settings["llm_model_params"] = {"gemini": {client.model_name: saved}}
+    assert client.send_message("첫 질문")[0] == "첫 답변"
+    assert gemini_harness.created_configs[-1]["thinking_config"] == {"thinking_level": "minimal"}
+    saved["thinking_level"] = "xhigh"
+    assert client.send_message("다음 질문")[0] == "다음 답변"
+    assert gemini_harness.created_configs[-1]["thinking_config"] == {"thinking_level": "xhigh"}
+    saved.clear()
+    assert client.send_message("마지막 질문")[0] == "마지막 답변"
+    assert "thinking_config" not in gemini_harness.created_configs[-1]
+    assert "첫 답변" in str(client.get_conversation_history())
+
+
+@pytest.mark.parametrize("level", ["minimal", "high"])
+def test_gemini_explicit_thinking_level_survives_length_recovery(gemini_harness, level):
+    client = gemini_harness.client([
+        gemini_harness.response("", finish_reason="MAX_TOKENS"), valid_envelope_json(),
+    ], max_tokens=1024)
+    client.model_name = "gemini-3.5-flash-lite"
+    client.generation_params["thinking_level"] = level
+    client.send_message("합성 질문")
+    assert gemini_harness.sdk.send_message_configs[-1]["thinking_config"] == {"thinking_level": level}
+    assert client.generation_params["thinking_level"] == level
+
+
 @pytest.mark.parametrize('model', ['gemini-3.8-flash', 'gemini-3-flash-preview', 'models/gemini-3.1-pro-preview'])
 def test_length_recovery_limits_thinking_and_restores_next_turn(gemini_harness, model):
     reply = '전에 양쪽 구슬 무게를 맞춰 안정됐으니 새 장식의 균형도 확인해봐요.'
@@ -1057,7 +1106,9 @@ def test_length_recovery_limits_thinking_and_restores_next_turn(gemini_harness, 
     assert gemini_harness.sdk.send_message_configs[-1] is None
     assert 'thinking_config' not in gemini_harness.created_configs[-1]
 
-@pytest.mark.parametrize('model', ['gemini-2.5-flash', 'gemini-synthetic', 'gemini-30-flash'])
+@pytest.mark.parametrize('model', [
+    'gemini-2.5-flash', 'gemini-synthetic', 'gemini-30-flash', 'gemini-3.1-flash-lite-image', 'gemini-3-unknown',
+])
 def test_length_recovery_does_not_add_thinking_to_other_models(gemini_harness, model):
     client = gemini_harness.client([gemini_harness.response('', finish_reason='MAX_TOKENS'), valid_envelope_json()], max_tokens=1024)
     client.model_name = model

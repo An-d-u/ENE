@@ -717,6 +717,102 @@ def test_settings_dialog_native_provider_controls(make_settings_dialog):
     assert not dialog.llm_temperature_spin.isEnabled()
 
 
+def test_gemini_thinking_menu_filters_levels_and_remembers_each_model(make_settings_dialog):
+    dialog = make_settings_dialog(llm_models={"gemini": "gemini-helium", "openai": "gpt-5.6-sol"})
+    combo = dialog.llm_thinking_level_combo
+
+    def choices():
+        return [combo.itemData(i) for i in range(combo.count())]
+
+    assert not combo.isHidden() and not dialog.llm_thinking_level_label.isHidden()
+    assert choices() == ["", "minimal", "low", "medium", "high", "xhigh"]
+    assert combo.currentData() == ""
+    assert dialog.llm_reasoning_effort_combo.isHidden()
+    _select_data(combo, "high")
+    dialog.llm_model_edit.setText("models/gemini-4-hydrogen")
+    assert choices() == ["", "low", "medium", "high", "xhigh"]
+    assert combo.currentData() == ""
+    _select_data(combo, "xhigh")
+    dialog.llm_model_edit.setText("gemini-3-pro-preview")
+    assert choices() == ["", "low", "high"]
+    dialog.llm_model_edit.setText("gemini-unknown")
+    assert combo.isHidden() and dialog.llm_thinking_level_label.isHidden()
+    dialog.llm_model_edit.setText("gemini-helium")
+    assert combo.currentData() == "high"
+    _select_data(combo, "minimal")
+    _select_data(dialog.llm_provider_combo, "openai")
+    assert combo.isHidden() and not dialog.llm_reasoning_effort_combo.isHidden()
+    _select_data(dialog.llm_reasoning_effort_combo, "medium")
+    _select_data(dialog.llm_provider_combo, "custom_api")
+    dialog.custom_api_request_model_edit.setText("gemini-helium")
+    assert combo.isHidden()
+    _select_data(dialog.llm_provider_combo, "gemini")
+    assert combo.currentData() == "minimal"
+    stored = dialog._get_current_values()["llm_model_params"]
+    assert stored["gemini"]["gemini-helium"]["thinking_level"] == "minimal"
+    assert stored["gemini"]["models/gemini-4-hydrogen"]["thinking_level"] == "xhigh"
+    assert stored["openai"]["gpt-5.6-sol"]["reasoning_effort"] == "medium"
+    for params in (stored["openai"]["gpt-5.6-sol"], stored["custom_api"]["gemini-helium"],
+                   stored["gemini"]["__default__"], stored["gemini"]["gemini-unknown"]):
+        assert "thinking_level" not in params
+
+
+def test_gemini_thinking_selection_survives_settings_file_reload(make_settings_dialog, tmp_path):
+    from src.core.app_llm_bootstrap import resolve_llm_bootstrap_config
+    from src.core.settings import Settings
+
+    config = tmp_path / "settings.json"
+    paths = {"config_path": str(config), "secret_path": str(tmp_path / "secrets.json")}
+    model = "gemini-helium"
+    other = "gemini-4-hydrogen"
+    previous = {"llm_models": {"gemini": model}, "llm_model_params": {"gemini": {
+        model: {"temperature": 0.6, "top_p": 0.8, "max_tokens": 4096},
+        other: {"thinking_level": "minimal"}, "__default__": {"thinking_level": "high"},
+    }}}
+    config.write_text(json.dumps(previous), encoding="utf-8")
+    settings = Settings(**paths)
+    dialog = make_settings_dialog(**settings.config)
+    assert dialog.llm_thinking_level_combo.currentData() == ""
+    _select_data(dialog.llm_thinking_level_combo, "minimal")
+    dialog.llm_model_edit.setText(other)
+    assert dialog.llm_thinking_level_combo.currentData() == ""
+    _select_data(dialog.llm_thinking_level_combo, "low")
+    dialog.llm_model_edit.setText(model)
+
+    def commit(values, baseline):
+        settings.update(values)
+        settings.save()
+        return {"status": "accepted"}
+
+    dialog.set_save_handler(commit)
+    dialog._save_settings()
+    restored = Settings(**paths)
+    params = resolve_llm_bootstrap_config(restored, api_key_file=tmp_path / "absent").generation_params
+    assert params == {**previous["llm_model_params"]["gemini"][model], "thinking_level": "minimal"}
+    reopened = make_settings_dialog(**restored.config)
+    assert reopened.llm_thinking_level_combo.currentData() == "minimal"
+    _select_data(reopened.llm_thinking_level_combo, "")
+    reopened.llm_model_edit.setText(other)
+    assert reopened.llm_thinking_level_combo.currentData() == "low"
+    saved = reopened._get_current_values()["llm_model_params"]["gemini"]
+    assert "thinking_level" not in saved[model]
+    assert "thinking_level" not in saved["__default__"]
+
+
+def test_gemini_thinking_retranslates_after_model_switch(open_localized_settings):
+    dialog = open_localized_settings(llm_models={"gemini": "gemini-4-hydrogen"})
+    dialog.llm_model_edit.setText("gemini-helium")
+    _select_data(dialog.llm_thinking_level_combo, "minimal")
+    for language, label, minimum in [
+        ("ko", "추론 수준:", "최소"), ("en", "Thinking Level:", "Minimal"), ("ja", "思考レベル:", "最小"),
+    ]:
+        _select_data(dialog.ui_language_combo, language)
+        dialog.focus_section("llm")
+        combo = _labeled_combo(dialog, label)
+        assert combo.currentData() == "minimal"
+        assert minimum in combo.currentText()
+
+
 def _assert_sampling_policy(dialog, *, reasoning):
     for widget in (dialog.llm_temperature_spin, dialog.llm_temperature_label, dialog.llm_top_p_spin, dialog.llm_top_p_label):
         assert widget.isEnabled() is (not reasoning)

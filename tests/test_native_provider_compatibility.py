@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.ai import native_model_policy
 from src.ai.http_llm_clients import AnthropicClient, OllamaClient
 from src.ai.http_llm_common import clear_http_response_capability_cache
 from src.ai.llm_provider import LLMProviderConfig, create_llm_client, get_llm_provider_meta
@@ -125,11 +126,65 @@ def test_claude_default_and_retired_default_resolution():
     assert create_llm_client(LLMProviderConfig(provider="anthropic", model_name="claude-opus-4-7")).model_name == "claude-opus-4-7"
 
 
+@pytest.mark.parametrize("model,levels", [
+    ("gemini-helium", "minimal low medium high xhigh"),
+    ("models/gemini-4-hydrogen", "low medium high xhigh"),
+    ("gemini-4-neon", "low medium high xhigh"),
+    ("gemini-4-carbon", "low medium high"),
+    ("gemini-4-argon", "low medium high"),
+    ("gemini-3.8-flash", "low medium high"),
+    ("gemini-3.6-flash", "minimal low medium high"),
+    (" GEMINI-3.5-FLASH-LITE ", "minimal low medium high"),
+    ("gemini-3.1-pro-preview", "low medium high"),
+    ("gemini-3.1-pro-preview-customtools", "low medium high"),
+    ("gemini-3.1-flash-lite", "minimal low medium high"),
+    ("gemini-3-flash-preview", "minimal low medium high"),
+    ("gemini-3-pro-preview", "low high"),
+    ("gemini-2.5-flash-lite", "low medium high"),
+    ("gemini-robotics-er-2-preview", "minimal low medium high"),
+    ("gemini-nano-banana-3", "minimal medium high"),
+    ("gemini-nano-banana-2.1", "minimal medium high"),
+    ("gemini-3.1-flash-lite-image", "minimal high"),
+    ("gemini-3.8-flash-tts", ""),
+    ("gemini-4-hydrogen-unknown", ""),
+    ("gemini-embedding-001", ""),
+    ("gemini-2.5-pro", ""),
+    ("__default__", ""),
+])
+def test_gemini_thinking_levels_are_model_specific(model, levels):
+    assert native_model_policy.gemini_thinking_levels(model) == tuple(levels.split())
+
+
+@pytest.mark.parametrize("provider,model,level,expected", [
+    ("gemini", "gemini-helium", " MINIMAL ", "minimal"),
+    ("gemini", "models/gemini-4-hydrogen", "xhigh", "xhigh"),
+    ("gemini", "gemini-4-hydrogen", "minimal", None),
+    ("gemini", "gemini-helium", ["low"], None),
+    ("gemini", "gemini-helium", "default", None),
+    ("gemini", "gemini-unknown", "low", None),
+    ("custom_api", "gemini-helium", "low", None),
+    ("openai", "gemini-helium", "high", None),
+])
+def test_thinking_level_reaches_only_matching_gemini_model(provider, model, level, expected):
+    settings = {
+        "llm_provider": provider, "llm_api_keys": {provider: "synthetic-key"},
+        "llm_models": {provider: model}, "custom_api_request_model": model,
+        "llm_model_params": {provider: {model: {"thinking_level": level}, "__default__": {"thinking_level": "high"}}},
+    }
+    params = resolve_llm_bootstrap_config(settings).generation_params
+    if expected:
+        assert params["thinking_level"] == expected
+    else:
+        assert "thinking_level" not in params
+    del settings["llm_model_params"][provider][model]
+    assert "thinking_level" not in resolve_llm_bootstrap_config(settings).generation_params
+
+
 @pytest.mark.parametrize("model,sampling", [
     ("gemini-2.5-flash", True), ("gemini-3-flash-preview", True),
     ("gemini-3.5-flash", True), ("gemini-3.5-flash-lite", False),
     ("models/gemini-3.6-flash", False), ("gemini-3.8-flash", False),
-    ("gemini-4-argon", False), ("gemini-flash-latest", False),
+    ("gemini-4-argon", False), ("gemini-flash-latest", False), ("gemini-helium", False),
 ])
 def test_gemini_all_config_paths_obey_model_sampling_policy(gemini_harness, model, sampling):
     client = gemini_harness.client([])

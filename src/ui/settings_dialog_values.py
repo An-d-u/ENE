@@ -11,7 +11,10 @@ from PyQt6.QtCore import QSignalBlocker, Qt
 from PyQt6.QtWidgets import QApplication, QFileDialog, QListWidgetItem, QMessageBox
 
 from ..ai.llm_provider import LLMFormat
-from ..ai.native_model_policy import supports_native_sampling, resolve_anthropic_model
+from ..ai.native_model_policy import (
+    gemini_thinking_levels, normalize_gemini_thinking_level, resolve_anthropic_model,
+    supports_native_sampling,
+)
 from ..ai.openai_model_policy import normalize_reasoning_effort, resolve_openai_model_policy
 from ..core.app_paths import relativize_for_storage
 from ..core.hotkey_utils import normalize_hotkey_text
@@ -334,6 +337,8 @@ class SettingsDialogValuesMixin:
         provider_params = self._llm_model_params.setdefault(provider, {})
         if new_key not in provider_params:
             provider_params[new_key] = dict(provider_params.get(old_key, self._default_model_params()))
+            # 처음 선택한 모델은 이전 모델의 추론 수준을 물려받지 않는다.
+            provider_params[new_key].pop("thinking_level", None)
         self._active_model_key_by_provider[provider] = new_key
         self._llm_models[provider] = text.strip()
         self._apply_model_params_to_widgets(provider, text)
@@ -487,6 +492,10 @@ class SettingsDialogValuesMixin:
 
     def _normalize_model_params_for_policy(self, provider: str, model_name: str, params) -> dict:
         normalized = self._normalize_model_params(params)
+        if provider == "gemini" and isinstance(params, dict):
+            level = normalize_gemini_thinking_level(model_name, params.get("thinking_level"))
+            if level:
+                normalized["thinking_level"] = level
         policy = resolve_openai_model_policy(provider, model_name)
         if policy.supports_reasoning_effort:
             normalized["reasoning_effort"] = normalize_reasoning_effort(
@@ -529,13 +538,11 @@ class SettingsDialogValuesMixin:
             "top_p": self.llm_top_p_spin.value(),
             "max_tokens": self.llm_max_tokens_spin.value(),
         }
-        policy = resolve_openai_model_policy(provider, model_text)
-        if policy.supports_reasoning_effort:
-            params["reasoning_effort"] = normalize_reasoning_effort(
-                self.llm_reasoning_effort_combo.currentData(),
-                policy.default_reasoning_effort,
-            )
-        provider_store[model_key] = self._normalize_model_params(params)
+        if provider == "openai":
+            params["reasoning_effort"] = self.llm_reasoning_effort_combo.currentData()
+        elif provider == "gemini":
+            params["thinking_level"] = self.llm_thinking_level_combo.currentData()
+        provider_store[model_key] = self._normalize_model_params_for_policy(provider, model_text, params)
         if "__default__" not in provider_store:
             provider_store["__default__"] = self._normalize_model_params_for_policy(
                 provider,
@@ -561,6 +568,24 @@ class SettingsDialogValuesMixin:
         self.llm_model_params_hint.setVisible(not shows_reasoning_effort and native_sampling)
         self.llm_native_sampling_hint.setVisible(not native_sampling)
 
+    def _apply_thinking_levels(self, provider: str, model_name: str, selected: str | None):
+        levels = gemini_thinking_levels(model_name) if provider == "gemini" else ()
+        combo = self.llm_thinking_level_combo
+        # 모델에 따라 같은 인덱스가 다른 수준을 가리킬 수 있어 번역 연결도 교체한다.
+        self._combo_item_bindings.pop(combo, None)
+        combo.clear()
+        self.llm_thinking_level_label.setVisible(bool(levels))
+        combo.setVisible(bool(levels))
+        if not levels:
+            return
+        for index, level in enumerate(("", *levels)):
+            fallback = level or "모델 기본값"
+            combo.addItem(fallback, level)
+            self._bind_combo_item(
+                combo, index, f"settings.llm.model_group.thinking_level.options.{level or 'default'}", fallback,
+            )
+        combo.setCurrentIndex(max(0, combo.findData(selected or "")))
+
     def _apply_model_params_to_widgets(self, provider: str, model_name: str):
         params = self._get_model_params(provider, model_name)
         reasoning_effort = normalize_reasoning_effort(params.get("reasoning_effort"))
@@ -575,6 +600,7 @@ class SettingsDialogValuesMixin:
             self.llm_top_p_spin.setValue(float(params["top_p"]))
             self.llm_max_tokens_spin.setValue(int(params["max_tokens"]))
             self.llm_reasoning_effort_combo.setCurrentIndex(reasoning_index if reasoning_index >= 0 else 0)
+            self._apply_thinking_levels(provider, model_name, params.get("thinking_level"))
             self._refresh_llm_model_policy_controls(provider, model_name)
         finally:
             self._loading = was_loading

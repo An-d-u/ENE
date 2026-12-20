@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..ai.llm_provider import LLMProviderConfig, create_llm_client
-from ..ai.native_model_policy import resolve_anthropic_model
+from ..ai.native_model_policy import normalize_gemini_thinking_level, resolve_anthropic_model
 from ..ai.openai_model_policy import normalize_reasoning_effort, resolve_openai_model_policy
 
 
@@ -36,6 +36,10 @@ def _resolve_generation_params(settings, provider: str, model_name: str) -> dict
         if isinstance(provider_map, dict):
             model_key = str(model_name or "").strip()
             candidate = provider_map.get(model_key) if model_key else None
+            if provider == "gemini" and isinstance(candidate, dict):
+                level = normalize_gemini_thinking_level(model_key, candidate.get("thinking_level"))
+                if level:
+                    resolved["thinking_level"] = level
             if not isinstance(candidate, dict):
                 candidate = provider_map.get("__default__")
 

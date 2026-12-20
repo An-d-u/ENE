@@ -12,7 +12,9 @@ import re
 from typing import Tuple, List, Dict, Mapping
 
 from google import genai
-from .native_model_policy import native_sampling_params
+from .native_model_policy import (
+    gemini_thinking_levels, native_sampling_params, normalize_gemini_thinking_level,
+)
 
 from ..core.debug_logging import debug_request, http_error_text_redactor, record_debug_error
 from ..core.screen_frame import SCREEN_UNAVAILABLE_HINT, ScreenFrame
@@ -117,6 +119,16 @@ LLM_RESPONSE_TUPLE = Tuple[
 SUMMARY_MIN_OUTPUT_TOKENS = 4096
 GEMINI_MAX_OUTPUT_TOKENS = 8192
 _GEMINI_RESPONSE_CAPABILITY_REGISTRY = ResponseCapabilityRegistry()
+
+
+def _gemini_generation_options(model_name: str, params: dict, *, search_decision: bool = False) -> dict:
+    options = native_sampling_params("gemini", model_name, params)
+    if search_decision and options:
+        options = {"temperature": 0}
+    level = normalize_gemini_thinking_level(model_name, params.get("thinking_level"))
+    if level:
+        options["thinking_config"] = {"thinking_level": level}
+    return options
 
 
 class _SearchCombinationUnsupported(Exception):
@@ -445,17 +457,28 @@ class GeminiClient:
             settings_source=frozen_settings,
         )
         previous = getattr(self, "_last_runtime_prompt_signature", None)
-        if previous == signature:
-            return
         if not hasattr(self, "model_name") or not hasattr(self, "client"):
             self._last_runtime_prompt_signature = signature
+            return
+        # 저장 시 진행 중인 SDK 채팅을 바꾸지 않고 다음 요청 경계에서만 교체한다.
+        providers = frozen_settings.get("llm_model_params")
+        models = providers.get("gemini") if isinstance(providers, dict) else None
+        saved = models.get(self.model_name) if isinstance(models, dict) else None
+        current = getattr(self, "generation_params", None)
+        params = current
+        if isinstance(saved, dict) and current is not None:
+            params = self._normalize_generation_params({**current, "thinking_level": saved.get("thinking_level")})
+        if previous == signature and params == current:
             return
         history = self.get_conversation_history()
         self.chat = self._create_chat_session(
             history=history,
             response_mode=mode,
             settings_source=frozen_settings,
+            generation_params=params,
         )
+        if params is not None:
+            self.generation_params = params
         self._last_runtime_prompt_signature = signature
 
 
@@ -576,6 +599,9 @@ class GeminiClient:
             normalized["max_tokens"] = max(0, int(params.get("max_tokens", defaults["max_tokens"])))
         except (TypeError, ValueError):
             pass
+        level = normalize_gemini_thinking_level(self.model_name, params.get("thinking_level"))
+        if level:
+            normalized["thinking_level"] = level
         return normalized
 
     def _build_chat_config(
@@ -602,7 +628,7 @@ class GeminiClient:
         )
         config = {
             "system_instruction": system_instruction,
-            **native_sampling_params("gemini", self.model_name, params),
+            **_gemini_generation_options(self.model_name, params),
         }
         if params["max_tokens"] > 0:
             config["max_output_tokens"] = params["max_tokens"]
@@ -626,7 +652,7 @@ class GeminiClient:
         """생활 기록 one-shot의 native 또는 엄격 JSON 텍스트 config를 만든다."""
         config = {
             "system_instruction": system_instruction,
-            **native_sampling_params("gemini", self.model_name, generation_params),
+            **_gemini_generation_options(self.model_name, generation_params),
         }
         if generation_params["max_tokens"] > 0:
             config["max_output_tokens"] = generation_params["max_tokens"]
@@ -649,7 +675,7 @@ class GeminiClient:
             raise ValueError("요약 config에는 SUMMARY request kind가 필요합니다.")
 
         return {
-            **native_sampling_params("gemini", self.model_name, {**self.generation_params, "temperature": 0.5}),
+            **_gemini_generation_options(self.model_name, {**self.generation_params, "temperature": 0.5}),
             "max_output_tokens": self._summary_output_token_budget(),
         }
 
@@ -693,14 +719,14 @@ class GeminiClient:
         decision_system_prompt: str | None = None,
     ) -> str:
         """히스토리를 남기지 않는 일회성 생성 호출."""
-        response = self._generate_content(
-            model=self.model_name,
-            contents=message,
-            config=({"system_instruction": decision_system_prompt, "temperature": 0}
-                    if decision_system_prompt is not None else self._build_chat_config(
-                        include_sub_prompt=include_sub_prompt, request_kind=request_kind,
-                    )),
-        )
+        if decision_system_prompt is not None:
+            config = {
+                "system_instruction": decision_system_prompt,
+                **_gemini_generation_options(self.model_name, self.generation_params, search_decision=True),
+            }
+        else:
+            config = self._build_chat_config(include_sub_prompt=include_sub_prompt, request_kind=request_kind)
+        response = self._generate_content(model=self.model_name, contents=message, config=config)
         if decision_system_prompt is not None and getattr(self, "_response_turn_usage_stack", None):
             self._record_and_print_response_turn_usage(response, label="웹검색 판단")
         return self._extract_response_text_or_empty(response, label="one-shot")
@@ -1178,7 +1204,7 @@ class GeminiClient:
         generation_params: dict,
     ) -> dict:
         config = {
-            **native_sampling_params("gemini", self.model_name, generation_params),
+            **_gemini_generation_options(self.model_name, generation_params),
         }
         if generation_params.get("max_tokens", 0) > 0:
             config["max_output_tokens"] = generation_params["max_tokens"]
@@ -1375,10 +1401,13 @@ class GeminiClient:
                     generation_params=attempt_params,
                     settings_source=settings_snapshot,
                 )
-                if attempt.expand_output_budget and self.model_name.removeprefix(
-                    "models/"
-                ).startswith(("gemini-3-", "gemini-3.")):
-                    # 길이 초과 재시도에서 추론이 늘어난 출력 예산까지 소진하지 않게 한다.
+                if (
+                    attempt.expand_output_budget
+                    and "thinking_config" not in request_config
+                    and self.model_name.removeprefix("models/").startswith(("gemini-3-", "gemini-3."))
+                    and "low" in gemini_thinking_levels(self.model_name)
+                ):
+                    # 직접 선택한 수준은 유지하고 모델 기본값일 때만 재시도 추론을 줄인다.
                     request_config["thinking_config"] = {"thinking_level": "low"}
                 if attempt.phase == "policy_regenerate":
                     appendix = build_mood_policy_retry_appendix(
