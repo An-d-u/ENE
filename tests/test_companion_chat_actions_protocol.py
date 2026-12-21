@@ -29,6 +29,23 @@ def test_chat_actions_need_no_media_capability():
     assert negotiate(["chat_actions_v1"], ["audio_pcm_v1"]) == ()
 
 
+def test_camera_retry_requires_session_generation_and_only_fresh_has_an_upload():
+    frame = dict(upload_id=EDIT["request_id"], byte_length=100, sha256="c" * 64, mime="image/jpeg")
+    reuse = dict(EDIT, scene_mode="reuse", generation=1)
+    fresh = dict(EDIT, scene_mode="fresh", generation=1, frame=frame)
+    for body in (reuse, fresh):
+        command = decode_message(json.dumps(body))
+        assert command.fields["scene_mode"] == body["scene_mode"]
+        assert command.fields.get("frame") == body.get("frame")
+        with pytest.raises(ProtocolError, match="extension_not_negotiated"):
+            validate_extension(command, CONTEXT, {"chat_actions_v1"}, direction="from_phone")
+        validate_extension(command, CONTEXT, {"chat_actions_v1", "camera_v1"}, direction="from_phone")
+    for invalid in (dict(reuse, frame=frame), dict(reuse, scene_mode="fresh"), dict(EDIT, frame=frame),
+                    dict(reuse, generation=0), dict(fresh, frame=dict(frame, mime="image/png"))):
+        with pytest.raises(ProtocolError):
+            decode_message(json.dumps(invalid))
+
+
 def test_chat_action_guards_and_body_privacy():
     message = decode_message(json.dumps(EDIT))
     validate_extension(message, CONTEXT, {"chat_actions_v1"}, direction="from_phone")

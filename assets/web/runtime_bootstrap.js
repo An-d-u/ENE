@@ -131,6 +131,11 @@ const DEFAULT_UI_STRINGS = {
         yes: 'Yes'
     },
     visualSummary: 'View scene summary',
+    sceneRetry: {
+        title: 'Resend the previous image?',
+        body: 'Choose No to capture and send the shared screen again.',
+        unavailable: 'The shared screen is unavailable. Check screen sharing and try again.'
+    },
     thoughts: {
         button: 'Thoughts',
         buttonTitle: 'Show ENE thoughts',

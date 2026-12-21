@@ -1,4 +1,4 @@
-"""페어링된 휴대폰의 카메라 동의와 요청 한 건에서만 쓰는 이미지를 관리한다."""
+"""페어링된 휴대폰의 카메라 동의와 해당 공유 세션의 이미지를 관리한다."""
 from dataclasses import dataclass, replace
 from time import monotonic
 from weakref import WeakSet
@@ -60,6 +60,10 @@ class MobileCameraBridgeMixin:
         self._sync_pc_observation_capture()
         for frame in tuple(getattr(self, "_mobile_camera_frames", ())):
             frame.revalidate()
+        state = self.chat_state
+        if state.retry_scene_ref and state.retry_scene_ref.source == "mobile":
+            state.replace_retry_scene()
+            self._ensure_companion_chat_actions().changed()
         if self._ambient_context() != old_context:
             self._invalidate_automatic_reply()
             self._observation_schedule.reset_scene()
@@ -98,12 +102,10 @@ class MobileCameraBridgeMixin:
         if not authorized():
             return ScreenFrame(None, authorized)
         verified, = store.claim(share.scope, [descriptor], "camera", generation=share.generation, mode=mode)
-        frame = ScreenFrame(verified.body, authorized,
-                            source="전면 카메라" if share.lens == "front" else "후면 카메라")
         if not hasattr(self, "_mobile_camera_frames"):
             self._mobile_camera_frames = WeakSet()
-        self._mobile_camera_frames.add(frame)
-        return frame
+        return ScreenFrame(verified.body, authorized, registry=self._mobile_camera_frames,
+                           source="전면 카메라" if share.lens == "front" else "후면 카메라")
 
     def submit_mobile_camera_question(self, context, message, store):
         fields = message.fields

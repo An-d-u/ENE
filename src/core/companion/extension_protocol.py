@@ -5,7 +5,7 @@ import math
 import re
 
 from .protocol import MAX_TEXT_BYTES, MAX_WIRE_BYTES, ProtocolError, integer_value, text_value, uuid_value
-from .input_protocol import INPUT_TYPES, INPUT_FROM_PHONE, input_feature, normalize_input
+from .input_protocol import INPUT_TYPES, INPUT_FROM_PHONE, camera_frame_reference, input_feature, normalize_input
 
 
 CAPABILITIES = ("audio_pcm_v1", "character_v1", "character_controls_v1", "chat_actions_v1", "message_thoughts_v1", "chat_display_v1", "chat_progress_v1", "chat_images_v1", "stt_input_v1", "camera_v1", "observation_intervals_v1")
@@ -314,7 +314,18 @@ def normalize_extension(kind, body):
                 result["text"] = text_value(get("text"), max_bytes=MAX_TEXT_BYTES, nonblank=True, limit_code="text_too_large")
             elif "text" in body:
                 raise ProtocolError()
+            if "scene_mode" in body:
+                mode = result["scene_mode"] = _choice(get("scene_mode"), {"reuse", "fresh"})
+                result["generation"] = integer_value(get("generation"), 1)
+                if mode == "fresh":
+                    result["frame"] = camera_frame_reference(get("frame"))
+                elif "frame" in body:
+                    raise ProtocolError()
+            elif "generation" in body or "frame" in body:
+                raise ProtocolError()
         else:
+            if "retry_camera_generation" in body:
+                result["retry_camera_generation"] = integer_value(get("retry_camera_generation"), 1)
             for key in ("query_id", "snapshot_id", "user_message_id", "assistant_message_id"):
                 result[key] = None if get(key) is None else uuid_value(get(key))
             for key in ("conversation_revision", "event_seq", "state_seq"):
@@ -486,6 +497,8 @@ def validate_extension(message, context, capabilities, *, direction, sample_rate
     ):
         raise ProtocolError("stale_extension")
     negotiated = set(negotiate(capabilities, CAPABILITIES))
+    if kind == "chat_action" and "scene_mode" in fields and "camera_v1" not in negotiated:
+        raise ProtocolError("extension_not_negotiated")
     feature = feature_for(kind, fields)
     if (feature is not None and feature not in negotiated) or (
         kind == "extensions_ready"

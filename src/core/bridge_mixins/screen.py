@@ -66,11 +66,14 @@ class ScreenBridgeMixin:
                         self._observation_device() == "pc" and
                         input_epoch == getattr(self, "_ambient_input_epoch", 0))))
 
-        frame = ScreenFrame(jpeg_bytes(image), authorized)
         if not hasattr(self, "_screen_frames"):
             self._screen_frames = WeakSet()
-        self._screen_frames.add(frame)
-        return frame
+        return ScreenFrame(jpeg_bytes(image), authorized, registry=self._screen_frames)
+
+    @pyqtSlot(result=bool)
+    def can_retry_screen(self):
+        _, user_id, _, ref = self._ensure_companion_chat_actions().targets()
+        return bool(user_id and ref.source == "pc" and self.chat_state.scene_for_retry(ref))
 
     def _emit_screen_share_state(self):
         for frame in tuple(getattr(self, "_screen_frames", ())):
@@ -132,6 +135,9 @@ class ScreenBridgeMixin:
     @pyqtSlot()
     def stop_screen_share(self):
         self._screen_choice_epoch = getattr(self, "_screen_choice_epoch", 0) + 1
+        state = getattr(self, "chat_state", None)
+        if state and state.retry_scene_ref and state.retry_scene_ref.source == "pc":
+            state.replace_retry_scene()
         session = getattr(self, "_screen_share", None)
         if session:
             session.stop()

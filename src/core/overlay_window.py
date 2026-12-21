@@ -566,6 +566,11 @@ class OverlayWindow(QWidget):
                 "yes": i18n.t("chat.summary.confirm.yes"),
             },
             "visualSummary": i18n.t("chat.visual_summary"),
+            "sceneRetry": {
+                "title": i18n.t("chat.scene_retry.title"),
+                "body": i18n.t("chat.scene_retry.body"),
+                "unavailable": i18n.t("chat.scene_retry.unavailable"),
+            },
             "thoughts": {
                 "button": i18n.t("chat.thoughts.button"),
                 "buttonTitle": i18n.t("chat.thoughts.button.title"),

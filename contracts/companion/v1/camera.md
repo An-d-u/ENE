@@ -10,10 +10,12 @@
 |---|---|---|
 | `camera_share` | 앱 → PC | 공유 설정을 바꿀 때 증가하는 `generation`, 렌즈 `front` 또는 `back`, 두 모드 `question`, `observe` |
 | `camera_state` | PC → 앱 | 같은 `generation`, 이미지 처리 가능 여부 `available`, 현재 관찰 권한 `observe_allowed`, 수신 모델 `model`과 원격 여부 `remote` |
-| `camera_question` | 앱 → PC | `generation`, 일반 질문의 `request_id`와 `text`, 이번 요청 전용 `frame` |
+| `camera_question` | 앱 → PC | `generation`, 일반 질문의 `request_id`와 `text`, 일회용 업로드 참조 `frame` |
 | `camera_observation` | 앱 → PC | `generation`, 사용자가 관찰을 켠 휴대폰에서 로컬 변화가 감지된 장면 `frame` |
 
-이미지는 `input_reserve`에 `purpose=camera`와 공유 세대를 지정해 예약하고 연결에 귀속된 HTTPS 업로드로 보낸다. `frame`에는 업로드 ID, SHA-256, 바이트 수, MIME만 담는다. 최대 크기는 1 MiB이고 JPEG의 긴 변은 1,280픽셀, 짧은 변은 720픽셀 이하다. 모델 전송 직전에도 동의와 연결의 유효성을 확인한다. 원본 프레임은 한 번만 쓰며 이미지 첨부 이력, 썸네일, 재전송 큐에 넣지 않는다. 보이는 답변 텍스트에는 기존 대화 기록 정책이 적용된다.
+이미지는 `input_reserve`에 `purpose=camera`와 공유 세대를 지정해 예약하고 연결에 귀속된 HTTPS 업로드로 보낸다. `frame`에는 업로드 ID, SHA-256, 바이트 수, MIME만 담는다. 최대 크기는 1 MiB이고 JPEG의 긴 변은 1,280픽셀, 짧은 변은 720픽셀 이하다. 모델 전송 직전에도 동의와 연결의 유효성을 확인한다. 업로드 슬롯은 한 번만 사용하며 이미지 첨부 이력, 썸네일, 재전송 큐에 넣지 않는다. 보이는 답변 텍스트에는 기존 대화 기록 정책이 적용된다.
+
+수정·리롤을 위해 PC 본체가 마지막 질문의 캡처 한 장을 메모리에 임시 보관한다. 같은 기기와 공유 세션에서만 [기존 장면 재사용 또는 새 촬영](chat_actions.md)을 선택할 수 있다. 새 답변이 표시되면 해당 장면과 요약으로 교체하고, 실패하면 이전 답변과 유효한 장면을 유지한다. 다음 질문 수락, 질문용 공유 해제, 렌즈·연결 변경, 대화 초기화, 종료 시 기존 캡처를 폐기한다. 자동 관찰용 이미지는 재사용 대상에서 제외한다.
 
 ## 관찰 대상
 

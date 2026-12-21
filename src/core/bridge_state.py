@@ -12,6 +12,7 @@ from .attachment_session import AttachmentSession
 from .companion.requests import RequestKey, RequestLedger, RequestRef
 from .companion.transcript import CurrentConversationTranscript
 from .reply_delivery import PendingReplyDelivery
+from .screen_frame import ScreenFrame
 from .tts_sync_controller import TTSSyncController
 
 
@@ -89,6 +90,28 @@ class ChatBridgeState:
     pc_messages: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_request_ref: RequestRef | None = None
     retry_operations: dict[int, Any] = field(default_factory=dict)
+    retry_scene: ScreenFrame | None = field(default=None, repr=False)
+    retry_scene_ref: RequestRef | None = None
+
+    def replace_retry_scene(self, ref: RequestRef | None = None, frame: ScreenFrame | None = None) -> None:
+        if self.retry_scene is not None:
+            self.retry_scene.close()
+        # 표시가 지연되는 동안 공유가 끝난 경우에는 만료된 권한도 보관하지 않는다.
+        if frame is not None and frame.read() is None:
+            frame.close()
+            frame = None
+        self.retry_scene = frame
+        self.retry_scene_ref = ref if frame is not None else None
+
+    def scene_for_retry(self, ref: RequestRef | None) -> ScreenFrame | None:
+        owner = self.retry_scene_ref
+        if (self.retry_scene is None or owner is None or ref is None
+                or owner.key != ref.key or owner.source != ref.source):
+            return None
+        if self.retry_scene.read() is None:
+            self.replace_retry_scene()
+            return None
+        return self.retry_scene
 
 
 @dataclass

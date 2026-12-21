@@ -210,7 +210,8 @@ body.is-chat-resizing {
     width: fit-content;
 }
 
-.visual-summary-dialog {
+.visual-summary-dialog,
+.scene-retry-dialog {
     width: min(340px, calc(100vw - 24px));
     max-height: calc(100vh - 32px);
     overflow: auto;
@@ -223,7 +224,8 @@ body.is-chat-resizing {
     font: 14px/1.5 system-ui, sans-serif;
 }
 
-.visual-summary-dialog::backdrop { background: rgba(0, 0, 0, 0.25); }
+.visual-summary-dialog::backdrop,
+.scene-retry-dialog::backdrop { background: rgba(0, 0, 0, 0.25); }
 
 .visual-summary-body {
     margin: 10px 0 14px;
@@ -231,7 +233,8 @@ body.is-chat-resizing {
     overflow-wrap: anywhere;
 }
 
-.visual-summary-dialog button {
+.visual-summary-dialog button,
+.scene-retry-actions button {
     display: block;
     margin-left: auto;
     padding: 6px 12px;
@@ -241,6 +244,17 @@ body.is-chat-resizing {
     color: inherit;
     cursor: pointer;
 }
+
+.scene-retry-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.scene-retry-actions button { margin: 0; min-width: 54px; }
+.scene-retry-actions .scene-retry-close { margin-right: auto; }
+.scene-retry-actions .scene-retry-yes { background: var(--ene-accent); color: white; }
+.scene-retry-actions button:focus-visible { outline: 2px solid var(--ene-life-focus); outline-offset: 2px; }
 
 .message-thought-body {
     margin-top: 6px;

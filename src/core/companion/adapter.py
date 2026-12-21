@@ -399,11 +399,13 @@ class QtGatewayAdapter(QObject):
                 })
             if command.message.type == "camera_share":
                 return self._owner.mobile_camera_share(context, command.message)
-            if command.message.type in {"camera_question", "camera_observation"}:
+            if command.message.type in {"camera_question", "camera_observation", "chat_action"} and "frame" in command.message.fields:
                 from .input_uploads import UploadStore
 
                 if not isinstance(command.input_store, UploadStore) or command.input_store.context != current:
                     raise AdapterError("invalid_input_store")
+                if command.message.type == "chat_action":
+                    return self._owner.submit_extension(context, command.message, input_store=command.input_store)
                 if command.message.type == "camera_question":
                     accepted = self._owner.submit_mobile_camera_question(context, command.message, command.input_store)
                     return accepted.to_wire()

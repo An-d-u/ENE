@@ -64,6 +64,7 @@ class Element {
     showModal() { this.open = true; }
     close() { this.open = false; this.listeners.close?.(); }
     focus() { context.document.activeElement = this; }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     matches(selector) {
         const not = selector.match(/:not\((.+)\)$/);
         if (not) return this.matches(selector.slice(0, not.index)) && !this.matches(not[1]);

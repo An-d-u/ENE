@@ -67,5 +67,12 @@ class CompanionChatActionsBridge:
 
     def snapshot(self, query_id=None):
         self._sequence += 1
-        return {**self.availability(), "state_seq": self._sequence,
-                "query_id": query_id, "snapshot_id": None}
+        result = {**self.availability(), "state_seq": self._sequence,
+                  "query_id": query_id, "snapshot_id": None}
+        state = self.owner.chat_state
+        ref = state.last_request_ref
+        share = getattr(self.owner, "_mobile_camera", None)
+        if (result["reroll_allowed"] and ref.source == "mobile" and share is not None
+                and share.question and state.scene_for_retry(ref) is not None):
+            result["retry_camera_generation"] = share.generation
+        return result

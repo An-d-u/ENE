@@ -3,6 +3,45 @@
 from tests.chat_dom import run_dom_case
 
 
+def test_capture_retry_dialog_waits_for_explicit_choice_and_preserves_edit_on_dismiss():
+    result = run_dom_case("""
+currentUiStrings.summaryConfirm = {yes:'예', no:'아니오'};
+currentUiStrings.sceneRetry = {title:'이미지 재전송', body:'합성 선택 안내'};
+currentUiStrings.thoughts.close = '닫기';
+bridge.can_retry_screen = callback => callback(true);
+bridge.edit_companion_message = bridge.reroll_companion_message;
+const runtime = window.eneCompanionChat;
+const head = {server_epoch:'epoch', conversation_id:'conversation', conversation_revision:2, event_seq:2};
+runtime.applySnapshot({...head, messages:[
+    {id:'u', role:'user', text:'합성 요청', displayed_at:'2099-01-01T00:00:00Z'},
+    {id:'a', role:'assistant', text:'합성 답변', displayed_at:'2099-01-01T00:00:01Z'}]});
+await new Promise(resolve => setTimeout(resolve, 0));
+const dialog = () => document.querySelector('.scene-retry-dialog');
+chatMessages.querySelector('.message-reroll-btn').click();
+if (!dialog()) { result = 'missing dialog'; return; }
+const before = calls.length;
+dialog().querySelector('.scene-retry-yes').click();
+const reuse = calls[0].payload;
+calls[0].callback({state:'completed'});
+const user = chatMessages.querySelector('.user');
+openInlineEdit(user);
+const draft = user.querySelector('.inline-edit-input');
+draft.value = '합성 수정본';
+user.querySelector('.inline-edit-save').click();
+dialog().close();
+const cancelled = calls.length === 1 && draft.isConnected && !isRequestPending;
+user.querySelector('.inline-edit-save').click();
+dialog().querySelector('.scene-retry-no').click();
+const fresh = calls[1].payload;
+calls[1].callback({state:'completed'});
+bridge.can_retry_screen = callback => callback(false);
+chatMessages.querySelector('.message-reroll-btn').click();
+result = [before, reuse.scene_mode, reuse.target_message_id, cancelled, fresh.scene_mode,
+          fresh.target_message_id, fresh.text, Boolean(dialog()), 'scene_mode' in calls[2].payload];
+""")
+    assert result == [0, "reuse", "a", True, "fresh", "u", "합성 수정본", False, False]
+
+
 def test_pending_indicator_stays_after_messages_appended_during_generation():
     result = run_dom_case("""
 setRequestPending(true);

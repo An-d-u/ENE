@@ -1014,7 +1014,7 @@ class ChatFlowBridgeMixin:
         print("[Bridge] Worker thread started")
 
     @pyqtSlot()
-    def reroll_last_response(self, *, _companion_ref=None):
+    def reroll_last_response(self, *, _companion_ref=None, _retry_frame=None):
         """마지막 사용자 요청을 다시 실행해 최근 assistant 응답만 교체."""
         accepts_input = getattr(self, "_life_operation_accepts_input", None)
         if _companion_ref is None and callable(accepts_input) and not accepts_input():
@@ -1072,8 +1072,9 @@ class ChatFlowBridgeMixin:
         self._is_rerolling = True
         self.reroll_state_changed.emit(True)
         self._start_ai_worker(
-            ChatFlowBridgeMixin._screen_retry_prompt(self, payload["message_with_time"], payload),
+            ChatFlowBridgeMixin._screen_retry_prompt(self, payload["message_with_time"], payload, _retry_frame),
             payload.get("images") or [],
+            **({"screen_frame": _retry_frame} if _retry_frame is not None else {}),
             memory_search_text=str(payload.get("memory_search_text", "") or ""),
             latest_user_message=str(payload.get("latest_user_message", "") or ""),
             recent_memory_context=str(payload.get("recent_memory_context", "") or ""),
@@ -1089,9 +1090,9 @@ class ChatFlowBridgeMixin:
         )
         print("[Bridge] Reroll started")
 
-    def _screen_retry_prompt(self, message, payload):
-        if payload.get("screen_used") is True:
-            self.summary_notice.emit("이전 화면은 보관하지 않아 텍스트로 다시 답합니다.", "info")
+    def _screen_retry_prompt(self, message, payload, frame=None):
+        if frame is None and payload.get("screen_used") is True:
+            self.summary_notice.emit(tr("screen.frame_missing"), "info")
             return f"{message}\n\n{SCREEN_UNAVAILABLE_HINT}"
         return message
 
@@ -1125,7 +1126,7 @@ class ChatFlowBridgeMixin:
         return True
 
     @pyqtSlot(str)
-    def edit_last_user_message(self, edited_message: str, *, _companion_ref=None):
+    def edit_last_user_message(self, edited_message: str, *, _companion_ref=None, _retry_frame=None):
         """최근 user 메시지를 수정하고 같은 턴을 다시 생성한다."""
         accepts_input = getattr(self, "_life_operation_accepts_input", None)
         if _companion_ref is None and callable(accepts_input) and not accepts_input():
@@ -1262,8 +1263,9 @@ class ChatFlowBridgeMixin:
         self._is_rerolling = True
         self.reroll_state_changed.emit(True)
         if self._start_ai_worker(
-            ChatFlowBridgeMixin._screen_retry_prompt(self, message_with_time, previous_payload),
+            ChatFlowBridgeMixin._screen_retry_prompt(self, message_with_time, previous_payload, _retry_frame),
             images,
+            **({"screen_frame": _retry_frame} if _retry_frame is not None else {}),
             memory_search_text=memory_search_text,
             latest_user_message=memory_search_inputs["latest_user_message"],
             recent_memory_context=memory_search_inputs["recent_context_text"],

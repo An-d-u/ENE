@@ -178,6 +178,10 @@ GPT-SoVITS is usually the easiest way to give ENE a personal, character-like voi
 - By default, proactive observation checks for visual changes every **30 seconds** and requests a model judgment at most once every **300 seconds (5 minutes)** when changes are detected. Adjust both values in PC **Settings → Behavior → Detection & logs → Speak proactively by watching screen** or mobile **⋯ → Screen observation settings** (changes sync to both).
 - Replies that include a scene summary display a **photo frame icon**. Click it to open the **Seen Scene** dialog and read the summary. Configure how many subsequent turns reference that summary in the same settings (default: **5 turns**; setting **0** still lets you open the summary on that reply).
 
+**Editing or rerolling a screen or camera question**
+- On the device that sent the last question, keep the same sharing session active. Saving an edit or rerolling a reply prompts you to choose **Yes** to resend the previous image or **No** to capture a new image from the same source. Close the dialog to cancel.
+- The new reply updates the scene summary. ENE keeps the last capture in PC memory until the next question, the end of sharing, or a conversation reset. Manually attached photos are reused as attachments.
+
 **Paired Android App (`ENE_APP`) Camera Sharing**
 - In the paired Android app, open **＋ → Camera Share** to select the front/rear lens and the same two modes.
 - PC questions use the selected PC screen, while mobile questions use the phone camera. Proactive observation follows whichever device asked most recently and stops if disabled on that device.

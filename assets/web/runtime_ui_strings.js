@@ -205,6 +205,7 @@ function mergeUiStrings(config) {
             yes: summaryConfirm.yes || DEFAULT_UI_STRINGS.summaryConfirm.yes
         },
         visualSummary: source.visualSummary || DEFAULT_UI_STRINGS.visualSummary,
+        sceneRetry: { ...DEFAULT_UI_STRINGS.sceneRetry, ...source.sceneRetry },
         thoughts: {
             button: thoughts.button || DEFAULT_UI_STRINGS.thoughts.button,
             buttonTitle: thoughts.buttonTitle || DEFAULT_UI_STRINGS.thoughts.buttonTitle,

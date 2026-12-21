@@ -32,6 +32,17 @@ def input_feature(kind, body):
     return UPLOAD_FEATURES.get(body.get("purpose"))
 
 
+def camera_frame_reference(value):
+    from .extension_protocol import _choice, _digest, _object
+
+    frame = _object(value)
+    if set(frame) != {"upload_id", "sha256", "byte_length", "mime"}:
+        raise ProtocolError()
+    return dict(upload_id=uuid_value(frame["upload_id"]), sha256=_digest(frame["sha256"]),
+                byte_length=integer_value(frame["byte_length"], 1, UPLOAD_LIMITS["camera"]),
+                mime=_choice(frame["mime"], {"image/jpeg"}))
+
+
 def normalize_input(kind, body):
     from .extension_protocol import _bool, _choice, _code, _digest, _object
 
@@ -64,12 +75,7 @@ def normalize_input(kind, body):
             if result["observe_allowed"] and not result["available"]:
                 raise ProtocolError()
         else:
-            frame = _object(get("frame"))
-            if set(frame) != {"upload_id", "sha256", "byte_length", "mime"}:
-                raise ProtocolError()
-            result["frame"] = dict(upload_id=uuid_value(frame["upload_id"]), sha256=_digest(frame["sha256"]),
-                                   byte_length=integer_value(frame["byte_length"], 1, UPLOAD_LIMITS["camera"]),
-                                   mime=_choice(frame["mime"], {"image/jpeg"}))
+            result["frame"] = camera_frame_reference(get("frame"))
             if kind == "camera_question":
                 result.update(request_id=uuid_value(get("request_id")),
                               text=text_value(get("text"), max_bytes=MAX_TEXT_BYTES, limit_code="text_too_large", nonblank=True))

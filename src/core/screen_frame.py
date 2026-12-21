@@ -1,4 +1,4 @@
-"""한 요청에만 빌려 주고 공유 상태가 바뀌면 폐기하는 화면 이미지."""
+"""공유 권한이 유지되는 동안에만 읽을 수 있는 화면 이미지."""
 from threading import Lock
 from datetime import datetime
 
@@ -6,7 +6,7 @@ SCREEN_UNAVAILABLE_HINT = "이번 요청에는 화면 이미지가 없습니다.
 
 
 class ScreenFrame:
-    def __init__(self, jpeg, authorized, *, source="PC 화면"):
+    def __init__(self, jpeg, authorized, *, source="PC 화면", registry=None):
         self._jpeg = jpeg
         self._authorized = authorized
         self._lock = Lock()
@@ -14,6 +14,19 @@ class ScreenFrame:
         self.source = source
         self.captured_at = datetime.now().astimezone().isoformat(sep=" ", timespec="seconds")
         self.visual_summary = ""
+        self._registry = registry
+        if registry is not None:
+            registry.add(self)
+
+    def fork(self):
+        """불변 JPEG와 촬영 시각만 공유하고, 작업별 요약과 폐기 시점은 분리한다."""
+        with self._lock:
+            self._discard_if_stale()
+            if not self._jpeg:
+                return None
+            copy = ScreenFrame(self._jpeg, self._authorized, source=self.source, registry=self._registry)
+            copy.captured_at = self.captured_at
+            return copy
 
     def summary_note(self):
         """현재 요청에서 실제로 읽을 수 있는 화면의 검증된 설명만 반환한다."""

@@ -132,7 +132,7 @@ class CompanionBridgeMixin:
         if character is not None:
             character.request_catalog()
 
-    def submit_extension(self, context, message):
+    def submit_extension(self, context, message, *, input_store=None):
         from ..companion.extension_protocol import CAPABILITIES, ExtensionContext, validate_extension
 
         self._companion_adapter.validate_admission(context)
@@ -187,7 +187,8 @@ class CompanionBridgeMixin:
             fields = message.fields
             ref = RequestRef(context.registration_generation, fields["server_epoch"],
                              fields["conversation_id"], fields["request_id"], "mobile")
-            return self._submit_companion_retry(fields, fields["kind"], request_ref=ref, admission_context=context).to_wire()
+            return self._submit_companion_retry(fields, fields["kind"], request_ref=ref,
+                                                admission_context=context, input_store=input_store).to_wire()
         if message.type == "chat_actions_request":
             from ..companion.protocol import decode_message, encode_message
 
@@ -462,6 +463,8 @@ class CompanionBridgeMixin:
         ref = request.request_ref
         if not self._companion_request_is_current(ref):
             return
+        frame = request.screen_frame
+        self.chat_state.replace_retry_scene(ref, frame.fork() if frame is not None else None)
         self.chat_state.operation_requests[operation_id] = replace(
             ref, operation_id=str(operation_id)
         )
@@ -496,6 +499,7 @@ class CompanionBridgeMixin:
         self._companion_finish_request(ref, succeeded=succeeded, code=code)
 
     def _companion_begin_shutdown(self):
+        self.chat_state.replace_retry_scene()
         self._revoke_mobile_camera(disconnect=True)
         self._discard_all_screen_voice()
         pat = getattr(self, "_companion_head_pat", None)
@@ -617,6 +621,10 @@ class CompanionBridgeMixin:
         if audio is not None:
             audio.cancel("conversation_reset", release=False)
         state = self.chat_state
+        state.replace_retry_scene()
+        for retry in state.retry_operations.values():
+            if retry.scene is not None:
+                retry.scene.close()
         state.public_transcript.reset()
         self._ensure_companion_images().reset()
         self._ensure_companion_chat_progress().reset(state.public_transcript.conversation_id)

@@ -56,7 +56,7 @@ class CameraWorker(FakeWorker):
             self.response_metadata = ResponseDeliveryMetadata(visual_summary=frame.summary_note())
 
 
-def run_paired_exchange(owner, qt_app, tmp_path, capability, exercise):
+def run_paired_exchange(owner, qt_app, tmp_path, capabilities, exercise):
     controller = CompanionController(owner, store_factory=lambda: RegistrationStore(tmp_path / "registration.json"),
         endpoint_provider=lambda port: (Endpoint("192.0.2.12", port),), discovery_factory=NoDiscovery)
     owner.companion_event.connect(controller.adapter.publish)
@@ -78,7 +78,7 @@ def run_paired_exchange(owner, qt_app, tmp_path, capability, exercise):
                     secret=ticket.secret, device_name="합성 카메라 단말"))
                 await matching(pair, "pair_pending")
                 approved = await pair.receive_json(timeout=5)
-                ws, ready, ext, headers = await media_connection(client, base, approved["token"], (capability,))
+                ws, ready, ext, headers = await media_connection(client, base, approved["token"], capabilities)
                 scope = {key: ext[key] for key in ("protocol_version", "registration_generation", "server_epoch", "connection_generation")}
                 scope["conversation_id"] = ready["conversation_id"]
 
@@ -193,9 +193,60 @@ def test_camera_then_desktop_then_phone_without_camera(bridge, qt_app, tmp_path,
         assert submitted[-1] == ("mobile", None) and len(captures) == 1
         assert not await desktop.run(lambda: bool(owner._ambient_context()))
 
-    run_paired_exchange(owner, qt_app, tmp_path, "camera_v1", exercise)
+    run_paired_exchange(owner, qt_app, tmp_path, ("camera_v1",), exercise)
     assert not owner.attachment_session.message_attachment_records
     assert len(owner.chat_state.public_transcript.capture().messages) == 6
+
+def test_paired_camera_edit_upload_then_reroll_reuses_updated_scene(bridge, qt_app, tmp_path, monkeypatch):
+    monkeypatch.setattr(chat_flow, "AIWorker", CameraWorker)
+    bridge.llm_client = SimpleNamespace(model_name="synthetic", endpoint="http://127.0.0.1",
+        supports_image_input=True, send_screen_question=lambda *_: "", observe_screen_once=lambda *_: "",
+        rollback_last_assistant_turn=lambda: True)
+    bridge.away_timer.stop()
+    desktop = DesktopAction()
+    original = picture((72, 48), "JPEG")
+    fresh = picture((84, 60), "JPEG")
+
+    async def exercise(client, base, ws, ready, headers, scope):
+        async def upload(data, number):
+            digest = sha256(data).hexdigest()
+            await ws.send_json(dict(**scope, type="input_reserve", purpose="camera", generation=1,
+                                    command_id=sample_id(number), byte_length=len(data), sha256=digest))
+            slot = await matching(ws, "input_reserved", command_id=sample_id(number))
+            async with client.put(base + "/input/" + slot["upload_id"], headers=headers, data=data) as response:
+                assert response.status == 200
+            return dict(upload_id=slot["upload_id"], sha256=digest, byte_length=len(data), mime="image/jpeg")
+
+        async def finish(number, expected):
+            request_id = sample_id(number)
+            receipt = await matching(ws, "request_status", request_id=request_id)
+            assert receipt["state"] == "accepted", receipt
+            assert await desktop.run(lambda: bridge.worker.request_options["screen_frame"].read()) == expected
+            await desktop.run(lambda: bridge.worker.reply())
+            await matching(ws, "request_status", request_id=request_id, state="completed")
+            query_id = sample_id(number + 100)
+            await ws.send_json(dict(**scope, type="chat_actions_request", refresh=False, query_id=query_id))
+            return await matching(ws, "chat_actions_state", query_id=query_id)
+
+        await ws.send_json(dict(**scope, type="camera_share", generation=1, lens="back", question=True, observe=False))
+        await matching(ws, "camera_state", generation=1, available=True)
+        await ws.send_json(dict(**scope, type="camera_question", generation=1, request_id=sample_id(31),
+                                text="합성 색상표", frame=await upload(original, 41)))
+        first = await finish(31, original)
+        assert first["retry_camera_generation"] == 1
+        await ws.send_json(dict(**scope, type="chat_action", generation=1, request_id=sample_id(32),
+                                expected_revision=first["conversation_revision"], target_message_id=first["user_message_id"],
+                                kind="edit", text="합성 선분", scene_mode="fresh", frame=await upload(fresh, 42)))
+        second = await finish(32, fresh)
+        await ws.send_json(dict(**scope, type="chat_action", generation=1, request_id=sample_id(33),
+                                expected_revision=second["conversation_revision"], target_message_id=second["assistant_message_id"],
+                                kind="reroll", scene_mode="reuse"))
+        third = await finish(33, fresh)
+        assert third["assistant_message_id"] == first["assistant_message_id"]
+
+    run_paired_exchange(bridge, qt_app, tmp_path, ("chat_actions_v1", "camera_v1"), exercise)
+    assert bridge.chat_state.retry_scene is None
+
 
 def test_paired_phone_and_pc_share_persisted_intervals_without_camera(bridge, qt_app, tmp_path):
     from src.core.settings import Settings
@@ -222,7 +273,7 @@ def test_paired_phone_and_pc_share_persisted_intervals_without_camera(bridge, qt
         assert broadcast["revision"] > reply["revision"] and "query_id" not in broadcast
         assert broadcast["visual_context_turns"] == 0
 
-    run_paired_exchange(bridge, qt_app, tmp_path, "observation_intervals_v1", exercise)
+    run_paired_exchange(bridge, qt_app, tmp_path, ("observation_intervals_v1",), exercise)
     saved = Settings(config, secret)
     assert (saved.get("observation_sample_seconds"), saved.get("observation_request_seconds")) == (12, 90)
     assert saved.get("visual_context_turns") == 0

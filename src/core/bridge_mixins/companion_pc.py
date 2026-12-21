@@ -25,6 +25,8 @@ from ..companion.protocol import (
 from ..companion.transcript import TranscriptEvent
 from ..companion.requests import AdmissionResult
 from ..companion.adapter import AdapterError
+from ..companion.input_uploads import InputError
+from ..screen_frame import ScreenFrame
 
 
 @dataclass(repr=False)
@@ -42,6 +44,7 @@ class CompanionRetry:
     payload: dict
     assistant: object
     attachment_records: dict
+    scene: ScreenFrame | None = None
     displayed: bool = False
 
 
@@ -277,6 +280,7 @@ class CompanionPCBridgeMixin:
         if operation_id is None:
             return reject("busy")
         self.chat_state.operation_requests[operation_id] = ref
+        self.chat_state.replace_retry_scene()
         self.chat_state.last_request_ref = ref
         ledger.reserve(ref.key, body_hash)
         message = {
@@ -355,7 +359,30 @@ class CompanionPCBridgeMixin:
             result = AdmissionResult(ref, "rejected", code="invalid_message")
         return json.dumps({**result.to_wire().to_dict(), "current": self._pc_chat_head()})
 
-    def _submit_companion_retry(self, command, kind, *, request_ref, admission_context=None):
+    def _select_retry_frame(self, command, previous_ref, ref, context, store):
+        """현재 질문을 보낸 기기의 같은 공유 권한에서만 재전송·재촬영한다."""
+        if previous_ref.source != ref.source:
+            return None
+        saved = self.chat_state.scene_for_retry(previous_ref)
+        if saved is None:
+            return None
+        if ref.source == "pc":
+            return saved.fork() if command["scene_mode"] == "reuse" else self._capture_question_frame()
+        share = getattr(self, "_mobile_camera", None)
+        if (share is None or not share.question or share.generation != command.get("generation")
+                or share.scope.connection_generation != context.connection_generation
+                or share.scope.registration_generation != context.registration_generation):
+            return None
+        if command["scene_mode"] == "reuse":
+            return saved.fork()
+        if store is None or store.context != share.scope:
+            return None
+        try:
+            return self._camera_frame(share, "question", store, command["frame"])
+        except InputError:
+            return None
+
+    def _submit_companion_retry(self, command, kind, *, request_ref, admission_context=None, input_store=None):
         """인증·중복 판정 이후에만 기존 재생성/복구 경계로 진입한다."""
         if QThread.currentThread() != self.thread():
             raise RuntimeError("qt_thread_required")
@@ -383,6 +410,9 @@ class CompanionPCBridgeMixin:
                 return reject("unsupported_command")
             target_id = uuid_value(command.get("target_message_id"))
             expected_revision = integer_value(command.get("expected_revision"))
+            scene_mode = command.get("scene_mode")
+            if scene_mode not in (None, "reuse", "fresh"):
+                return reject("invalid_message")
             edited = None
             if kind == "edit":
                 edited = text_value(
@@ -404,7 +434,10 @@ class CompanionPCBridgeMixin:
         except (ValueError, TypeError):
             return reject("invalid_message")
 
-        body_hash = sha256(json.dumps([kind, target_id, expected_revision, edited], ensure_ascii=False).encode("utf-8")).hexdigest()
+        body = [kind, target_id, expected_revision, edited, scene_mode]
+        if ref.source == "mobile" and scene_mode:
+            body.extend([command["generation"], command.get("frame", {}).get("sha256")])
+        body_hash = sha256(json.dumps(body, ensure_ascii=False).encode("utf-8")).hexdigest()
         existing = state.request_ledger.lookup(ref.key)
         if existing is not None:
             return self._companion_request_status(ref) if existing.body_hash == body_hash else reject("request_conflict")
@@ -417,8 +450,20 @@ class CompanionPCBridgeMixin:
         available = actions.availability(mobile=ref.source == "mobile")
         if not available[kind + "_allowed"]:
             return reject(available[kind + "_reason"])
+        frame = None
+        pending_scene = None
+        if scene_mode is not None:
+            frame = self._select_retry_frame(command, previous_ref, ref, admission_context, input_store)
+            pending_scene = frame.fork() if frame is not None else None
+            if pending_scene is None:
+                if frame is not None:
+                    frame.close()
+                return reject("stale_target" if ref.source == "mobile" else "scene_unavailable")
         operation_id = self.life_record_state.try_begin_operation("normal_reply")
         if operation_id is None:
+            if frame is not None:
+                frame.close()
+                pending_scene.close()
             return reject("busy")
         retry = CompanionRetry(
             ref,
@@ -432,6 +477,7 @@ class CompanionPCBridgeMixin:
             deepcopy(self._last_request_payload),
             deepcopy(self._last_assistant_response),
             deepcopy(self.attachment_session.message_attachment_records),
+            scene=pending_scene,
         )
         state.retry_operations[operation_id] = retry
         state.operation_requests[operation_id] = ref
@@ -448,15 +494,19 @@ class CompanionPCBridgeMixin:
                 )
                 self._emit_pc_message(event)
                 self.companion_event.emit(event)
-                self.edit_last_user_message(edited, _companion_ref=ref)
+                self.edit_last_user_message(edited, _companion_ref=ref, _retry_frame=frame)
             else:
-                self.reroll_last_response(_companion_ref=ref)
+                self.reroll_last_response(_companion_ref=ref, _retry_frame=frame)
             worker_ref = getattr(self.worker, "companion_request_ref", None)
             if worker_ref is None or worker_ref.key != ref.key:
+                if frame is not None:
+                    frame.close()
                 if self.life_record_state.matches_operation(operation_id):
                     self.life_record_state.finish_operation(operation_id)
                     self._companion_finish_operation(operation_id, code="retry_failed")
         except Exception:
+            if frame is not None:
+                frame.close()
             if self.life_record_state.matches_operation(operation_id):
                 self.life_record_state.finish_operation(operation_id)
                 self._companion_finish_operation(operation_id, code="retry_failed")
@@ -477,6 +527,9 @@ class CompanionPCBridgeMixin:
             expected_revision=transcript.capture().conversation_revision,
         )
         retry.displayed = True
+        # 표시까지 성공해야 새 장면이 다음 재생성의 기준이 된다.
+        self.chat_state.replace_retry_scene(request_ref, retry.scene)
+        retry.scene = None
         self.chat_state.public_assistant_ids[request_ref.key] = retry.assistant_id
         self.chat_state.failed_assistant_ids.pop(retry.previous_ref.key, None)
         self._emit_pc_message(event, emotion=emotion, thought=thought,
@@ -487,6 +540,8 @@ class CompanionPCBridgeMixin:
     def _finish_companion_retry(self, operation_id):
         state = self.chat_state
         retry = state.retry_operations.pop(operation_id, None)
+        if retry is not None and retry.scene is not None:
+            retry.scene.close()
         if (
             retry is None
             or retry.displayed

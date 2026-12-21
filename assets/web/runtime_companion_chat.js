@@ -126,6 +126,44 @@ function createCompanionChatRuntime(host) {
     return { applySnapshot, applyEvent, submit, receiveAdmission, captureTarget, trackMutation, setBackendPending };
 }
 
+function showSceneRetryDialog(onChoice) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'scene-retry-dialog';
+    const title = document.createElement('strong');
+    title.textContent = currentUiStrings.sceneRetry.title;
+    dialog.setAttribute('aria-label', title.textContent);
+    const body = document.createElement('p');
+    body.className = 'visual-summary-body';
+    body.textContent = currentUiStrings.sceneRetry.body;
+    const actions = document.createElement('div');
+    actions.className = 'scene-retry-actions';
+    let choice = null;
+    function button(name, label, mode) {
+        const node = document.createElement('button');
+        node.type = 'button';
+        node.className = name;
+        node.textContent = label;
+        node.addEventListener('click', () => {
+            if (!dialog.open) return;
+            choice = mode;
+            dialog.close();
+        });
+        actions.appendChild(node);
+    }
+    button('scene-retry-close', currentUiStrings.thoughts.close, null);
+    button('scene-retry-no', currentUiStrings.summaryConfirm.no, 'fresh');
+    button('scene-retry-yes', currentUiStrings.summaryConfirm.yes, 'reuse');
+    dialog.appendChild(title);
+    dialog.appendChild(body);
+    dialog.appendChild(actions);
+    dialog.addEventListener('close', () => {
+        dialog.remove();
+        onChoice(choice);
+    }, {once: true});
+    document.body.appendChild(dialog);
+    dialog.showModal();
+}
+
 // 기존 렌더러와 입력 요소를 상태 모듈에 연결한다. 모델/기분 정보는 이 경계를 거치지 않는다.
 function connectCompanionChatBridge(bridge) {
     if (!bridge || typeof bridge.submit_pc_chat !== 'function' || !bridge.chat_display_event) return null;
@@ -142,6 +180,10 @@ function connectCompanionChatBridge(bridge) {
         return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
     };
     const notice = code => {
+        if (code === 'scene_unavailable') {
+            showToast(currentUiStrings.sceneRetry.unavailable, 'error');
+            return;
+        }
         const messages = {
             busy: '다른 요청을 처리 중입니다. 입력 내용은 유지됩니다.',
             stale_target: '대화가 변경되었습니다. 수정 대상을 다시 확인해 주세요.',
@@ -206,15 +248,42 @@ function connectCompanionChatBridge(bridge) {
         notice,
     });
     runtime.markDraftChanged = markDraftChanged;
-    runtime.submitMutation = (kind, target, text, onResult) => {
-        if (!target) { notice('stale_target'); return; }
+    function sendMutation(kind, target, text, onResult, sceneMode) {
         const requestId = newId();
         runtime.trackMutation(requestId, onResult);
         const method = kind === 'edit' ? bridge.edit_companion_message : bridge.reroll_companion_message;
-        dispatchBridgeCall(() => method.call(bridge, JSON.stringify({ ...target, request_id: requestId, ...(kind === 'edit' ? { text } : {}) }), raw => {
+        const payload = { ...target, request_id: requestId };
+        if (kind === 'edit') payload.text = text;
+        if (sceneMode) payload.scene_mode = sceneMode;
+        dispatchBridgeCall(() => method.call(bridge, JSON.stringify(payload), raw => {
             const result = typeof raw === 'string' ? JSON.parse(raw) : raw;
             runtime.receiveAdmission({ ...result, request_id: requestId });
         }), () => runtime.receiveAdmission({ request_id: requestId, state: 'rejected', code: 'connection_failed' }));
+    }
+    let choosingScene = false;
+    runtime.submitMutation = (kind, target, text, onResult) => {
+        if (!target) { notice('stale_target'); return; }
+        if (choosingScene) return;
+        if (typeof bridge.can_retry_screen !== 'function') {
+            sendMutation(kind, target, text, onResult);
+            return;
+        }
+        choosingScene = true;
+        function finishChoice(mode) {
+            choosingScene = false;
+            if (mode === null) return;
+            const current = runtime.captureTarget(target.target_message_id);
+            if (!current || current.expected_revision !== target.expected_revision
+                    || current.conversation_id !== target.conversation_id || current.server_epoch !== target.server_epoch) {
+                notice('stale_target');
+                return;
+            }
+            sendMutation(kind, target, text, onResult, mode);
+        }
+        bridge.can_retry_screen(available => {
+            if (available) showSceneRetryDialog(finishChoice);
+            else finishChoice();
+        });
     };
     window.eneCompanionChat = runtime;
     chatInput.addEventListener('input', markDraftChanged);

@@ -28,7 +28,7 @@ def _input_references(message):
     fields = message.fields
     if message.type == "chat_images_send":
         return tuple(("image", image) for image in fields["images"])
-    if message.type in {"camera_question", "camera_observation"}:
+    if message.type in {"camera_question", "camera_observation", "chat_action"} and "frame" in fields:
         return (("camera", fields["frame"]),)
     if message.type == "stt_transcribe":
         return (("pcm", fields),)
@@ -846,10 +846,10 @@ class CompanionSession:
                         if message.type == "stt_transcribe":
                             self._release_input_ids((message.fields["upload_id"],), "pcm")
                     continue
-                if message.type in {"camera_question", "camera_observation"}:
+                if message.type in {"camera_question", "camera_observation", "chat_action"} and "frame" in message.fields:
                     try:
                         if not self.synced:
-                            if message.type == "camera_question":
+                            if message.type != "camera_observation":
                                 self._chat_action_error(message, "rejected", "sync_required")
                             continue
                         result = await self.adapter.call("extension", self.context, message=message, input_store=self.uploads)
