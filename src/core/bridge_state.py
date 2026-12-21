@@ -184,6 +184,7 @@ class LifeRecordBridgeState:
     phase: LifeRecordPhase = "idle"
     operation_id: int = 0
     pending_request: Any = None
+    pending_reply_client: Any = field(default=None, repr=False)
     pending_world_markdown: str = field(default="", repr=False)
     worker: Any = None
     worker_result: Any = None
@@ -255,6 +256,7 @@ class LifeRecordBridgeState:
             return False
         self.phase = "idle"
         self.pending_request = None
+        self.pending_reply_client = None
         self.pending_world_markdown = ""
         self.prior_token_usage = None
         self.worker = None
@@ -267,6 +269,7 @@ class LifeRecordBridgeState:
         self.operation_id += 1
         self.phase = "shutting_down"
         self.pending_request = None
+        self.pending_reply_client = None
         self.pending_world_markdown = ""
         worker = self.worker
         request_interruption = getattr(worker, "requestInterruption", None)

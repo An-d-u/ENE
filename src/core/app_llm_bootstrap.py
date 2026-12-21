@@ -1,13 +1,14 @@
 """
-앱 시작 시 LLM 클라이언트 설정을 해석하고 생성하는 유틸리티.
+앱 시작과 설정 저장 시 LLM 클라이언트 설정을 해석하고 생성하는 유틸리티.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..ai.llm_provider import LLMProviderConfig, create_llm_client
+from ..ai.llm_provider import LLMFormat, LLMProviderConfig, create_llm_client
 from ..ai.native_model_policy import normalize_gemini_thinking_level, resolve_anthropic_model
 from ..ai.openai_model_policy import normalize_reasoning_effort, resolve_openai_model_policy
 
@@ -109,6 +110,36 @@ def resolve_llm_bootstrap_config(
         model_name=resolve_anthropic_model(llm_model) if llm_provider == "anthropic" else llm_model,
         generation_params=_resolve_generation_params(settings, llm_provider, llm_model),
     )
+
+
+def _connection_settings(config: LLMProviderConfig, settings) -> tuple:
+    """현재 공급자에서 클라이언트를 다시 만들어야 하는 값만 비교한다."""
+    endpoint = ""
+    wire_format = config.provider
+    if config.provider == "custom_api":
+        endpoint = str(settings.get("custom_api_url", "")).strip()
+        wire_format = settings.get("custom_api_format") or LLMFormat.OPENAI_COMPATIBLE.value
+        wire_format = wire_format.strip().lower() if isinstance(wire_format, str) else str(wire_format)
+    vision = wire_format == LLMFormat.OLLAMA.value and settings.get("ollama_image_input_enabled") is True
+    return config.provider, config.model_name, config.api_key, endpoint, wire_format, vision
+
+
+def resolve_llm_runtime_change(settings, updates: dict) -> tuple[LLMProviderConfig, Any] | None:
+    """저장 전 별도 설정으로 새 연결을 준비한다. 비활성 공급자의 편집은 무시한다."""
+    keys = (
+        "llm_provider", "llm_model", "llm_models", "llm_api_keys",
+        "custom_api_url", "custom_api_format", "custom_api_request_model",
+        "custom_api_key_or_password", "ollama_image_input_enabled",
+    )
+    if not any(key in updates and settings.get(key) != updates[key] for key in keys):
+        return None
+    pending = deepcopy(settings)
+    pending.update(updates)
+    previous = resolve_llm_bootstrap_config(settings)
+    current = resolve_llm_bootstrap_config(pending)
+    if _connection_settings(previous, settings) == _connection_settings(current, pending):
+        return None
+    return current, pending
 
 
 def create_llm_runtime_client(

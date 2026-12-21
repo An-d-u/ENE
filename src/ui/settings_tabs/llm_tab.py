@@ -421,11 +421,11 @@ def build_llm_tab(dialog):
     restart_layout.setSpacing(8)
     restart_layout.setContentsMargins(10, 15, 10, 10)
 
-    self.llm_restart_info = QLabel("공급자, 키, 모델 변경은 일부 세션에 즉시 보이지 않을 수 있습니다. 저장 후 앱을 다시 시작하면 가장 확실하게 반영됩니다.")
+    self.llm_restart_info = QLabel()
     self._bind_widget_text(
         self.llm_restart_info,
         "settings.llm.restart_group.body",
-        "공급자, 키, 모델 변경은 일부 세션에 즉시 보이지 않을 수 있습니다. 저장 후 앱을 다시 시작하면 가장 확실하게 반영됩니다.",
+        "저장하면 다음 요청부터 새 공급자, 모델, API 키를 사용합니다. 이미 보낸 메시지에는 기존 모델이 답합니다.",
     )
     self.llm_restart_info.setWordWrap(True)
     self.llm_restart_info.setObjectName("FooterBody")

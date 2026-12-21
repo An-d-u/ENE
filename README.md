@@ -103,8 +103,9 @@ ENE launches as a PyQt6 desktop app with a system tray icon. Right-click the tra
 
 1. Launch ENE with `python main.py` and open **Settings** from the tray icon.
 2. Select your LLM provider, model, and API key.
+   - Save your changes to continue the conversation with the new settings starting with your next message. The previous model finishes any reply in progress. To keep sharing your screen or mobile camera after switching models or providers, turn sharing back on.
    - For Gemini, choose a [supported level](https://aistudio.google.com/docs/thinking#thinking-levels) under **LLM Settings → Model and response style → Thinking Level**. Try **Minimal** for faster replies with `gemini-helium`. Choose **Model default** to clear the override.
-   - ENE saves the level per model and applies it to the next chat request for the active model. If you switch models, save and restart ENE. The menu stays hidden when ENE cannot verify which levels a model supports.
+   - ENE saves the thinking level per model. The menu stays hidden when ENE cannot verify which levels a model supports.
 3. Choose your own Live2D `.model3.json` file (and verify its expression names), or switch to **Image Avatar Mode**.
 4. Fill in the **User Profile** and **ENE Profile** fields so responses feel grounded from the start.
 5. Configure **Google Gemini (`gemini-embedding-2`)** for memory embeddings.

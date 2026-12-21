@@ -42,6 +42,7 @@ from .app_llm_bootstrap import (
     LLMRuntimeDependencies,
     create_llm_runtime_client,
     resolve_llm_bootstrap_config,
+    resolve_llm_runtime_change,
 )
 from .app_memory_bootstrap import build_memory_knowledge_runtime, build_profile_runtime
 from .app_tts_bootstrap import (
@@ -71,6 +72,31 @@ def _embedding_api_url_for(settings_source, provider: str) -> str:
     if not isinstance(provider_config, dict):
         provider_config = {}
     return str(provider_config.get("api_url", default_api_urls.get(provider, ""))).strip()
+
+
+def _build_llm_client(app, config, settings):
+    """앱 시작과 모델 교체에 같은 연결 규칙과 매니저를 사용한다."""
+    if not config.api_key and llm_requires_api_key(config.provider, settings):
+        print(f"WARNING: LLM API 키가 비어있습니다. provider={config.provider}")
+        return None
+    client = create_llm_runtime_client(
+        config,
+        LLMRuntimeDependencies(
+            memory_manager=app.memory_manager,
+            knowledge_map_manager=getattr(app, "knowledge_map_manager", None),
+            user_profile=getattr(app, "user_profile", None),
+            ene_profile=getattr(app, "ene_profile", None),
+            settings=settings,
+            calendar_manager=getattr(app, "calendar_manager", None),
+            mood_manager=getattr(app, "mood_manager", None),
+            goal_manager=getattr(app, "goal_manager", None),
+        ),
+    )
+    bridge = getattr(getattr(app, "overlay_window", None), "bridge", None)
+    client.life_record_manager = getattr(bridge, "life_record_manager", app.life_record_manager)
+    client.promise_manager = getattr(app, "promise_manager", None)
+    client.proactive_manager = getattr(app, "proactive_manager", None)
+    return client
 
 
 class ENEApplication(QObject):
@@ -413,37 +439,16 @@ class ENEApplication(QObject):
         """LLM 클라이언트 초기화"""
         try:
             llm_config = resolve_llm_bootstrap_config(self.settings)
-
-            if not llm_config.api_key and llm_requires_api_key(llm_config.provider, self.settings):
-                print(f"WARNING: LLM API 키가 비어있습니다. provider={llm_config.provider}")
-                self.llm_client = None
+            self.llm_client = _build_llm_client(self, llm_config, self.settings)
+            if self.llm_client is None:
                 return
-            
-            self.llm_client = create_llm_runtime_client(
-                llm_config,
-                LLMRuntimeDependencies(
-                    memory_manager=self.memory_manager,
-                    knowledge_map_manager=self.knowledge_map_manager if hasattr(self, "knowledge_map_manager") else None,
-                    user_profile=self.user_profile if hasattr(self, "user_profile") else None,
-                    ene_profile=self.ene_profile if hasattr(self, "ene_profile") else None,
-                    settings=self.settings,
-                    calendar_manager=self.calendar_manager if hasattr(self, "calendar_manager") else None,
-                    mood_manager=self.mood_manager if hasattr(self, "mood_manager") else None,
-                    goal_manager=self.goal_manager if hasattr(self, "goal_manager") else None,
-                ),
-            )
-            self.llm_client.life_record_manager = self.life_record_manager
-            if hasattr(self, "promise_manager") and self.promise_manager:
-                self.llm_client.promise_manager = self.promise_manager
             print(f"OK: LLM 클라이언트 초기화 성공 (provider={llm_config.provider}, model={llm_config.model_name or 'default'})")
             
             # TTS 및 오디오 플레이어 초기화
             self._init_tts()
             
-        except Exception as e:
-            print(f"ERROR: LLM 클라이언트 초기화 실패: {e}")
-            import traceback
-            traceback.print_exc()
+        except Exception as exc:
+            print(f"ERROR: LLM 클라이언트 초기화 실패 ({type(exc).__name__})")
             self.llm_client = None
 
     def _init_mood_manager(self):
@@ -858,6 +863,20 @@ class ENEApplication(QObject):
             if decision.get("status") != "accepted":
                 return decision
             new_settings = {**new_settings, **decision["settings"]}
+
+        pending_client = None
+        try:
+            llm_change = resolve_llm_runtime_change(self.settings, new_settings)
+            if llm_change is not None:
+                pending_client = _build_llm_client(self, *llm_change)
+                if pending_client is not None and not bridge._refresh_llm_history_from_visible_conversation(
+                    client=pending_client,
+                ):
+                    return {"status": "rejected", "reason": "llm_initialization_failed"}
+        except Exception as exc:
+            print(f"[App] llm_switch_failed exception_class={type(exc).__name__}")
+            return {"status": "rejected", "reason": "llm_initialization_failed"}
+
         old_ui_language = str(self.settings.get("ui_language", "auto")).strip() or "auto"
         old_embedding_provider = str(self.settings.get("embedding_provider", "voyage")).strip().lower()
         old_embedding_model = str(self.settings.get("embedding_model", "voyage-3")).strip() or "voyage-3"
@@ -906,6 +925,12 @@ class ENEApplication(QObject):
             if (intervals != (sample, request) or extra) and not bridge.set_observation_intervals(*intervals, **extra):
                 return {"status": "rejected", "reason": "storage_failed"}
         self.overlay_window.apply_new_settings(new_settings)
+        if llm_change is not None:
+            # 진행 중인 작업자는 기존 클라이언트를 보유하고, 다음 요청부터 새 연결을 사용한다.
+            if pending_client is not None:
+                pending_client.settings = self.settings
+            self.llm_client = pending_client
+            self.overlay_window.set_llm_client(pending_client)
         configure_debug_logging(self.settings)
         if hasattr(self.overlay_window, "bridge") and self.overlay_window.bridge:
             refresh_proactive_settings = getattr(self.overlay_window.bridge, "refresh_proactive_settings", None)
@@ -990,7 +1015,13 @@ class ENEApplication(QObject):
             ensure_ascii=False,
             sort_keys=True,
         )
-        if old_tts_config != new_tts_config:
+        # 키 없이 시작했다가 처음 연결한 경우에는 시작 시 건너뛴 음성 출력도 연결한다.
+        first_tts_setup = (
+            pending_client is not None
+            and not hasattr(self, "tts_client")
+            and self.settings.get("enable_tts", False)
+        )
+        if old_tts_config != new_tts_config or first_tts_setup:
             self._refresh_tts_runtime_bindings()
         if bridge is not None:
             if "summarize_threshold" in new_settings and new_settings["summarize_threshold"] != getattr(bridge, "summarize_threshold", None):

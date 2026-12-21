@@ -528,7 +528,7 @@
     },
     "footer": {
       "title": "設定の適用",
-      "body": "変更内容は保存するまでプレビューとしてのみ反映されます。キャンセルすると以前の状態に戻り、一部の LLM 変更は保存後に再起動すると最も安定して反映されます。",
+      "body": "保存前に変更内容をプレビューできます。キャンセルすると元の設定に戻ります。",
       "cancel": "キャンセル",
       "save": "変更を保存"
     },
@@ -893,9 +893,10 @@
         "model": "Embedding model:",
         "hint": "Supports Voyage AI, OpenAI, OpenAI-compatible endpoints, and Gemini. After saving, the selected provider/model is used for new memories and similar-memory retrieval."
       },
+      "switch_failed": "新しい LLM 設定を適用できなかったため、変更を保存しませんでした。入力内容を確認してからもう一度お試しください。",
       "restart_group": {
-        "title": "Apply note",
-        "body": "Provider, key, and model changes may not appear immediately in every session. Restarting the app after saving is the most reliable way to apply them."
+        "title": "変更の反映",
+        "body": "保存すると、次のリクエストから新しいプロバイダー、モデル、API キーを使用します。送信済みのメッセージには変更前のモデルが回答します。"
       }
     },
     "tts": {

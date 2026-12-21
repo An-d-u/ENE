@@ -169,6 +169,12 @@ class ManualLifeRecordRegeneration:
 class LifeRecordBridgeMixin:
     """생활 기록 gate와 공통 생성 작업 arbiter를 제공한다."""
 
+    def _reply_llm_client(self):
+        """생활 기록을 기다리는 메시지와 첨부는 처음 수락한 공급자에게만 보낸다."""
+        state = getattr(self, "life_record_state", None)
+        pending = getattr(state, "pending_reply_client", None)
+        return pending if pending is not None else self.llm_client
+
     def _get_life_record_state(self) -> LifeRecordBridgeState:
         state = getattr(self, "life_record_state", None)
         if not isinstance(state, LifeRecordBridgeState):
@@ -591,7 +597,8 @@ class LifeRecordBridgeMixin:
                 timezone=state.time_context.timezone_name,
                 language=prepared.language,
             )
-            worker = LifeRecordWorker(self.llm_client, request)
+            state.pending_reply_client = self.llm_client
+            worker = LifeRecordWorker(state.pending_reply_client, request)
             state.worker = worker
             worker.result_ready.connect(self._stash_life_record_result)
             worker.error_occurred.connect(self._stash_life_record_error)

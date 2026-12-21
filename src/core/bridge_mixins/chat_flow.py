@@ -361,6 +361,8 @@ class ChatFlowBridgeMixin:
         state = getattr(self, "life_record_state", None)
         if state is None or not state.finish_operation(operation_id):
             return False
+        # 종료 후에는 작업 식별자로 중복 응답을 거르므로 이전 모델의 작업자를 붙잡지 않는다.
+        self._consumed_normal_response = None
         worker = getattr(self, "worker", None)
         is_running = getattr(worker, "isRunning", None)
         worker_running = bool(callable(is_running) and is_running())
@@ -463,7 +465,7 @@ class ChatFlowBridgeMixin:
             ):
                 request_device = request_ref.source
             self.worker = AIWorker(
-                self.llm_client,
+                LifeRecordBridgeMixin._reply_llm_client(self),
                 message_with_context,
                 request_device=request_device,
                 images=images_data or [],
@@ -1413,7 +1415,9 @@ class ChatFlowBridgeMixin:
 
     def _remember_loaded_topic_memory_context_for_summary(self) -> None:
         """이번 응답 생성에 실제 주입된 주제 기억을 요약 비교용 side-buffer에 남긴다."""
-        llm_client = getattr(self, "llm_client", None)
+        # 응답 대기 중 모델을 바꿔도 기억의 출처는 해당 응답을 생성한 작업자다.
+        worker = getattr(self, "worker", None)
+        llm_client = getattr(worker, "llm_client", None) or getattr(self, "llm_client", None)
         context = str(getattr(llm_client, "_last_loaded_topic_memory_context", "") or "").strip()
         if not context:
             return

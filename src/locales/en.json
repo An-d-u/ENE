@@ -530,7 +530,7 @@
     },
     "footer": {
       "title": "Apply Settings",
-      "body": "Changes stay in preview until you save. Cancel returns to the previous state, and some LLM changes apply most reliably after a restart.",
+      "body": "You can preview changes before saving. Cancel restores your previous settings.",
       "cancel": "Cancel",
       "save": "Save Changes"
     },
@@ -895,9 +895,10 @@
         "model": "Embedding model:",
         "hint": "Supports Voyage AI, OpenAI, OpenAI-compatible endpoints, and Gemini. After saving, the selected provider/model is used for new memories and similar-memory retrieval."
       },
+      "switch_failed": "ENE couldn't apply the new LLM settings, so your changes weren't saved. Check your entries and try again.",
       "restart_group": {
-        "title": "Apply note",
-        "body": "Provider, key, and model changes may not appear immediately in every session. Restarting the app after saving is the most reliable way to apply them."
+        "title": "When changes take effect",
+        "body": "After you save, the next request uses the new provider, model, and API key. The previous model finishes any reply in progress."
       }
     },
     "tts": {

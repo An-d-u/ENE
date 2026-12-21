@@ -218,7 +218,7 @@ class AttachmentBridgeMixin:
         if request_ref is not None and callable(is_current) and not is_current(request_ref):
             return
         mobile = request_ref is not None and request_ref.source == "mobile"
-        if mobile and getattr(self.llm_client, "supports_image_input", None) is False:
+        if mobile and getattr(LifeRecordBridgeMixin._reply_llm_client(self), "supports_image_input", None) is False:
             raise ValueError("image_input_unsupported")
         legacy_direct_mixin = not hasattr(self, "life_record_state")
         attachments_data = request.attachment_copies()

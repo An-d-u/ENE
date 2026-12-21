@@ -1441,6 +1441,11 @@ class SettingsDialogValuesMixin:
                     message = self._translated_text(
                         "settings.character.conflict", "다른 화면에서 캐릭터 설정이 변경되어 저장하지 않았습니다. 아래 현재값을 확인해 주세요. 편집값은 유지됩니다. 다시 저장하면 이 현재값을 기준으로 적용합니다."
                     ) + ("\n\n" + latest if latest else "")
+            elif isinstance(result, dict) and result.get("reason") == "llm_initialization_failed":
+                message = self._translated_text(
+                    "settings.llm.switch_failed",
+                    "새 LLM 설정을 적용할 수 없어 저장하지 않았습니다. 입력한 값을 확인한 뒤 다시 시도해 주세요.",
+                )
             else:
                 message = self._translated_text("settings.character.save_failed", "설정을 저장하지 못했습니다. 변경값을 유지했으니 저장 위치를 확인한 뒤 다시 시도해 주세요.")
             QMessageBox.warning(self, self._translated_text("settings.character.save_title", "설정 저장 확인"), message)

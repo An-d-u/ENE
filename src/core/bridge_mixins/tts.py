@@ -105,20 +105,22 @@ class TTSBridgeMixin:
             return message
         return f"{reminder}\n\n{message}"
 
-    def _refresh_llm_history_from_visible_conversation(self):
-        """요약 직전의 최근 대화와 현재 버퍼로 LLM 히스토리를 재구성한다."""
-        if not self.llm_client:
-            return
-        rebuild = getattr(self.llm_client, "rebuild_context_from_conversation", None)
+    def _refresh_llm_history_from_visible_conversation(self, *, client=None) -> bool:
+        """현재 또는 교체할 클라이언트에 요약 직전의 최근 대화와 현재 버퍼를 복원한다."""
+        if client is None:
+            client = self.llm_client
+        rebuild = getattr(client, "rebuild_context_from_conversation", None)
         if not callable(rebuild):
-            return
+            return False
         try:
             recent = list(getattr(self, "_summarized_recent_context", []) or [])
             ok = bool(rebuild(recent + list(self.conversation_buffer)))
             if not ok:
                 print("[Bridge] LLM 히스토리 재구성 실패")
+            return ok
         except Exception as e:
             print(f"[Bridge] history_rebuild_failed category=local_error exception_class={type(e).__name__}")
+            return False
 
     def _should_use_streaming_tts(self) -> bool:
         """현재 응답에서 스트리밍 TTS 경로를 사용할지 판단한다."""

@@ -799,6 +799,22 @@ def test_gemini_thinking_selection_survives_settings_file_reload(make_settings_d
     assert "thinking_level" not in saved["__default__"]
 
 
+def test_llm_switch_failure_keeps_model_edit_open_for_retry(open_localized_settings, monkeypatch):
+    warning = Mock()
+    monkeypatch.setattr("src.ui.settings_dialog_values.QMessageBox.warning", warning)
+    dialog = open_localized_settings(llm_models={"gemini": "gemini-4-hydrogen"})
+    dialog.llm_model_edit.setText("gemini-helium")
+    saved = Mock()
+    dialog.settings_changed.connect(saved)
+    dialog.set_save_handler(lambda *_: {"status": "rejected", "reason": "llm_initialization_failed"})
+    dialog._save_settings()
+    saved.assert_not_called()
+    assert dialog.isVisible()
+    assert dialog.llm_model_edit.text() == "gemini-helium"
+    assert "LLM" in warning.call_args.args[2]
+    assert "다음 요청" in dialog.llm_restart_info.text()
+
+
 def test_gemini_thinking_retranslates_after_model_switch(open_localized_settings):
     dialog = open_localized_settings(llm_models={"gemini": "gemini-4-hydrogen"})
     dialog.llm_model_edit.setText("gemini-helium")
